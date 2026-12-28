@@ -32,7 +32,9 @@ import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
+import java.util.stream.Collectors;
 
 class TestHoodieFileSliceSerializer {
   private static final String FILE_ID_1 = "b5068208-e1a4-11e6-bf01-fe55135034f3";
@@ -61,11 +63,15 @@ class TestHoodieFileSliceSerializer {
         new FileSlice(new HoodieFileGroupId("partition1", FILE_ID_1), "001", baseFile1, Arrays.asList(logFile1, logFile2)),
         new FileSlice(new HoodieFileGroupId("partition2", FILE_ID_2), "001", baseFile2, Arrays.asList(logFile3, logFile4))
             .withDeletionVector(FixedDeletionVectorRef.of(3L)),
-        new FileSlice("partition3", "002", "fileId-3")
+        new FileSlice("partition3", "002", "fileId-3"),
+        // Resolved to no deletion vector
+        new FileSlice(new HoodieFileGroupId("partition1", FILE_ID_2), "001", baseFile2, Collections.emptyList()).withDeletionVector(null)
     );
 
     byte[] serializedBytes = hoodieFileSliceSerializer.serialize(fileSliceList);
     List<FileSlice> deserialized = hoodieFileSliceSerializer.deserialize(serializedBytes);
     Assertions.assertEquals(fileSliceList, deserialized);
+    Assertions.assertEquals(Arrays.asList(false, true, false, true),
+        deserialized.stream().map(FileSlice::isDeletionVectorResolved).collect(Collectors.toList()));
   }
 }

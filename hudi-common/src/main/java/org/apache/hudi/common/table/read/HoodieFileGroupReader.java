@@ -53,6 +53,7 @@ import org.apache.hudi.common.util.collection.CloseableMappingIterator;
 import org.apache.hudi.common.util.collection.EmptyIterator;
 import org.apache.hudi.common.util.collection.Pair;
 import org.apache.hudi.exception.HoodieIOException;
+import org.apache.hudi.exception.HoodieNotSupportedException;
 import org.apache.hudi.metadata.HoodieTableMetadata;
 import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StoragePath;
@@ -122,6 +123,10 @@ public final class HoodieFileGroupReader<T> implements HoodieRecordReader<T> {
   // Reads the deletion vector of the base file; may be null when no deleted row has to be read
   private final DeletionVectorSupport deletionVectorSupport;
 
+  /**
+   * @param deletionVector the deletion vector of the base file as resolved by the caller, empty when it has none; left
+   *                       unset when the caller did not resolve it, which a table with deletion vectors refuses
+   */
   @Builder(setterPrefix = "with")
   private HoodieFileGroupReader(
       HoodieReaderContext<T> readerContext,
@@ -254,6 +259,11 @@ public final class HoodieFileGroupReader<T> implements HoodieRecordReader<T> {
     boolean filtersDeletedRows = inputSplit.getDeletionVector().isPresent() && !inputSplit.getDeletionVector().get().deletesAllRows();
     if (inputSplit.getDeletionVector().isPresent()) {
       ValidationUtils.checkArgument(!readerContext.getHasBootstrapBaseFile(), "A deletion vector cannot be applied to a bootstrap base file");
+    }
+    if (tableConfig.isDeletionVectorsEnabled() && inputSplit.getBaseFileOption().isPresent() && deletionVector == null) {
+      // The deletes of the base file may live only in its deletion vector, which the caller did not resolve
+      throw new HoodieNotSupportedException("Table " + tablePath + " has " + HoodieTableConfig.DELETION_VECTORS_ENABLE.key()
+          + "=true and base file " + inputSplit.getBaseFileOption().get().getPath() + " is read without resolving its deletion vector");
     }
     if (filtersDeletedRows) {
       ValidationUtils.checkArgument(deletionVectorSupport != null, "Reading a deletion vector needs the deletion vector support of the table format");

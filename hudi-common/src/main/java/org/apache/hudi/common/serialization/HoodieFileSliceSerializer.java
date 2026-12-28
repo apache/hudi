@@ -38,8 +38,12 @@ public class HoodieFileSliceSerializer implements CustomSerializer<List<FileSlic
     List<FileSliceDTO> fileSliceDTOs = input.stream().map(FileSliceDTO::fromFileSlice).collect(Collectors.toList());
     // The DTO of a file slice does not carry its deletion vector, so the deletion vectors are written beside the DTOs
     List<DeletionVectorRef> deletionVectors = new ArrayList<>(input.size());
-    input.forEach(fileSlice -> deletionVectors.add(fileSlice.getDeletionVector().orElse(null)));
-    return SerializationUtils.serialize(new Object[] {fileSliceDTOs, deletionVectors});
+    List<Boolean> deletionVectorsResolved = new ArrayList<>(input.size());
+    input.forEach(fileSlice -> {
+      deletionVectors.add(fileSlice.getDeletionVector().orElse(null));
+      deletionVectorsResolved.add(fileSlice.isDeletionVectorResolved());
+    });
+    return SerializationUtils.serialize(new Object[] {fileSliceDTOs, deletionVectors, deletionVectorsResolved});
   }
 
   @Override
@@ -47,11 +51,11 @@ public class HoodieFileSliceSerializer implements CustomSerializer<List<FileSlic
     Object[] fields = SerializationUtils.deserialize(bytes);
     List<FileSliceDTO> fileSliceDTOs = (List<FileSliceDTO>) fields[0];
     List<DeletionVectorRef> deletionVectors = (List<DeletionVectorRef>) fields[1];
+    List<Boolean> deletionVectorsResolved = (List<Boolean>) fields[2];
     List<FileSlice> fileSlices = new ArrayList<>(fileSliceDTOs.size());
     for (int i = 0; i < fileSliceDTOs.size(); i++) {
       FileSlice fileSlice = FileSliceDTO.toFileSlice(fileSliceDTOs.get(i));
-      DeletionVectorRef deletionVector = deletionVectors.get(i);
-      fileSlices.add(deletionVector == null ? fileSlice : fileSlice.withDeletionVector(deletionVector));
+      fileSlices.add(deletionVectorsResolved.get(i) ? fileSlice.withDeletionVector(deletionVectors.get(i)) : fileSlice);
     }
     return fileSlices;
   }

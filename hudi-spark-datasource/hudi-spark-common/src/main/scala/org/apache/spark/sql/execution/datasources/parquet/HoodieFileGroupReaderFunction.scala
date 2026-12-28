@@ -19,7 +19,7 @@ package org.apache.spark.sql.execution.datasources.parquet
 
 import org.apache.hudi.{HoodiePartitionCDCFileGroupMapping, HoodiePartitionFileSliceMapping, HoodieSchemaConversionUtils, HoodieTableSchema, SparkAdapterSupport, SparkFileFormatInternalRowReaderContext}
 import org.apache.hudi.cdc.{CDCFileGroupIterator, HoodieCDCFileGroupSplit, HoodieCDCFileIndex}
-import org.apache.hudi.common.DeletionVectorSupport
+import org.apache.hudi.common.{DeletionVectorRef, DeletionVectorSupport}
 import org.apache.hudi.common.config.{HoodieReaderConfig, TypedProperties}
 import org.apache.hudi.common.fs.FSUtils
 import org.apache.hudi.common.model.FileSlice
@@ -203,6 +203,10 @@ private[parquet] class HoodieFileGroupReaderFunction(baseFileReader: Broadcast[S
     }
   }
 
+  /** The deletion vector of the slice, or null, which the file group reader takes as not resolved, when it was not. */
+  private def resolvedDeletionVector(fileSlice: FileSlice): HOption[DeletionVectorRef] =
+    if (fileSlice.isDeletionVectorResolved) fileSlice.getDeletionVector else null
+
   private def scanReturnsBatch(state: HoodieFileGroupReadState): Boolean =
     state.readerProps.getBoolean(SCAN_RETURNS_BATCH_KEY, false)
 
@@ -266,7 +270,7 @@ private[parquet] class HoodieFileGroupReaderFunction(baseFileReader: Broadcast[S
           .withStart(file.start)
           .withLength(baseFileLength)
           .withShouldUseRecordPosition(state.shouldUseRecordPosition)
-          .withDeletionVector(fileSlice.getDeletionVector)
+          .withDeletionVector(resolvedDeletionVector(fileSlice))
           .withDeletionVectorSupport(state.deletionVectorSupport)
           .build()
       }
@@ -322,7 +326,7 @@ private[parquet] class HoodieFileGroupReaderFunction(baseFileReader: Broadcast[S
         .withStart(file.start)
         .withLength(baseFileLength)
         .withShouldUseRecordPosition(state.shouldUseRecordPosition)
-        .withDeletionVector(fileSlice.getDeletionVector)
+        .withDeletionVector(resolvedDeletionVector(fileSlice))
         .withDeletionVectorSupport(state.deletionVectorSupport)
         .build()
       val batches = closeOnFailure(reader) {

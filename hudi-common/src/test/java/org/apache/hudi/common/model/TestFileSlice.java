@@ -200,19 +200,24 @@ public class TestFileSlice {
     FileSlice baseOnly = new FileSlice(new HoodieFileGroupId(PARTITION_PATH, FILE_ID), BASE_INSTANT,
         new HoodieBaseFile("file://" + PARTITION_PATH + "/" + BASE_FILE_NAME), Collections.emptyList());
     assertFalse(baseOnly.requiresFileGroupReader());
+    assertFalse(baseOnly.isDeletionVectorResolved());
 
     DeletionVectorRef ref = FixedDeletionVectorRef.of(1L);
     FileSlice withDeletionVector = baseOnly.withDeletionVector(ref);
     assertSame(ref, withDeletionVector.getDeletionVector().get());
     assertTrue(withDeletionVector.requiresFileGroupReader());
+    assertTrue(withDeletionVector.isDeletionVectorResolved());
     assertNotEquals(baseOnly, withDeletionVector);
     // The slice it was copied from is unchanged, and a filtered copy keeps the deletion vector
     assertFalse(baseOnly.getDeletionVector().isPresent());
     assertSame(ref, withDeletionVector.filterLogFiles(logFile -> true).getDeletionVector().get());
+    assertTrue(new FileSlice(withDeletionVector).isDeletionVectorResolved());
 
     FileSlice cleared = withDeletionVector.withDeletionVector(null);
     assertFalse(cleared.getDeletionVector().isPresent());
     assertFalse(cleared.requiresFileGroupReader());
+    // Resolved to no deletion vector, which is the same slice as the one never resolved
+    assertTrue(cleared.isDeletionVectorResolved());
     assertEquals(baseOnly, cleared);
 
     FileSlice logOnly = new FileSlice(PARTITION_PATH, BASE_INSTANT, FILE_ID);

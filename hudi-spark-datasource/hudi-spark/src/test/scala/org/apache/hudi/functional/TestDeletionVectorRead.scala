@@ -21,16 +21,13 @@ package org.apache.hudi.functional
 import org.apache.hudi.{DataSourceReadOptions, DataSourceUtils, HoodieSparkUtils}
 import org.apache.hudi.DataSourceWriteOptions._
 import org.apache.hudi.common.config.{HoodieMetadataConfig, HoodieReaderConfig, HoodieStorageConfig}
-import org.apache.hudi.common.model.HoodieBaseFile
 import org.apache.hudi.common.table.HoodieTableConfig
 import org.apache.hudi.common.table.log.HoodieLogFormat
 import org.apache.hudi.common.table.log.block.HoodieLogBlock.HoodieLogBlockType
-import org.apache.hudi.common.table.timeline.{HoodieInstant, HoodieTimeline}
-import org.apache.hudi.common.table.view.HoodieTableFileSystemView
+import org.apache.hudi.common.table.timeline.HoodieInstant
 import org.apache.hudi.common.testutils.HoodieTestUtils
 import org.apache.hudi.common.util.{Option => HOption}
 import org.apache.hudi.config.{HoodieCompactionConfig, HoodieIndexConfig, HoodieWriteConfig}
-import org.apache.hudi.exception.HoodieNotSupportedException
 import org.apache.hudi.keygen.NonpartitionedKeyGenerator
 import org.apache.hudi.tableformat.DeletionVectorTestTableFormat
 import org.apache.hudi.testutils.SparkClientFunctionalTestHarness
@@ -39,12 +36,12 @@ import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.Path
 import org.apache.parquet.hadoop.ParquetFileReader
 import org.apache.parquet.hadoop.util.HadoopInputFile
-import org.apache.spark.sql.{DataFrame, SaveMode}
+import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.execution.FileSourceScanExec
 import org.apache.spark.sql.streaming.Trigger
 import org.junit.jupiter.api.{AfterEach, BeforeEach, Test}
-import org.junit.jupiter.api.Assertions.{assertEquals, assertFalse, assertThrows, assertTrue}
-import org.junit.jupiter.api.Assumptions.{assumeFalse, assumeTrue}
+import org.junit.jupiter.api.Assertions.{assertEquals, assertFalse, assertTrue}
+import org.junit.jupiter.api.Assumptions.assumeFalse
 import org.junit.jupiter.api.io.TempDir
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.CsvSource
@@ -59,7 +56,7 @@ import scala.collection.JavaConverters._
 /**
  * Reads tables whose table format stores deletes as deletion vectors, through each Spark query type.
  */
-class TestDeletionVectorRead extends SparkClientFunctionalTestHarness {
+class TestDeletionVectorRead extends SparkClientFunctionalTestHarness with DeletionVectorTables {
 
   private val vectorizedReaderKey = "spark.sql.parquet.enableVectorizedReader"
   private val maxPartitionBytesKey = "spark.sql.files.maxPartitionBytes"
@@ -575,96 +572,6 @@ class TestDeletionVectorRead extends SparkClientFunctionalTestHarness {
     deletePositions("a", commit, Set(0L))
     assertRefused(() => spark.read.format("hudi").load(basePath).collect(), "LSM reader")
   }
-
-  /** Rows are skipped by their Parquet row index, which Spark reads from 3.5 on. */
-  private def assumeParquetRowIndex(): Unit = assumeTrue(HoodieSparkUtils.gteqSpark3_5)
-
-  private def assertRefused(read: () => Any, expectedMessage: String = "deletion vector",
-                            expectedType: Class[_ <: Throwable] = classOf[HoodieNotSupportedException]): Unit = {
-    val error = assertThrows(classOf[Throwable], () => read())
-    val cause = Iterator.iterate(error)(_.getCause).takeWhile(_ != null).find(expectedType.isInstance)
-    assertTrue(cause.exists(_.getMessage.contains(expectedMessage)), s"Unexpected failure: $error")
-  }
-
-  /** Rows (key, name, ts, partition) for the given ids; ids below 10 are in partition a, the others in b. */
-  private def rows(ids: Range): Seq[(String, String, Long, String)] =
-    ids.map(id => (id.toString, s"name-$id", id.toLong, if (id < 10) "a" else "b"))
-
-  private def readRows(df: DataFrame): Seq[(String, String, Long, String)] =
-    df.select("id", "name", "ts", "p").collect()
-      .map(row => (row.getString(0), row.getString(1), row.getLong(2), row.getString(3)))
-      .toSeq.sortBy(_._1.toInt)
-
-  /** Writes the rows as one commit and returns its instant. */
-  private def write(tableType: String, data: Seq[(String, String, Long, String)], operation: String,
-                    extraOptions: Map[String, String] = Map.empty): HoodieInstant = {
-    val sparkSession = spark
-    import sparkSession.implicits._
-    writeFrame(tableType, data.toDF("id", "name", "ts", "p"), operation, extraOptions)
-  }
-
-  private def writeFrame(tableType: String, data: DataFrame, operation: String, extraOptions: Map[String, String]): HoodieInstant = {
-    data.coalesce(1).write.format("hudi")
-      .option(HoodieTableConfig.NAME.key, "deletion_vector_test")
-      .option(TABLE_TYPE.key, tableType)
-      .option(OPERATION.key, operation)
-      .option(RECORDKEY_FIELD.key, "id")
-      .option(PRECOMBINE_FIELD.key, "ts")
-      .option(PARTITIONPATH_FIELD.key, "p")
-      .option(HoodieTableConfig.TABLE_FORMAT.key, DeletionVectorTestTableFormat.NAME)
-      .option("hoodie.insert.shuffle.parallelism", "1")
-      .option("hoodie.upsert.shuffle.parallelism", "1")
-      .options(extraOptions)
-      .mode(SaveMode.Append)
-      .save(basePath)
-    registerCommits().lastInstant().get()
-  }
-
-  /** Records the completed commits of the table in the table format, and returns them. */
-  private def registerCommits(): HoodieTimeline = {
-    val completed = HoodieTestUtils.createMetaClient(storageConf(), basePath).getActiveTimeline.getCommitsTimeline.filterCompletedInstants()
-    completed.getInstants.asScala.foreach(DeletionVectorTestTableFormat.commit)
-    completed
-  }
-
-  /** Runs the function on the file slices of the latest completed commit. */
-  private def withFileSystemView[T](read: HoodieTableFileSystemView => T): T = {
-    val metaClient = HoodieTestUtils.createMetaClient(storageConf(), basePath)
-    val view = HoodieTableFileSystemView.fileListingBasedFileSystemView(context(), metaClient,
-      metaClient.getActiveTimeline.getCommitsTimeline.filterCompletedInstants())
-    try {
-      read(view)
-    } finally {
-      view.close()
-    }
-  }
-
-  /** The latest base files of a partition. */
-  private def baseFiles(partition: String): Seq[HoodieBaseFile] =
-    withFileSystemView(view => view.getLatestBaseFiles(partition).iterator().asScala.toList)
-
-  /** The base file of the only file group of a partition. */
-  private def baseFile(partition: String): HoodieBaseFile = {
-    val files = baseFiles(partition)
-    assertEquals(1, files.size, s"Partition $partition has one file group")
-    files.head
-  }
-
-  /** Deletes positions of the base file of a partition from the given commit on, and returns the keys deleted. */
-  private def deletePositions(partition: String, from: HoodieInstant, positions: Set[Long]): Set[String] =
-    deletePositionsOf(baseFile(partition), from, positions)
-
-  /** Deletes positions of a base file from the given commit on, and returns the keys deleted. */
-  private def deletePositionsOf(file: HoodieBaseFile, from: HoodieInstant, positions: Set[Long]): Set[String] = {
-    // The rows of a file come back in file order, so a row's ordinal is its position in the file
-    val keysInFileOrder = spark.read.parquet(file.getPath).select("_hoodie_record_key").collect().map(_.getString(0))
-    DeletionVectorTestTableFormat.delete(file.getFileName, from, positions.map(Long.box).asJava)
-    positions.map(position => keysInFileOrder(position.toInt))
-  }
-
-  /** The (key, name) of the rows of a base file; they come back in file order, so a row's ordinal is its position. */
-  private def rowsInFileOrder(file: HoodieBaseFile): Seq[(String, String)] =
-    spark.read.parquet(file.getPath).select("_hoodie_record_key", "name").collect().map(row => (row.getString(0), row.getString(1))).toSeq
 
   /** Per latest base file of partitions a and b, the positions of its rows other than the given live rows. */
   private def positionsOfRowsNotIn(live: Seq[(String, String, Long, String)]): Map[String, Set[Long]] = {

@@ -65,9 +65,14 @@ class TestResolvedDeletionVectors {
     assertEquals(Option.of(FixedDeletionVectorRef.of(2L)), attached.get(0).getDeletionVector());
     assertFalse(attached.get(1).getDeletionVector().isPresent());
     assertEquals(Option.of(FixedDeletionVectorRef.of(3L)), attached.get(2).getDeletionVector());
-    assertSame(untouched, attached.get(3));
+    // A base file without a deletion vector is resolved too; a slice without a base file has nothing to resolve
+    assertEquals(untouched, attached.get(3));
+    assertFalse(attached.get(3).getDeletionVector().isPresent());
+    assertTrue(attached.subList(0, 4).stream().allMatch(FileSlice::isDeletionVectorResolved));
     assertSame(withoutBaseFile, attached.get(4));
+    assertFalse(attached.get(4).isDeletionVectorResolved());
     // The input slices are not changed
+    assertFalse(untouched.isDeletionVectorResolved());
     assertFalse(deleted.getDeletionVector().isPresent());
     assertEquals(Option.of(FixedDeletionVectorRef.of(1L)), replaced.getDeletionVector());
   }

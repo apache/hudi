@@ -78,9 +78,7 @@ public final class ResolvedDeletionVectors implements Serializable {
     if (ref == null) {
       throw new HoodieException("The table format resolved no deletion vector entry for base file " + baseFilePath);
     }
-    if (!ref.isPresent() && !fileSlice.getDeletionVector().isPresent()) {
-      return fileSlice;
-    }
+    // A copy even without a deletion vector, as it records that the deletion vector was resolved
     return fileSlice.withDeletionVector(ref.orElse(null));
   }
 }

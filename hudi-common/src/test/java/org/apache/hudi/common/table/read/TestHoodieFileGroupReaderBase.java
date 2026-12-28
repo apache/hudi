@@ -68,6 +68,7 @@ import org.apache.hudi.common.util.collection.ClosableIterator;
 import org.apache.hudi.common.util.collection.ExternalSpillableMap;
 import org.apache.hudi.common.util.collection.Pair;
 import org.apache.hudi.exception.HoodieException;
+import org.apache.hudi.exception.HoodieNotSupportedException;
 import org.apache.hudi.keygen.constant.KeyGeneratorOptions;
 import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StorageConfiguration;
@@ -117,6 +118,7 @@ import static org.apache.hudi.common.table.HoodieTableConfig.RECORD_MERGE_STRATE
 import static org.apache.hudi.common.testutils.HoodieTestDataGenerator.TRIP_EXAMPLE_SCHEMA;
 import static org.apache.hudi.common.testutils.HoodieTestUtils.getLogFileListFromFileSlice;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -954,6 +956,33 @@ public abstract class TestHoodieFileGroupReaderBase<T> {
     assertTrue(noRowIndex.getMessage().contains("Parquet row index"), noRowIndex.getMessage());
   }
 
+  /**
+   * On a table with deletion vectors a slice whose deletion vector was not resolved is refused, as its deletes may live
+   * only there; a slice resolved to no deletion vector reads in full, as does an unresolved slice of any other table.
+   */
+  @Test
+  void testRefuseUnresolvedDeletionVectorOnTableWithDeletionVectors() throws Exception {
+    Map<String, String> writeConfigs = new HashMap<>(getCommonConfigs(RecordMergeMode.COMMIT_TIME_ORDERING, true));
+    try (HoodieTestDataGenerator dataGen = new HoodieTestDataGenerator(0xDEEF)) {
+      commitToTable(dataGen.generateInserts("001", 100), INSERT.value(), true, writeConfigs);
+    }
+    HoodieTableMetaClient metaClient = HoodieTestUtils.createMetaClient(getStorageConf(), getBasePath());
+    HoodieSchema schema = new TableSchemaResolver(metaClient).getTableSchema();
+    TypedProperties props = buildProperties(metaClient, RecordMergeMode.COMMIT_TIME_ORDERING);
+    FileSlice fileSlice = getFileSlicesToRead(getStorageConf(), getBasePath(), metaClient, true, 0).get(0);
+    List<HoodieTestDataGenerator.RecordIdentifier> allRows = readWithDeletionVector(metaClient, schema, schema, props, fileSlice, null, false);
+    assertFalse(allRows.isEmpty());
+
+    // The table format that holds the deletion vectors is not on the classpath here, so only the reader sees the property
+    metaClient.getTableConfig().setValue(HoodieTableConfig.DELETION_VECTORS_ENABLE, "true");
+    HoodieNotSupportedException unresolved = assertThrows(HoodieNotSupportedException.class, () -> newDeletionVectorReader(
+        metaClient, schema, schema, props, fileSlice.getBaseFile(), fileSlice, null, new TestDeletionVectorSupport(), false));
+    assertTrue(unresolved.getMessage().contains("without resolving its deletion vector"), unresolved.getMessage());
+    // A slice without a base file has no deletion vector to resolve
+    newDeletionVectorReader(metaClient, schema, schema, props, Option.empty(), fileSlice, null, new TestDeletionVectorSupport(), false).close();
+    assertEquals(allRows, readWithDeletionVector(metaClient, schema, schema, props, fileSlice, Option.empty(), false));
+  }
+
   private List<HoodieTestDataGenerator.RecordIdentifier> readWithDeletionVector(HoodieTableMetaClient metaClient, HoodieSchema dataSchema, HoodieSchema requestedSchema,
                                                                                 TypedProperties props, FileSlice fileSlice, Option<DeletionVectorRef> deletionVector,
                                                                                 boolean shouldUseRecordPosition) throws IOException {
@@ -971,7 +1000,7 @@ public abstract class TestHoodieFileGroupReaderBase<T> {
          ClosableIterator<T> iterator = reader.getClosableIterator()) {
       while (iterator.hasNext()) {
         T record = iterator.next();
-        if (deletionVector.isPresent()) {
+        if (deletionVector != null && deletionVector.isPresent()) {
           assertEquals(requestedSchema.getFields().size(), getFieldCount(record), "The row index read to skip deleted rows is not returned");
         }
         // Converted at once, as an engine can reuse the record object for the next record
