@@ -144,10 +144,19 @@ public class FileGroupReaderSchemaHandler<T> {
   }
 
   public Option<UnaryOperator<T>> getOutputConverter() {
-    if (!areSchemasProjectionEquivalent(requiredSchema, requestedSchema)) {
-      return Option.of(readerContext.getRecordContext().projectRecord(requiredSchema, requestedSchema));
+    Option<UnaryOperator<T>> schemaConverter = !areSchemasProjectionEquivalent(requiredSchema, requestedSchema)
+        ? Option.of(readerContext.getRecordContext().projectRecord(requiredSchema, requestedSchema))
+        : Option.empty();
+    Option<UnaryOperator<T>> outputProjection = readerContext.getOutputRecordProjection(requestedSchema);
+    if (outputProjection != null && outputProjection.isPresent()) {
+      UnaryOperator<T> post = outputProjection.get();
+      if (schemaConverter.isPresent()) {
+        UnaryOperator<T> pre = schemaConverter.get();
+        return Option.of(record -> post.apply(pre.apply(record)));
+      }
+      return outputProjection;
     }
-    return Option.empty();
+    return schemaConverter;
   }
 
   public Pair<HoodieSchema, Map<String, String>> getRequiredSchemaForFileAndRenamedColumns(StoragePath path) {

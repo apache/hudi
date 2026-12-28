@@ -170,8 +170,9 @@ public interface UpdateProcessor<T> {
           if (hoodieRecord.shouldIgnore(recordSchema, properties)) {
             return null;
           } else {
-            HoodieSchema readerSchema = readerContext.getSchemaHandler().getRequestedSchema();
-            // If the record schema is different from the reader schema, rewrite the record using the payload methods to ensure consistency with legacy writer paths
+            HoodieSchema readerSchema = readerContext.getSchemaHandler().getRequiredSchema();
+            // Rewrite to the reader's required schema (matching base and merged records); the file
+            // group reader's output converter projects requiredSchema down to requestedSchema afterwards.
             hoodieRecord.rewriteRecordWithNewSchema(recordSchema, properties, readerSchema).toIndexedRecord(readerSchema, properties)
                 .ifPresent(rewrittenRecord -> mergedRecord.replaceRecord(readerContext.getRecordContext().convertAvroRecord(rewrittenRecord.getData())));
           }

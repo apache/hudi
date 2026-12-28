@@ -22,6 +22,7 @@ package org.apache.hudi.common.table.read;
 import org.apache.hudi.common.config.RecordMergeMode;
 import org.apache.hudi.common.config.TypedProperties;
 import org.apache.hudi.common.engine.HoodieReaderContext;
+import org.apache.hudi.common.engine.RecordContext;
 import org.apache.hudi.common.fs.FSUtils;
 import org.apache.hudi.common.model.DefaultHoodieRecordPayload;
 import org.apache.hudi.common.model.HoodieFileFormat;
@@ -58,6 +59,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -368,5 +370,49 @@ public class TestFileGroupReaderSchemaHandler extends SchemaHandlerTestBase {
     HoodieSchema actualSchema = schemaHandler.generateRequiredSchema(deleteContext);
 
     assertEquals(expectedSchema, actualSchema);
+  }
+
+  @Test
+  public void testOutputConverterComposesReaderContextOutputProjection() throws IOException {
+    when(hoodieTableConfig.populateMetaFields()).thenReturn(true);
+    when(hoodieTableConfig.isRecordKeyPopulated()).thenReturn(true);
+    HoodieSchema requestedSchema = generateProjectionSchema("begin_lat", "rider");
+
+    // Projection-equivalent required/requested schemas: only the reader-context output projection runs.
+    HoodieReaderContext<String> noSchemaProjContext = new StubbedReaderContext(hoodieTableConfig, false) {
+      @Override
+      public Option<UnaryOperator<String>> getOutputRecordProjection(HoodieSchema schema) {
+        assertEquals(requestedSchema, schema);
+        return Option.of(record -> record + ":post");
+      }
+    };
+    noSchemaProjContext.setHasLogFiles(false);
+    noSchemaProjContext.setHasBootstrapBaseFile(false);
+    FileGroupReaderSchemaHandler<String> noSchemaProjHandler =
+        createSchemaHandler(noSchemaProjContext, DATA_SCHEMA, requestedSchema, false);
+    Option<UnaryOperator<String>> directConverter = noSchemaProjHandler.getOutputConverter();
+    assertTrue(directConverter.isPresent());
+    assertEquals("row:post", directConverter.get().apply("row"));
+
+    // Distinct required/requested schemas: schema projection runs first, then output projection.
+    setupMORTable(RecordMergeMode.CUSTOM, false, hoodieTableConfig);
+    HoodieRecordMerger merger = mockRecordMerger(false, new String[0]);
+    HoodieReaderContext<String> morReaderContext = mock(HoodieReaderContext.class);
+    RecordContext<String> mockRecordContext = mock(RecordContext.class);
+    when(morReaderContext.getInstantRange()).thenReturn(Option.empty());
+    when(morReaderContext.getHasLogFiles()).thenReturn(true);
+    when(morReaderContext.getHasBootstrapBaseFile()).thenReturn(false);
+    when(morReaderContext.getNeedsBootstrapMerge()).thenReturn(false);
+    when(morReaderContext.getRecordMerger()).thenReturn(Option.of(merger));
+    when(morReaderContext.getRecordContext()).thenReturn(mockRecordContext);
+    when(mockRecordContext.projectRecord(DATA_SCHEMA, requestedSchema))
+        .thenReturn(record -> record + ":schema");
+    when(morReaderContext.getOutputRecordProjection(requestedSchema))
+        .thenReturn(Option.of(record -> record + ":post"));
+    FileGroupReaderSchemaHandler<String> composedHandler =
+        createSchemaHandler(morReaderContext, DATA_SCHEMA, requestedSchema, false);
+    Option<UnaryOperator<String>> composedConverter = composedHandler.getOutputConverter();
+    assertTrue(composedConverter.isPresent());
+    assertEquals("row:schema:post", composedConverter.get().apply("row"));
   }
 }

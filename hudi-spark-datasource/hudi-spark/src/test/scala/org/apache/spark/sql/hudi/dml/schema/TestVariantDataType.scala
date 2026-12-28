@@ -21,18 +21,22 @@ package org.apache.spark.sql.hudi.dml.schema
 
 import org.apache.hudi.{DataSourceReadOptions, HoodieSparkUtils}
 import org.apache.hudi.common.avro.VariantShreddingRuntime
+import org.apache.hudi.common.config.RecordMergeMode
 import org.apache.hudi.common.fs.FSUtils
+import org.apache.hudi.common.model.{DefaultHoodieRecordPayload, HoodieRecord, HoodieRecordMerger, WriteOperationType}
 import org.apache.hudi.common.model.HoodieRecord.HoodieRecordType
-import org.apache.hudi.common.model.WriteOperationType
 import org.apache.hudi.common.schema.HoodieSchema
 import org.apache.hudi.common.schema.internal.HoodieSchemaException
 import org.apache.hudi.common.table.TableSchemaResolver
 import org.apache.hudi.common.table.log.block.HoodieLogBlock.HoodieLogBlockType
+import org.apache.hudi.common.table.read.CustomPayloadForTesting
 import org.apache.hudi.common.testutils.HoodieTestUtils
-import org.apache.hudi.common.util.StringUtils
+import org.apache.hudi.common.util.{Option => HOption, OrderingValues, StringUtils}
 import org.apache.hudi.testutils.DataSourceTestUtils
 import org.apache.hudi.testutils.HoodieClientTestUtils.createMetaClient
 
+import org.apache.avro.Schema
+import org.apache.avro.generic.{GenericData, GenericRecord, IndexedRecord}
 import org.apache.hadoop.fs.{Path => HadoopPath}
 import org.apache.parquet.schema.Type
 import org.apache.spark.sql.{Row, SaveMode}
@@ -42,6 +46,10 @@ import org.apache.spark.sql.hudi.command.CreateHoodieTableCommand
 import org.apache.spark.sql.hudi.common.HoodieSparkSqlTestBase
 import org.apache.spark.sql.hudi.common.HoodieSparkSqlTestBase.getLastCommitMetadata
 import org.apache.spark.sql.types.{ArrayType, BinaryType, DataType, LongType, MapType, MetadataBuilder, StringType, StructField, StructType}
+
+import java.util.Properties
+
+import scala.collection.JavaConverters._
 
 class TestVariantDataType extends HoodieSparkSqlTestBase with VariantShreddingTestSupport {
 
@@ -196,6 +204,259 @@ class TestVariantDataType extends HoodieSparkSqlTestBase with VariantShreddingTe
         Seq(1, "row1", "{\"new_field\":123,\"updated\":true}", 1000)
       )
     })
+  }
+
+  test("Test payload-based MOR table reads VARIANT under PushVariantIntoScan") {
+    assume(HoodieSparkUtils.gteqSpark4_1, "PushVariantIntoScan requires Spark 4.1 or higher")
+
+    val mergePayloadClass = classOf[RetainOlderVariantOnNullPayload].getName
+    // Sweep native shredded parquet logs (default table version) and avro data blocks (table
+    // version 9). Both log paths must keep native VariantVal during the payload Avro merge and
+    // apply the PushVariantIntoScan projection once on reader output.
+    Seq(
+      ("parquet-logs-shredded", HoodieRecordType.SPARK, Seq(
+        "hoodie.parquet.variant.write.shredding.enabled = 'true'",
+        "hoodie.parquet.variant.force.shredding.schema.for.test = 'key string'",
+        "hoodie.parquet.small.file.limit = '0'")),
+      ("avro-logs", HoodieRecordType.AVRO, Seq(
+        "hoodie.write.table.version = '9'",
+        "hoodie.parquet.small.file.limit = '0'"))
+    ).foreach { case (leg, recordType, extraProps) =>
+      withRecordType(Seq(recordType))(withTempDir { tmp =>
+        val tableName = generateTableName
+        val tablePath = tmp.getCanonicalPath
+        createVariantTable(tableName, tablePath, "mor", props = Seq(
+          s"payloadClass = '$mergePayloadClass'",
+          "hoodie.compact.inline = 'false'") ++ extraProps)
+
+        val tableConfig = createMetaClient(spark, tablePath).getTableConfig
+        assertResult(RecordMergeMode.CUSTOM)(tableConfig.getRecordMergeMode)
+        assertResult(HoodieRecordMerger.PAYLOAD_BASED_MERGE_STRATEGY_UUID)(tableConfig.getRecordMergeStrategyId)
+
+        // Commit 1 -> file group 1 (base file, later merged with logs).
+        spark.sql(
+          s"""
+             |insert into $tableName values
+             |  (1, parse_json('{"key":"value1","num":1}'), 1000),
+             |  (2, parse_json('{"key":"value2","num":2}'), 1000),
+             |  (3, parse_json('{"key":"base3","num":3}'), 1000),
+             |  (4, parse_json('{"key":"keep4","num":4}'), 1000),
+             |  (5, null, 1000)
+           """.stripMargin)
+
+        // Commit 2 -> file group 2 (base-only slice with no log files, keeps native Parquet projection).
+        spark.sql(
+          s"""
+             |insert into $tableName values
+             |  (7, parse_json('{"key":"base7","num":7}'), 1000)
+           """.stripMargin)
+
+        // Updates into file group 1 exercising every HoodieAvroRecordMerger return branch:
+        // id=1: log wins (newer returned); id=2: untouched base-only key in a slice with log;
+        // id=3: base wins (older returned via SENTINEL); id=4: payload reads base's variant from
+        // convertToAvroRecord(baseRow) and returns a newly constructed merged GenericRecord;
+        // id=5: SQL NULL variant stays NULL struct.
+        spark.sql(s"""update $tableName set v = parse_json('{"key":"updated1","num":10}'), ts = 1001 where id = 1""")
+        spark.sql(s"""update $tableName set v = parse_json('{"key":"stale3","num":99}'), ts = 500 where id = 3""")
+        spark.sql(s"""update $tableName set v = null, ts = 1002 where id = 4""")
+
+        if (leg == "parquet-logs-shredded") {
+          assertVariantLayout(tablePath, shredded = true, leg)
+        } else {
+          val blockTypes = listLogBlockTypes(tablePath)
+          assert(blockTypes.contains(HoodieLogBlockType.AVRO_DATA_BLOCK),
+            s"[$leg] expected an avro data block, found: $blockTypes")
+          assert(!blockTypes.contains(HoodieLogBlockType.PARQUET_DATA_BLOCK),
+            s"[$leg] expected no parquet data block, found: $blockTypes")
+        }
+
+        Seq(true, false).foreach { pushed =>
+          Seq("true", "false").foreach { usePositions =>
+            withSQLConf(
+              "spark.sql.variant.pushVariantIntoScan" -> pushed.toString,
+              "hoodie.merge.use.record.positions" -> usePositions) {
+              val castSql = s"select id, cast(v as string), ts from $tableName order by id"
+              assert(variantProjectionPushedIntoScan(castSql) == pushed,
+                s"[$leg, pushed=$pushed, pos=$usePositions] unexpected PushVariantIntoScan state for $castSql")
+              checkAnswer(castSql)(
+                Seq(1, "{\"key\":\"updated1\",\"num\":10}", 1001),
+                Seq(2, "{\"key\":\"value2\",\"num\":2}", 1000),
+                Seq(3, "{\"key\":\"base3\",\"num\":3}", 1000),
+                Seq(4, "{\"key\":\"keep4\",\"num\":4}", 1002),
+                Seq(5, null, 1000),
+                Seq(7, "{\"key\":\"base7\",\"num\":7}", 1000)
+              )
+
+              val extractSql =
+                s"select id, variant_get(v, '$$.key', 'string'), variant_get(v, '$$.num', 'int') from $tableName order by id"
+              assert(variantProjectionPushedIntoScan(extractSql) == pushed,
+                s"[$leg, pushed=$pushed, pos=$usePositions] unexpected PushVariantIntoScan state for $extractSql")
+              checkAnswer(extractSql)(
+                Seq(1, "updated1", 10),
+                Seq(2, "value2", 2),
+                Seq(3, "base3", 3),
+                Seq(4, "keep4", 4),
+                Seq(5, null, null),
+                Seq(7, "base7", 7)
+              )
+
+              val nullFilterSql = s"select id from $tableName where v is null order by id"
+              assert(variantProjectionPushedIntoScan(nullFilterSql) == pushed,
+                s"[$leg, pushed=$pushed, pos=$usePositions] unexpected PushVariantIntoScan state for $nullFilterSql")
+              checkAnswer(nullFilterSql)(Seq(5))
+
+              val valueFilterSql = s"select id from $tableName where variant_get(v, '$$.key', 'string') = 'keep4' order by id"
+              assert(variantProjectionPushedIntoScan(valueFilterSql) == pushed,
+                s"[$leg, pushed=$pushed, pos=$usePositions] unexpected PushVariantIntoScan state for $valueFilterSql")
+              checkAnswer(valueFilterSql)(Seq(4))
+
+              // Request all table columns (including meta fields) so requiredSchema and
+              // requestedSchema are projection-equivalent when positional merge is off.
+              val fullSchemaSql =
+                s"select _hoodie_commit_time, _hoodie_commit_seqno, _hoodie_record_key, " +
+                  s"_hoodie_partition_path, _hoodie_file_name, id, cast(v as string), ts from $tableName order by id"
+              assert(variantProjectionPushedIntoScan(fullSchemaSql) == pushed,
+                s"[$leg, pushed=$pushed, pos=$usePositions] unexpected PushVariantIntoScan state for $fullSchemaSql")
+              val fullRows = spark.sql(fullSchemaSql).collect()
+              assertResult(Seq(
+                (1, "{\"key\":\"updated1\",\"num\":10}", 1001L),
+                (2, "{\"key\":\"value2\",\"num\":2}", 1000L),
+                (3, "{\"key\":\"base3\",\"num\":3}", 1000L),
+                (4, "{\"key\":\"keep4\",\"num\":4}", 1002L),
+                (5, null, 1000L),
+                (7, "{\"key\":\"base7\",\"num\":7}", 1000L)
+              ))(fullRows.map(r => (r.getInt(5), r.getString(6), r.getLong(7))).toSeq)
+            }
+          }
+        }
+      })
+    }
+
+    // Log-only MOR table with custom payload (exercises PayloadUpdateProcessor.handleNonDeletes
+    // with both column-subset projection and full-schema projection).
+    withTempDir { tmp =>
+      val tableName = generateTableName
+      val tablePath = tmp.getCanonicalPath
+      createVariantTable(tableName, tablePath, "mor", props = Seq(
+        s"payloadClass = '${classOf[CustomPayloadForTesting].getName}'",
+        "hoodie.index.type = 'INMEMORY'",
+        "hoodie.compact.inline = 'false'"))
+
+      spark.sql(
+        s"""
+           |insert into $tableName values
+           |  (1, parse_json('{"key":"log1","num":11}'), 1000),
+           |  (2, null, 1000)
+         """.stripMargin)
+      assertResult(true)(DataSourceTestUtils.isLogFileOnly(tablePath))
+
+      Seq(true, false).foreach { pushed =>
+        withSQLConf("spark.sql.variant.pushVariantIntoScan" -> pushed.toString) {
+          val subsetSql = s"select id, cast(v as string) from $tableName order by id"
+          assert(variantProjectionPushedIntoScan(subsetSql) == pushed,
+            s"[log-only, pushed=$pushed] unexpected PushVariantIntoScan state for $subsetSql")
+          checkAnswer(subsetSql)(
+            Seq(1, "{\"key\":\"log1\",\"num\":11}"),
+            Seq(2, null)
+          )
+
+          val extractSql = s"select id, variant_get(v, '$$.key', 'string') from $tableName order by id"
+          assert(variantProjectionPushedIntoScan(extractSql) == pushed,
+            s"[log-only, pushed=$pushed] unexpected PushVariantIntoScan state for $extractSql")
+          checkAnswer(extractSql)(
+            Seq(1, "log1"),
+            Seq(2, null)
+          )
+
+          val fullSql =
+            s"select _hoodie_commit_time, _hoodie_commit_seqno, _hoodie_record_key, " +
+              s"_hoodie_partition_path, _hoodie_file_name, id, cast(v as string), ts from $tableName order by id"
+          val fullRows = spark.sql(fullSql).collect()
+          assertResult(Seq((1, "{\"key\":\"log1\",\"num\":11}", 1000L), (2, null, 1000L)))(
+            fullRows.map(r => (r.getInt(5), r.getString(6), r.getLong(7))).toSeq)
+        }
+      }
+
+      // Compact the log-only slice into a base file, then append a new log-only key into that
+      // same slice so positional merge (requiredSchema with _tmp_metadata_row_index) also runs
+      // PayloadUpdateProcessor on a log-only key.
+      spark.sql(s"call run_compaction(op => 'scheduleandexecute', table => '$tableName', " +
+        "options => 'hoodie.compact.inline.max.delta.commits=1')")
+      assertResult(false)(DataSourceTestUtils.isLogFileOnly(tablePath))
+      spark.sql(s"""insert into $tableName values (3, parse_json('{"key":"log3","num":33}'), 1000)""")
+      assertSingleFileGroup(tablePath, "base+log log-only key")
+
+      Seq(true, false).foreach { pushed =>
+        withSQLConf(
+          "spark.sql.variant.pushVariantIntoScan" -> pushed.toString,
+          "hoodie.merge.use.record.positions" -> "true") {
+          val subsetSql = s"select id, cast(v as string) from $tableName order by id"
+          assert(variantProjectionPushedIntoScan(subsetSql) == pushed,
+            s"[base+log log-only key, pushed=$pushed] unexpected PushVariantIntoScan state for $subsetSql")
+          checkAnswer(subsetSql)(
+            Seq(1, "{\"key\":\"log1\",\"num\":11}"),
+            Seq(2, null),
+            Seq(3, "{\"key\":\"log3\",\"num\":33}")
+          )
+        }
+      }
+    }
+  }
+
+  test("Test payload-based MOR table reads nested struct VARIANT under PushVariantIntoScan") {
+    assume(HoodieSparkUtils.gteqSpark4_1, "PushVariantIntoScan requires Spark 4.1 or higher")
+
+    withNestedOnlyVariantTable(
+      "payload nested mor",
+      "mor",
+      props = Seq(
+        s"payloadClass = '${classOf[CustomPayloadForTesting].getName}'",
+        "hoodie.compact.inline = 'false'"),
+      recordTypes = Seq(HoodieRecordType.SPARK),
+      structMembers = "inner: variant, other: int") { (tableName, _, leg) =>
+      spark.sql(
+        s"""
+           |insert into $tableName values
+           |  (1, named_struct('inner', parse_json('{"k":"n1"}'), 'other', 10), 1000),
+           |  (2, named_struct('inner', parse_json('{"k":"n2"}'), 'other', 20), 1000),
+           |  (3, null, 1000),
+           |  (4, named_struct('inner', cast(null as variant), 'other', 40), 1000)
+         """.stripMargin)
+      spark.sql(
+        s"""
+           |update $tableName
+           |set s = named_struct('inner', parse_json('{"k":"n1-upd"}'), 'other', 11), ts = 1001
+           |where id = 1
+         """.stripMargin)
+
+      Seq(true, false).foreach { pushed =>
+        withSQLConf("spark.sql.variant.pushVariantIntoScan" -> pushed.toString) {
+          // Prunes sibling `s.other` while pushing extraction into `s.inner`.
+          val prunedSql = s"select id, variant_get(s.inner, '$$.k', 'string') from $tableName order by id"
+          assert(variantProjectionPushedIntoScan(prunedSql) == pushed,
+            s"[$leg, pushed=$pushed] unexpected PushVariantIntoScan state for $prunedSql")
+          checkAnswer(prunedSql)(
+            Seq(1, "n1-upd"),
+            Seq(2, "n2"),
+            Seq(3, null),
+            Seq(4, null)
+          )
+
+          // Keeps sibling `s.other` and verifies null enclosing struct vs null inner variant.
+          val fullStructSql =
+            s"select id, variant_get(s.inner, '$$.k', 'string'), s.other, s is null, s.inner is null " +
+              s"from $tableName order by id"
+          assert(variantProjectionPushedIntoScan(fullStructSql) == pushed,
+            s"[$leg, pushed=$pushed] unexpected PushVariantIntoScan state for $fullStructSql")
+          checkAnswer(fullStructSql)(
+            Seq(1, "n1-upd", 11, false, false),
+            Seq(2, "n2", 20, false, false),
+            Seq(3, null, null, true, true),
+            Seq(4, null, 40, false, true)
+          )
+        }
+      }
+    }
   }
 
   test("Test variants nested in structs, arrays and maps read back after an update") {
@@ -1554,4 +1815,40 @@ class TestVariantDataType extends HoodieSparkSqlTestBase with VariantShreddingTe
     }
   }
 
+}
+
+/**
+ * Custom payload used to exercise Avro round-trip merging of base and log VARIANT values:
+ * when the incoming update carries a null `v`, it copies `v` from the persisted base record
+ * into a newly constructed GenericRecord rather than returning either input reference directly.
+ */
+class RetainOlderVariantOnNullPayload(record: GenericRecord, orderingVal: Comparable[_])
+    extends DefaultHoodieRecordPayload(record, orderingVal) {
+
+  def this(record: HOption[GenericRecord]) =
+    this(if (record.isPresent) record.get else null, OrderingValues.getDefault)
+
+  override def combineAndGetUpdateValue(
+      currentValue: IndexedRecord,
+      schema: Schema,
+      properties: Properties): HOption[IndexedRecord] = {
+    val result = super.combineAndGetUpdateValue(currentValue, schema, properties)
+    if (!result.isPresent || (result.get eq HoodieRecord.SENTINEL)) {
+      result
+    } else {
+      val incoming = result.get.asInstanceOf[GenericRecord]
+      val current = currentValue.asInstanceOf[GenericRecord]
+      val variantField = schema.getField("v")
+      if (variantField != null && incoming.get(variantField.pos()) == null && current.get(variantField.pos()) != null) {
+        val merged = new GenericData.Record(schema)
+        schema.getFields.asScala.foreach { f =>
+          val value = if (f.pos() == variantField.pos()) current.get(f.pos()) else incoming.get(f.pos())
+          merged.put(f.pos(), value)
+        }
+        HOption.of(merged)
+      } else {
+        result
+      }
+    }
+  }
 }

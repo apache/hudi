@@ -41,6 +41,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Properties;
 import java.util.stream.Stream;
 
@@ -50,6 +51,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
@@ -178,7 +180,7 @@ class TestUpdateProcessor {
     } else {
       when(recordContext.convertToAvroRecord(merged.getRecord(), SCHEMA))
           .thenReturn((GenericRecord) ((SerializableIndexedRecord) merged.getRecord()).getData());
-      when(readerContext.getSchemaHandler().getRequestedSchema()).thenReturn(SCHEMA);
+      when(readerContext.getSchemaHandler().getRequiredSchema()).thenReturn(SCHEMA);
       when(recordContext.convertAvroRecord(any())).thenAnswer(invocationOnMock -> invocationOnMock.getArgument(0));
     }
 
@@ -192,6 +194,32 @@ class TestUpdateProcessor {
       verifyReadStats(readStats, 1, 0, 0);
       verify(updateCallback).onInsert(KEY, merged);
     }
+  }
+
+  @Test
+  void testHandleInsertWithPayloadRewritesToRequiredSchema() {
+    HoodieSchema requestedSchema = HoodieSchema.createRecord("TestReq", null, null,
+        Collections.singletonList(
+            HoodieSchemaField.of("key", HoodieSchema.create(HoodieSchemaType.STRING))));
+    when(readerContext.getRecordContext()).thenReturn(recordContext);
+    when(recordContext.getSchemaFromBufferRecord(any())).thenReturn(SCHEMA);
+    when(recordContext.seal(any(), any())).thenAnswer(invocationOnMock -> invocationOnMock.getArgument(1));
+    BufferedRecord<IndexedRecord> merged = getRecord("value2", null);
+    when(recordContext.decodeAvroSchema(merged.getSchemaId())).thenReturn(SCHEMA);
+    when(recordContext.convertToAvroRecord(merged.getRecord(), SCHEMA))
+        .thenReturn((GenericRecord) ((SerializableIndexedRecord) merged.getRecord()).getData());
+    when(readerContext.getSchemaHandler().getRequiredSchema()).thenReturn(SCHEMA);
+    when(readerContext.getSchemaHandler().getRequestedSchema()).thenReturn(requestedSchema);
+    when(recordContext.convertAvroRecord(any())).thenAnswer(invocationOnMock -> invocationOnMock.getArgument(0));
+
+    HoodieReadStats readStats = new HoodieReadStats();
+    UpdateProcessor.PayloadUpdateProcessor<IndexedRecord> processor = new UpdateProcessor.PayloadUpdateProcessor<>(
+        readStats, readerContext, false, new Properties(), DummyPayload.class.getName());
+    BufferedRecord<IndexedRecord> result = processor.processUpdate(KEY, null, merged, false);
+
+    assertEquals(SCHEMA.toAvroSchema(), result.getRecord().getSchema());
+    verify(readerContext.getSchemaHandler(), never()).getRequestedSchema();
+    verifyReadStats(readStats, 1, 0, 0);
   }
 
   @ParameterizedTest
