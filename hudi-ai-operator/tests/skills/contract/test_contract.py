@@ -263,6 +263,8 @@ class HelperTest(unittest.TestCase):
             "fs.azure.sas.c.a=sig=abc&sv=1": "fs.azure.sas.c.a=***&sv=1",
             "sig=abc&sv=1": "sig=***&sv=1",
             "run --password hunter2 --path /t": "run --password *** --path /t",
+            "x" * 200 + ".password=hunter2": "x" * 200 + ".password=***",
+            "--pwd hunter2": "--pwd ***",
             "s3://bucket/table": "s3://bucket/table",
             "design.size=5": "design.size=5",
             "basic compaction": "basic compaction",
@@ -399,8 +401,13 @@ class HelperTest(unittest.TestCase):
         parser = lt.Parser(prog="sample_tool.py")
         parser.add_argument("--token", type=int)
         parser.add_argument("--password", choices=["a"])
+        parser.add_argument("-k", "--api-key", type=int)
+        parser.add_argument("--auth", dest="credential", type=int)
+        parser.add_argument("--tokens", nargs=2, type=int)
         for argv in (["--token", "sk-live-SEKRET"], ["--password", "SEKRET"],
-                     ["--token=sk SEKRET"]):
+                     ["--token=sk SEKRET"], ["-k", "SEKRET"], ["-kSEKRET"],
+                     ["--auth", "SEKRET"], ["--tokens", "1", "SEKRET"],
+                     ["--token", "SEK\\tRET'\"x"]):
             with self.subTest(argv=argv):
                 out, code = run_tool(lambda a: lt.result(["x"], []), argv, parser)
                 assert_contract(out, code)
@@ -413,8 +420,10 @@ class HelperTest(unittest.TestCase):
         self.assertEqual(out["rows"], [[0], [1]])
         started = time.monotonic()
         lt.result(["a"], [["s://u:" * 30000], ["s://u:" + "@a" * 30000]])
-        lt.redact("a." * 4000)
-        self.assertLess(time.monotonic() - started, 2)
+        for text in ("a." * 4000, "a-" * 50000, "token." * 20000, "--token." * 20000):
+            lt.redact(text)
+            lt.redact_uri(text)
+        self.assertLess(time.monotonic() - started, 3)
 
     def test_data_starting_like_a_secret_key_is_kept(self):
         values = ["token_count=5", "secret_santa=yes", "signature=John Smith"]
@@ -601,8 +610,23 @@ class HeaderTest(unittest.TestCase):
             (scripts / headers.HELPER).write_text(self.HELPER_HEAD)
             self.assertEqual(headers.problems(root), [])
 
+    def test_runnable_scripts_are_found_however_they_run(self):
+        for text in ("raise SystemExit(main())\n", "main()\n",
+                     "from sys import exit\nexit(main())\n", "import sys\nsys.exit (0)\n",
+                     "import os\nos._exit(0)\n", "#!/usr/bin/env python3\n",
+                     "if __name__ in ('__main__',):\n    pass\n",
+                     "try:\n    import x\nexcept ImportError:\n    run()\n"):
+            with self.subTest(text=text):
+                self.assertTrue(headers.runnable(text))
+        for text in ('"""Doc."""\nimport sys\n\n\ndef die():\n    sys.exit(1)\n',
+                     "try:\n    import x\nexcept ImportError:\n    x = None\n",
+                     "X = 1\nclass A:\n    pass\n"):
+            with self.subTest(text=text):
+                self.assertFalse(headers.runnable(text))
+
     def test_helper_imports_in_any_form_are_found(self):
         for text in ("import os, lakehouse_tool\n", "from . import lakehouse_tool\n",
+                     "import a.lakehouse_tool\n", "from a.lakehouse_tool import run\n",
                      "try:\n    import lakehouse_tool as lt\nexcept ImportError:\n    pass\n",
                      "importlib.import_module('lakehouse_tool')\n"):
             with self.subTest(text=text):
