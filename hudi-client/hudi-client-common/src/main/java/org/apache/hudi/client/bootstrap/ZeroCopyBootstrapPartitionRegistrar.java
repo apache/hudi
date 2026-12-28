@@ -318,20 +318,18 @@ public class ZeroCopyBootstrapPartitionRegistrar {
 
   /**
    * Rejects saving a schema-on-read evolution schema on a table that has registered partitions, which could then not be
-   * read. The restriction stays once no partition is registered. Call before the commit starts, so that a rejected change
-   * leaves no instant on the timeline.
+   * read. Call before the commit starts, so that a rejected change leaves no instant on the timeline.
    */
   public static void validateSchemaOnReadChange(HoodieTableMetaClient metaClient) {
     if (metaClient.getTableConfig().isRegisterOnlyBootstrapEnabled()) {
-      throw new HoodieNotSupportedException("The table has, or had, partitions registered by zero copy bootstrap, which does not support "
+      throw new HoodieNotSupportedException("The table has partitions registered by zero copy bootstrap, which does not support "
           + "schema-on-read evolution (" + HoodieCommonConfig.SCHEMA_EVOLUTION_ENABLE.key() + ")");
     }
   }
 
   /**
    * Rejects a write with the bucket index, or whose commit would save an evolution schema implicitly, on a table that has
-   * or had registered partitions. Call before the instant is created; {@link #validateWrite} checks the schema again at
-   * commit.
+   * registered partitions. Call before the instant is created; {@link #validateWrite} checks the schema again at commit.
    */
   public static void validateBeforeCommitStarts(HoodieTableMetaClient metaClient, HoodieWriteConfig writeConfig) {
     if (!metaClient.getTableConfig().isRegisterOnlyBootstrapEnabled()) {

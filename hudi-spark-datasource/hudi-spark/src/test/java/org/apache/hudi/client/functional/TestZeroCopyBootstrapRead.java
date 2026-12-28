@@ -900,11 +900,11 @@ public class TestZeroCopyBootstrapRead extends HoodieClientTestBase {
   }
 
   /**
-   * A table that registered partitions stays restricted once none is registered: neither a schema-on-read change nor a
-   * write with the bucket index starts an instant.
+   * The table property alone restricts the table, also before the first registration completes: neither a schema-on-read
+   * change nor a write with the bucket index starts an instant.
    */
   @Test
-  public void testRestrictionsStayWithoutRegisteredPartitions() throws Exception {
+  public void testRestrictionsDependOnTheTablePropertyOnly() throws Exception {
     String tablePath = tablePath();
     writeRows(tablePath, true, false, SaveMode.Overwrite, RowFactory.create(1, "alice", "2026-10-01"));
     Properties registered = new Properties();
