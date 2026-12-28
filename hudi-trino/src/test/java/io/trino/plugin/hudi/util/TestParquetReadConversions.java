@@ -157,6 +157,20 @@ final class TestParquetReadConversions
     }
 
     @Test
+    void testVectorOfAnotherLengthThanDeclaredIsRejected()
+    {
+        org.apache.parquet.schema.Type twoFloats = Types.primitive(FIXED_LEN_BYTE_ARRAY, OPTIONAL).length(8).named("v");
+        ArrayType columnType = new ArrayType(REAL);
+        // The file column is as long as the declared vector, nullable or not
+        assertThat(ParquetReadConversions.forColumn(columnType, twoFloats, HoodieSchema.createVector(2))).isPresent();
+        assertThat(ParquetReadConversions.forColumn(columnType, twoFloats, HoodieSchema.createNullable(HoodieSchema.createVector(2)))).isPresent();
+        // Three floats declared, two stored: a base read would return arrays of two elements
+        assertThatThrownBy(() -> ParquetReadConversions.forColumn(columnType, twoFloats, HoodieSchema.createNullable(HoodieSchema.createVector(3))))
+                .isInstanceOf(TrinoException.class)
+                .hasMessage("Vector column v has dimension 3 but the file stores 8 bytes, not 12");
+    }
+
+    @Test
     void testTypesThatCanNeedAConversion()
     {
         RowType plainRow = RowType.from(List.of(RowType.field("a", BIGINT), RowType.field("b", VARCHAR)));

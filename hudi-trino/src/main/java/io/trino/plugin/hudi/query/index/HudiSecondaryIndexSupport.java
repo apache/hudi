@@ -39,6 +39,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.stream.Collectors;
 
 import static io.trino.plugin.hudi.HudiSessionProperties.getSecondaryIndexWaitTimeout;
+import static io.trino.plugin.hudi.query.index.HudiRecordLevelIndexSupport.KeyKind.SECONDARY_KEY;
 import static io.trino.plugin.hudi.query.index.HudiRecordLevelIndexSupport.canLookUpKeys;
 import static io.trino.plugin.hudi.query.index.HudiRecordLevelIndexSupport.constructRecordKeys;
 import static io.trino.plugin.hudi.query.index.HudiRecordLevelIndexSupport.extractPredicatesForColumns;
@@ -77,7 +78,7 @@ public class HudiSecondaryIndexSupport
             log.debug(String.format("Using secondary index '%s' on columns %s for pruning.", indexName, indexedColumns));
             TupleDomain<String> indexPredicates = extractPredicatesForColumns(regularColumnPredicates, indexedColumns);
 
-            List<String> secondaryKeys = constructRecordKeys(indexPredicates, indexedColumns);
+            List<String> secondaryKeys = constructRecordKeys(indexPredicates, indexedColumns, SECONDARY_KEY);
             if (secondaryKeys.isEmpty()) {
                 log.warn("Took %s ms, but could not construct secondary keys for index '%s' from predicates. Skipping pruning for table %s",
                         timer.endTimer(), indexName, schemaTableName);
@@ -166,7 +167,7 @@ public class HudiSecondaryIndexSupport
     {
         return indexDefinitions.entrySet().stream()
                 .filter(entry -> isSecondaryIndex(entry.getKey()))
-                .filter(entry -> canLookUpKeys(tupleDomain, entry.getValue().getSourceFields()))
+                .filter(entry -> canLookUpKeys(tupleDomain, entry.getValue().getSourceFields(), SECONDARY_KEY))
                 .findFirst();
     }
 

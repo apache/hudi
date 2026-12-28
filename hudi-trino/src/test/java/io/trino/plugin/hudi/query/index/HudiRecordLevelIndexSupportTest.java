@@ -29,6 +29,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
 
+import static io.trino.plugin.hudi.query.index.HudiRecordLevelIndexSupport.KeyKind.RECORD_KEY;
+import static io.trino.plugin.hudi.query.index.HudiRecordLevelIndexSupport.KeyKind.SECONDARY_KEY;
 import static io.trino.plugin.hudi.query.index.HudiRecordLevelIndexSupport.canLookUpKeys;
 import static io.trino.plugin.hudi.query.index.HudiRecordLevelIndexSupport.extractPredicatesForColumns;
 import static io.trino.plugin.hudi.query.index.HudiRecordLevelIndexSupport.haveKeyText;
@@ -304,7 +306,7 @@ public class HudiRecordLevelIndexSupportTest
         TupleDomain<String> recordKeyDomains = TupleDomain.withColumnDomains(domains);
         List<String> recordKeys = List.of("key1");
 
-        List<String> result = HudiRecordLevelIndexSupport.constructRecordKeys(recordKeyDomains, recordKeys);
+        List<String> result = HudiRecordLevelIndexSupport.constructRecordKeys(recordKeyDomains, recordKeys, RECORD_KEY);
 
         // The code should take the first value from the IN list for building the key
         assertThat(result).hasSize(3);
@@ -325,25 +327,39 @@ public class HudiRecordLevelIndexSupportTest
                 singleValue(REAL, (long) Float.floatToRawIntBits(1.5f)),
                 singleValue(VARBINARY, Slices.wrappedBuffer(new byte[] {1, 2})),
                 Domain.multipleValues(TIMESTAMP_MICROS, List.of(1_000_000L, 2_000_000L)))) {
-            assertThat(HudiRecordLevelIndexSupport.constructRecordKeys(TupleDomain.withColumnDomains(Map.of("key1", domain)), List.of("key1")))
+            assertThat(HudiRecordLevelIndexSupport.constructRecordKeys(TupleDomain.withColumnDomains(Map.of("key1", domain)), List.of("key1"), RECORD_KEY))
                     .as("single key of type %s", domain.getType())
                     .isEmpty();
             // A composite key needs the text of every part
             assertThat(HudiRecordLevelIndexSupport.constructRecordKeys(
-                    TupleDomain.withColumnDomains(Map.of("part1", createStringDomain("value1"), "part2", domain)), List.of("part1", "part2")))
+                    TupleDomain.withColumnDomains(Map.of("part1", createStringDomain("value1"), "part2", domain)), List.of("part1", "part2"), RECORD_KEY))
                     .as("composite key with a part of type %s", domain.getType())
                     .isEmpty();
         }
     }
 
     @Test
+    public void testConstructRecordKeys_DateIsASecondaryKeyOnly()
+    {
+        TupleDomain<String> date = TupleDomain.withColumnDomains(Map.of("key1", singleValue(DATE, 18_262L)));
+        // Every writer stores the day number as the secondary key of a date
+        assertThat(HudiRecordLevelIndexSupport.constructRecordKeys(date, List.of("key1"), SECONDARY_KEY)).containsExactly("18262");
+        assertThat(canLookUpKeys(date, List.of("key1"), SECONDARY_KEY)).isTrue();
+        // As a record key only the Flink writer does, and the Spark and Avro writers store 2020-01-01: on a table of
+        // both, the day number would find the Flink rows and prune the file slices of the others
+        assertThat(HudiRecordLevelIndexSupport.constructRecordKeys(date, List.of("key1"), RECORD_KEY)).isEmpty();
+        assertThat(canLookUpKeys(date, List.of("key1"), RECORD_KEY)).isFalse();
+        assertThat(HudiRecordLevelIndexSupport.constructRecordKeys(
+                TupleDomain.withColumnDomains(Map.of("part1", createStringDomain("value1"), "part2", singleValue(DATE, 18_262L))), List.of("part1", "part2"), RECORD_KEY))
+                .isEmpty();
+    }
+
+    @Test
     public void testConstructRecordKeys_NumbersTheWriterKeysAsText()
     {
-        // The day number is the key the Flink writer stores for a date, and a decimal without a scale is its number
-        assertThat(HudiRecordLevelIndexSupport.constructRecordKeys(TupleDomain.withColumnDomains(Map.of("key1", singleValue(DATE, 18_262L))), List.of("key1")))
-                .containsExactly("18262");
+        // A decimal without a scale is its number
         assertThat(HudiRecordLevelIndexSupport.constructRecordKeys(
-                TupleDomain.withColumnDomains(Map.of("key1", singleValue(createDecimalType(10, 0), 1125L))), List.of("key1")))
+                TupleDomain.withColumnDomains(Map.of("key1", singleValue(createDecimalType(10, 0), 1125L))), List.of("key1"), RECORD_KEY))
                 .containsExactly("1125");
     }
 
@@ -352,8 +368,8 @@ public class HudiRecordLevelIndexSupportTest
     {
         // Only the fields asked about count, and a field without a predicate has no value to look up
         Domain timestamp = singleValue(TIMESTAMP_MICROS, 1_000_000L);
-        assertThat(haveKeyText(TupleDomain.withColumnDomains(Map.of("other", timestamp)), List.of("key1"))).isTrue();
-        assertThat(haveKeyText(TupleDomain.all(), List.of("key1"))).isTrue();
+        assertThat(haveKeyText(TupleDomain.withColumnDomains(Map.of("other", timestamp)), List.of("key1"), RECORD_KEY)).isTrue();
+        assertThat(haveKeyText(TupleDomain.all(), List.of("key1"), RECORD_KEY)).isTrue();
     }
 
     @Test
@@ -362,16 +378,16 @@ public class HudiRecordLevelIndexSupportTest
         Domain timestamp = singleValue(TIMESTAMP_MICROS, 1_000_000L);
         Domain range = Domain.create(ValueSet.ofRanges(Range.greaterThan(BIGINT, 5L)), false);
         // What canApply decides on: every key field referenced, with IN or EQUAL only, on a type with key text
-        assertThat(canLookUpKeys(TupleDomain.withColumnDomains(Map.of("key1", createStringDomain("value1"))), List.of("key1"))).isTrue();
-        assertThat(canLookUpKeys(TupleDomain.withColumnDomains(Map.of("key1", createMultiValueDomain(List.of("value1", "value2")))), List.of("key1"))).isTrue();
-        assertThat(canLookUpKeys(TupleDomain.withColumnDomains(Map.of("key1", singleValue(BIGINT, 42L), "other", timestamp)), List.of("key1"))).isTrue();
+        assertThat(canLookUpKeys(TupleDomain.withColumnDomains(Map.of("key1", createStringDomain("value1"))), List.of("key1"), RECORD_KEY)).isTrue();
+        assertThat(canLookUpKeys(TupleDomain.withColumnDomains(Map.of("key1", createMultiValueDomain(List.of("value1", "value2")))), List.of("key1"), RECORD_KEY)).isTrue();
+        assertThat(canLookUpKeys(TupleDomain.withColumnDomains(Map.of("key1", singleValue(BIGINT, 42L), "other", timestamp)), List.of("key1"), RECORD_KEY)).isTrue();
         // A key of a type without key text leaves the index to the next strategy, as one part of a composite key does
-        assertThat(canLookUpKeys(TupleDomain.withColumnDomains(Map.of("key1", timestamp)), List.of("key1"))).isFalse();
+        assertThat(canLookUpKeys(TupleDomain.withColumnDomains(Map.of("key1", timestamp)), List.of("key1"), RECORD_KEY)).isFalse();
         assertThat(canLookUpKeys(
-                TupleDomain.withColumnDomains(Map.of("part1", createStringDomain("value1"), "part2", timestamp)), List.of("part1", "part2"))).isFalse();
-        assertThat(canLookUpKeys(TupleDomain.withColumnDomains(Map.of("key1", range)), List.of("key1"))).isFalse();
-        assertThat(canLookUpKeys(TupleDomain.withColumnDomains(Map.of("part1", createStringDomain("value1"))), List.of("part1", "part2"))).isFalse();
-        assertThat(canLookUpKeys(TupleDomain.all(), List.of("key1"))).isFalse();
+                TupleDomain.withColumnDomains(Map.of("part1", createStringDomain("value1"), "part2", timestamp)), List.of("part1", "part2"), RECORD_KEY)).isFalse();
+        assertThat(canLookUpKeys(TupleDomain.withColumnDomains(Map.of("key1", range)), List.of("key1"), RECORD_KEY)).isFalse();
+        assertThat(canLookUpKeys(TupleDomain.withColumnDomains(Map.of("part1", createStringDomain("value1"))), List.of("part1", "part2"), RECORD_KEY)).isFalse();
+        assertThat(canLookUpKeys(TupleDomain.all(), List.of("key1"), RECORD_KEY)).isFalse();
     }
 
     @Test
@@ -386,7 +402,7 @@ public class HudiRecordLevelIndexSupportTest
         TupleDomain<String> recordKeyDomains = TupleDomain.withColumnDomains(domains);
         List<String> recordKeys = List.of("part1", "part2");
 
-        List<String> result = HudiRecordLevelIndexSupport.constructRecordKeys(recordKeyDomains, recordKeys);
+        List<String> result = HudiRecordLevelIndexSupport.constructRecordKeys(recordKeyDomains, recordKeys, RECORD_KEY);
 
         assertThat(result).hasSize(3);
         // Expecting the first value of the IN clause to be used
@@ -404,7 +420,7 @@ public class HudiRecordLevelIndexSupportTest
         TupleDomain<String> recordKeyDomains = TupleDomain.withColumnDomains(domains);
         List<String> recordKeys = List.of("part1", "part2");
 
-        List<String> result = HudiRecordLevelIndexSupport.constructRecordKeys(recordKeyDomains, recordKeys);
+        List<String> result = HudiRecordLevelIndexSupport.constructRecordKeys(recordKeyDomains, recordKeys, RECORD_KEY);
 
         // Verify only the first value from each IN clause is used
         assertThat(result).hasSize(6);
@@ -430,7 +446,7 @@ public class HudiRecordLevelIndexSupportTest
         TupleDomain<String> recordKeyDomains = TupleDomain.withColumnDomains(domains);
         List<String> recordKeys = List.of("part1", "part2", "part3");
 
-        List<String> result = HudiRecordLevelIndexSupport.constructRecordKeys(recordKeyDomains, recordKeys);
+        List<String> result = HudiRecordLevelIndexSupport.constructRecordKeys(recordKeyDomains, recordKeys, RECORD_KEY);
 
         // Can only handle IN and EQUAL cases
         assertThat(result).isEmpty();
@@ -442,7 +458,7 @@ public class HudiRecordLevelIndexSupportTest
         TupleDomain<String> recordKeyDomains = createStringTupleDomain(Map.of("key1", "value1"));
         List<String> recordKeys = null;
 
-        List<String> result = HudiRecordLevelIndexSupport.constructRecordKeys(recordKeyDomains, recordKeys);
+        List<String> result = HudiRecordLevelIndexSupport.constructRecordKeys(recordKeyDomains, recordKeys, RECORD_KEY);
 
         assertThat(result).isEmpty();
     }
@@ -453,7 +469,7 @@ public class HudiRecordLevelIndexSupportTest
         TupleDomain<String> recordKeyDomains = createStringTupleDomain(Map.of("key1", "value1"));
         List<String> recordKeys = Collections.emptyList();
 
-        List<String> result = HudiRecordLevelIndexSupport.constructRecordKeys(recordKeyDomains, recordKeys);
+        List<String> result = HudiRecordLevelIndexSupport.constructRecordKeys(recordKeyDomains, recordKeys, RECORD_KEY);
 
         assertThat(result).isEmpty();
     }
@@ -464,7 +480,7 @@ public class HudiRecordLevelIndexSupportTest
         TupleDomain<String> recordKeyDomains = TupleDomain.withColumnDomains(Collections.emptyMap());
         List<String> recordKeys = List.of("key1");
 
-        List<String> result = HudiRecordLevelIndexSupport.constructRecordKeys(recordKeyDomains, recordKeys);
+        List<String> result = HudiRecordLevelIndexSupport.constructRecordKeys(recordKeyDomains, recordKeys, RECORD_KEY);
 
         assertThat(result).isEmpty();
     }
@@ -475,7 +491,7 @@ public class HudiRecordLevelIndexSupportTest
         TupleDomain<String> recordKeyDomains = createStringTupleDomain(Map.of("key1", "value1"));
         List<String> recordKeys = List.of("key2"); // Key not in domains
 
-        List<String> result = HudiRecordLevelIndexSupport.constructRecordKeys(recordKeyDomains, recordKeys);
+        List<String> result = HudiRecordLevelIndexSupport.constructRecordKeys(recordKeyDomains, recordKeys, RECORD_KEY);
 
         assertThat(result).isEmpty();
     }
@@ -486,7 +502,7 @@ public class HudiRecordLevelIndexSupportTest
         TupleDomain<String> recordKeyDomains = createStringTupleDomain(Map.of("key1", "value1"));
         List<String> recordKeys = List.of("key1");
 
-        List<String> result = HudiRecordLevelIndexSupport.constructRecordKeys(recordKeyDomains, recordKeys);
+        List<String> result = HudiRecordLevelIndexSupport.constructRecordKeys(recordKeyDomains, recordKeys, RECORD_KEY);
 
         assertThat(result).hasSize(1);
         assertThat(result.getFirst()).isEqualTo("value1");
@@ -503,7 +519,7 @@ public class HudiRecordLevelIndexSupportTest
         TupleDomain<String> recordKeyDomains = createStringTupleDomain(keyValues);
         List<String> recordKeys = List.of("part1", "part2", "part3");
 
-        List<String> result = HudiRecordLevelIndexSupport.constructRecordKeys(recordKeyDomains, recordKeys);
+        List<String> result = HudiRecordLevelIndexSupport.constructRecordKeys(recordKeyDomains, recordKeys, RECORD_KEY);
 
         assertThat(result).hasSize(1);
         assertThat(result.getFirst()).isEqualTo("part1:value1,part2:value2,part3:value3");
@@ -520,7 +536,7 @@ public class HudiRecordLevelIndexSupportTest
         TupleDomain<String> recordKeyDomains = createStringTupleDomain(keyValues);
         List<String> recordKeys = List.of("part1", "part2", "part3");
 
-        List<String> result = HudiRecordLevelIndexSupport.constructRecordKeys(recordKeyDomains, recordKeys);
+        List<String> result = HudiRecordLevelIndexSupport.constructRecordKeys(recordKeyDomains, recordKeys, RECORD_KEY);
 
         // Since one key is missing, should return empty list
         assertThat(result).isEmpty();

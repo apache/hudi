@@ -71,6 +71,11 @@ public class HudiTrinoReaderContext
     private final Set<String> baseProjectionNames;
     // Types the handles synthesized from schema fields the way the planner typed the projection
     private final TrinoTypeMapper typeMapper;
+    // The log files of a file slice are read with the same few required schemas, so each one's projection and
+    // serializer are built once and not again for every log file
+    private final Map<HoodieSchema, LogRead> logReads = new HashMap<>();
+
+    private record LogRead(List<HiveColumnHandle> projection, HoodieSchemaAvroSerializer serializer) {}
 
     /**
      * Factory for building a Trino parquet page source over a native (RFC-103) delta-log file on demand.
@@ -161,9 +166,14 @@ public class HudiTrinoReaderContext
             if (InLineFSUtils.SCHEME.equals(path.toUri().getScheme())) {
                 throw new UnsupportedOperationException("Inline log blocks are not supported by the Hudi Trino connector: " + path);
             }
-            List<HiveColumnHandle> logProjection = buildRequiredColumnHandles(requiredSchema);
-            ConnectorPageSource logSource = logPageSourceFactory.create(path.toString(), start, length, logProjection);
-            return createRecordIterator(logSource, recordSerializer(logProjection, requiredSchema));
+            LogRead logRead = logReads.get(requiredSchema);
+            if (logRead == null) {
+                List<HiveColumnHandle> logProjection = List.copyOf(buildRequiredColumnHandles(requiredSchema));
+                logRead = new LogRead(logProjection, recordSerializer(logProjection, requiredSchema));
+                logReads.put(requiredSchema, logRead);
+            }
+            ConnectorPageSource logSource = logPageSourceFactory.create(path.toString(), start, length, logRead.projection());
+            return createRecordIterator(logSource, logRead.serializer());
         }
         // The base read reuses the pre-built page source, so it can only satisfy requiredSchema fields the
         // read projection carries. The connector predicts the file-group reader's demands up front
@@ -188,6 +198,8 @@ public class HudiTrinoReaderContext
         return createRecordIterator(pageSource, recordSerializer(columnHandles, requiredSchema));
     }
 
+    // Only ever asked to serialize(), which keeps no state between records, so one instance serves every file read
+    // with its projection and schema
     private HoodieSchemaAvroSerializer recordSerializer(List<HiveColumnHandle> projection, HoodieSchema requiredSchema)
     {
         return new HoodieSchemaAvroSerializer(projection, requiredSchema.toAvroSchema());

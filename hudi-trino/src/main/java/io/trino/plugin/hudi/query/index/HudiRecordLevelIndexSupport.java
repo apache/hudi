@@ -22,6 +22,7 @@ import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.TupleDomain;
+import io.trino.spi.type.DateType;
 import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.RealType;
 import io.trino.spi.type.TimeType;
@@ -66,6 +67,17 @@ public class HudiRecordLevelIndexSupport
 
     public static final String DEFAULT_COLUMN_VALUE_SEPARATOR = ":";
     public static final String DEFAULT_RECORD_KEY_PARTS_SEPARATOR = ",";
+
+    /**
+     * The index a key is looked up in. The writers do not make the same text of a value for both, see
+     * {@link #hasKeyText}.
+     */
+    public enum KeyKind
+    {
+        RECORD_KEY,
+        SECONDARY_KEY,
+    }
+
     private final CompletableFuture<Optional<Set<String>>> relevantFileIdsFuture;
     private final Duration recordIndexWaitTimeout;
     private final long futureStartTimeMs;
@@ -91,14 +103,14 @@ public class HudiRecordLevelIndexSupport
                 // Only extract the predicates relevant to the record key fields
                 TupleDomain<String> filteredDomains = extractPredicatesForColumns(regularColumnPredicates, recordKeyFields);
 
-                if (!haveKeyText(filteredDomains, recordKeyFields)) {
+                if (!haveKeyText(filteredDomains, recordKeyFields, KeyKind.RECORD_KEY)) {
                     // By design, and canApply turns this index down for it: not worth the warning below
                     log.debug("Record keys of table %s are of a type without key text. Skipping record index pruning", schemaTableName);
                     return Optional.empty();
                 }
 
                 // Construct the actual record keys based on the filtered predicates using Hudi's encoding scheme
-                List<String> recordKeys = constructRecordKeys(filteredDomains, recordKeyFields);
+                List<String> recordKeys = constructRecordKeys(filteredDomains, recordKeyFields, KeyKind.RECORD_KEY);
 
                 if (recordKeys.isEmpty()) {
                     // If key construction fails (e.g., incompatible predicates not caught by canApply, or placeholder issue)
@@ -174,7 +186,7 @@ public class HudiRecordLevelIndexSupport
         }
         List<String> recordKeyFields = Arrays.asList(recordKeyFieldsOpt.get());
 
-        boolean applicable = canLookUpKeys(tupleDomain, recordKeyFields);
+        boolean applicable = canLookUpKeys(tupleDomain, recordKeyFields, KeyKind.RECORD_KEY);
 
         if (!applicable) {
             log.debug("Predicates do not reference all record key fields, use non-compatible (non IN/EQUAL) constraints, or are on a type without key text.");
@@ -192,15 +204,15 @@ public class HudiRecordLevelIndexSupport
     }
 
     /**
-     * Whether the predicates give keys to look up in an index keyed by {@code keyFields}: every key field is
-     * referenced, with IN or EQUAL predicates only, on values that give the key text the writer stored (see
+     * Whether the predicates give keys to look up in an index of {@code keyKind} keyed by {@code keyFields}: every key
+     * field is referenced, with IN or EQUAL predicates only, on values that give the key text the writer stored (see
      * {@link #haveKeyText}). The record-level and the secondary index both decide {@code canApply} with this.
      */
-    public static boolean canLookUpKeys(TupleDomain<String> tupleDomain, List<String> keyFields)
+    public static boolean canLookUpKeys(TupleDomain<String> tupleDomain, List<String> keyFields, KeyKind keyKind)
     {
         return TupleDomainUtils.areAllFieldsReferenced(tupleDomain, keyFields)
                 && TupleDomainUtils.areDomainsInOrEqualOnly(tupleDomain, keyFields)
-                && haveKeyText(tupleDomain, keyFields);
+                && haveKeyText(tupleDomain, keyFields, keyKind);
     }
 
     /**
@@ -260,9 +272,10 @@ public class HudiRecordLevelIndexSupport
      *
      * @param recordKeyDomains The filtered TupleDomain containing column handles and values
      * @param recordKeyFields List of column names that represent the record keys
+     * @param keyKind The index the keys are looked up in, which decides the types that give key text
      * @return List of string values representing the record key(s)
      */
-    public static List<String> constructRecordKeys(TupleDomain<String> recordKeyDomains, List<String> recordKeyFields)
+    public static List<String> constructRecordKeys(TupleDomain<String> recordKeyDomains, List<String> recordKeyFields, KeyKind keyKind)
     {
         // TODO: Move this to TupleDomainUtils
         // If no recordKeys or no recordKeyDomains, return empty list
@@ -282,7 +295,7 @@ public class HudiRecordLevelIndexSupport
 
         // A key text the writer did not write finds nothing at best, which keeps every file slice. At worst it is the
         // key of another row, and the lookup would keep that row's file group only
-        if (!haveKeyText(recordKeyDomains, recordKeyFields)) {
+        if (!haveKeyText(recordKeyDomains, recordKeyFields, keyKind)) {
             return Collections.emptyList();
         }
 
@@ -349,15 +362,16 @@ public class HudiRecordLevelIndexSupport
     }
 
     /**
-     * Whether the predicate values of {@code fields} give the key text the writer stored, see {@link #hasKeyText(Type)}.
-     * A field without a domain has no value to look up, and does not count against it.
+     * Whether the predicate values of {@code fields} give the key text the writer stored in an index of
+     * {@code keyKind}, see {@link #hasKeyText}. A field without a domain has no value to look up, and does not count
+     * against it.
      */
-    public static boolean haveKeyText(TupleDomain<String> tupleDomain, List<String> fields)
+    public static boolean haveKeyText(TupleDomain<String> tupleDomain, List<String> fields, KeyKind keyKind)
     {
         Map<String, Domain> domains = tupleDomain.getDomains().orElse(Map.of());
         return fields.stream()
                 .map(domains::get)
-                .allMatch(domain -> domain == null || hasKeyText(domain.getType()));
+                .allMatch(domain -> domain == null || hasKeyText(domain.getType(), keyKind));
     }
 
     /**
@@ -369,12 +383,17 @@ public class HudiRecordLevelIndexSupport
      * <li>a decimal with a scale (the unscaled number against the writer's {@code 11.25}), a real (the float's bits
      * against {@code 1.5}) and a varbinary (the bytes as text). These find nothing, which keeps every file slice, but a
      * lookup that cannot match would keep the next index strategy from pruning</li>
+     * <li>a date as a record key. It is days since the epoch in Trino, which is how the Flink writer keys it, while the
+     * Spark and Avro writers key it as {@code 2020-01-01}. On a table both have written to, the day number finds the
+     * Flink rows only, and the lookup would prune the file slices that hold the matching Spark and Avro rows</li>
      * </ul>
-     * A date stays: it is days since the epoch in Trino, which is how the Flink writer keys it. The Spark and Avro
-     * writers key it as {@code 2020-01-01}, which the day number never equals, so their tables are not pruned by it.
+     * A date stays as a secondary key: every writer stores the day number there.
      */
-    private static boolean hasKeyText(Type type)
+    private static boolean hasKeyText(Type type, KeyKind keyKind)
     {
+        if (type instanceof DateType && keyKind == KeyKind.RECORD_KEY) {
+            return false;
+        }
         return !(type instanceof TimeType
                 || type instanceof TimestampType
                 || type instanceof TimestampWithTimeZoneType

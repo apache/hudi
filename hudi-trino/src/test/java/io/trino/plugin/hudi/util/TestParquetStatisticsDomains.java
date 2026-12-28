@@ -205,6 +205,8 @@ class TestParquetStatisticsDomains
                 // The bloom filter hashes a uuid lookup as its 16 raw bytes, while parquet-mr hashed a uuid stored as
                 // text by its 36 characters, so every lookup would miss and drop the row group
                 dropped("uuid over BINARY string", UUID, annotated(BINARY, LogicalTypeAnnotation.stringType()), ALL),
+                // Nor do the 16 bytes of a lookup hash like a fixed column of any other length
+                dropped("uuid over a FIXED_LEN_BYTE_ARRAY of 8 bytes", UUID, Types.primitive(FIXED_LEN_BYTE_ARRAY, OPTIONAL).length(8).named("c"), ALL),
                 // getDomain has no branch for these either, and the types do not say which unit the file counts in
                 dropped("timestamp with time zone over INT64 timestamp", TIMESTAMP_TZ_MILLIS, annotated(INT64, LogicalTypeAnnotation.timestampType(true, TimeUnit.MILLIS)), ALL),
                 dropped("time over INT32 time", TIME_MILLIS, annotated(INT32, LogicalTypeAnnotation.timeType(true, TimeUnit.MILLIS)), ALL));

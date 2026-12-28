@@ -448,7 +448,8 @@ public final class HudiUtil
 
     /**
      * Returns {@code handles} with every data (REGULAR) handle whose name matches a {@code tableSchema} field
-     * (case-insensitively) retyped with {@link TrinoTypeMapper}. Name, index, comment and the METASTORE Hive type
+     * retyped with {@link TrinoTypeMapper}: the field of that exact name, else the first one that differs by case
+     * only, as {@link #findFieldInSchema} resolves it. Name, index, comment and the METASTORE Hive type
      * are kept: the column set, order and names still come from the metastore, only the Trino type changes.
      * Partition keys, hidden columns and data columns the schema does not carry keep their metastore-derived
      * handles. A field the mapper has no Trino type for fails with its NOT_SUPPORTED error rather than being
@@ -456,11 +457,13 @@ public final class HudiUtil
      */
     public static List<HiveColumnHandle> withSchemaColumnTypes(List<HiveColumnHandle> handles, HoodieSchema tableSchema, TrinoTypeMapper typeMapper)
     {
-        Map<String, HoodieSchemaField> schemaFields = tableSchema.getFields().stream()
+        Map<String, HoodieSchemaField> lowercaseSchemaFields = tableSchema.getFields().stream()
                 .collect(Collectors.toMap(field -> field.name().toLowerCase(Locale.ROOT), field -> field, (first, second) -> first));
         ImmutableList.Builder<HiveColumnHandle> typedHandles = ImmutableList.builderWithExpectedSize(handles.size());
         for (HiveColumnHandle handle : handles) {
-            HoodieSchemaField field = schemaFields.get(handle.getBaseColumnName().toLowerCase(Locale.ROOT));
+            String columnName = handle.getBaseColumnName();
+            HoodieSchemaField field = tableSchema.getField(columnName)
+                    .orElseGet(() -> lowercaseSchemaFields.get(columnName.toLowerCase(Locale.ROOT)));
             if (handle.getColumnType() != REGULAR || !handle.isBaseColumn() || field == null) {
                 typedHandles.add(handle);
                 continue;

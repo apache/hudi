@@ -71,6 +71,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 import java.util.stream.Stream;
 
@@ -379,13 +380,14 @@ public class HudiMetadata
             return TableStatistics.empty();
         }
 
-        List<HiveColumnHandle> columnHandles = getColumnHandles(session, tableHandle)
-                .values().stream()
-                .map(e -> (HiveColumnHandle) e)
-                .filter(e -> !e.isHidden())
+        HudiTableHandle hudiTableHandle = (HudiTableHandle) tableHandle;
+        // Built by the refresh, and only once it has statistics to compute: typing the columns resolves the table
+        // schema, which loads the meta client and timeline, and a cached answer must not wait for that
+        Supplier<List<HiveColumnHandle>> columnHandles = () -> getColumnHandles(hudiTableHandle.getTable(), resolveTableSchema(hudiTableHandle)).stream()
+                .filter(handle -> !handle.isHidden())
                 .toList();
         return getTableStatisticsFromCache(
-                (HudiTableHandle) tableHandle, columnHandles, tableStatisticsCache, refreshingKeysInProgress, tableStatisticsExecutor);
+                hudiTableHandle, columnHandles, tableStatisticsCache, refreshingKeysInProgress, tableStatisticsExecutor);
     }
 
     @Override
@@ -475,7 +477,7 @@ public class HudiMetadata
 
     private static TableStatistics getTableStatisticsFromCache(
             HudiTableHandle tableHandle,
-            List<HiveColumnHandle> columnHandles,
+            Supplier<List<HiveColumnHandle>> columnHandles,
             Map<TableStatisticsCacheKey, HudiTableStatistics> cache,
             Set<TableStatisticsCacheKey> refreshingKeysInProgress,
             ExecutorService tableStatisticsExecutor)
@@ -498,7 +500,7 @@ public class HudiMetadata
 
     private static void triggerAsyncStatsRefresh(
             HudiTableHandle tableHandle,
-            List<HiveColumnHandle> columnHandles,
+            Supplier<List<HiveColumnHandle>> columnHandles,
             Map<TableStatisticsCacheKey, HudiTableStatistics> cache,
             TableStatisticsCacheKey key,
             Set<TableStatisticsCacheKey> refreshingKeysInProgress,
@@ -543,7 +545,7 @@ public class HudiMetadata
                     }
 
                     TableStatistics newStatistics = TableStatisticsReader.create(metaClient)
-                            .getTableStatistics(latestCommit, columnHandles);
+                            .getTableStatistics(latestCommit, columnHandles.get());
                     HudiTableStatistics newValue = new HudiTableStatistics(latestCommit, newStatistics);
                     cache.put(key, newValue);
                     log.info("Async table statistics calculation finished in %s ms for table: %s, commit: %s",

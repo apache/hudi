@@ -264,6 +264,27 @@ class TestHudiUtilColumnHandles
     }
 
     @Test
+    public void testWithSchemaColumnTypesPrefersTheExactFieldName()
+    {
+        // Fields that differ by case only: the one of the handle's exact name types it, whatever the schema order
+        HoodieSchema tableSchema = HoodieSchema.createRecord("rec", null, null, List.of(
+                HoodieSchemaField.of("Foo", HoodieSchema.create(HoodieSchemaType.LONG), null, null),
+                HoodieSchemaField.of("foo", HoodieSchema.create(HoodieSchemaType.STRING), null, null),
+                HoodieSchemaField.of("Bar", HoodieSchema.create(HoodieSchemaType.LONG), null, null),
+                HoodieSchemaField.of("BAR", HoodieSchema.create(HoodieSchemaType.STRING), null, null)));
+        HiveColumnHandle foo = HiveColumnHandle.createBaseColumn(
+                "foo", 0, HiveType.HIVE_INT, INTEGER, HiveColumnHandle.ColumnType.REGULAR, Optional.empty());
+        HiveColumnHandle bar = HiveColumnHandle.createBaseColumn(
+                "bar", 1, HiveType.HIVE_INT, INTEGER, HiveColumnHandle.ColumnType.REGULAR, Optional.empty());
+
+        List<HiveColumnHandle> typed = withSchemaColumnTypes(List.of(foo, bar), tableSchema, TYPE_MAPPER);
+
+        assertThat(typed.get(0).getType()).isEqualTo(VARCHAR);
+        // No field is named exactly 'bar', so the first one that matches without case types it
+        assertThat(typed.get(1).getType()).isEqualTo(BIGINT);
+    }
+
+    @Test
     public void testWithSchemaColumnTypesRejectsFieldsWithoutATrinoType()
     {
         HoodieSchema tableSchema = HoodieSchema.createRecord("rec", null, null, List.of(

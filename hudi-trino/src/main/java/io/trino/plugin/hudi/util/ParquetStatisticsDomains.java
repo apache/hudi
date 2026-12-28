@@ -73,6 +73,7 @@ import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT96;
 public final class ParquetStatisticsDomains
 {
     private static final Logger log = Logger.get(ParquetStatisticsDomains.class);
+    private static final int UUID_BYTES = 16;
 
     private ParquetStatisticsDomains() {}
 
@@ -188,9 +189,10 @@ public final class ParquetStatisticsDomains
         }
         if (domainType instanceof UuidType) {
             // As for varbinary, but checkInBloomFilter hashes the uuid's 16 raw bytes, which only a
-            // FIXED_LEN_BYTE_ARRAY column holds. Hudi stores a uuid as its 36-character text by default, and a bloom
-            // filter miss on that column would drop the row group with its matching rows.
-            return primitiveType == FIXED_LEN_BYTE_ARRAY;
+            // FIXED_LEN_BYTE_ARRAY column of that length holds. Hudi stores a uuid as its 36-character text by default,
+            // and a bloom filter miss on that column, or on a fixed one of another length, would drop the row group
+            // with its matching rows.
+            return primitiveType == FIXED_LEN_BYTE_ARRAY && fileType.getTypeLength() == UUID_BYTES;
         }
         if (domainType instanceof TimestampType) {
             // INT96 is read from the binary statistics and INT64 from the long ones, but an INT64 column has to say

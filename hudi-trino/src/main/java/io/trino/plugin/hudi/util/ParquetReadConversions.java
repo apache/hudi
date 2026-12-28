@@ -104,7 +104,8 @@ import static org.apache.parquet.schema.Type.Repetition.REPEATED;
  * UUID, VECTOR and TIME are detected from the column type and the file's parquet type alone: a {@code uuid} column over
  * a BINARY is a UUID stored as a string, an array of real, double or tinyint over a non-repeated FIXED_LEN_BYTE_ARRAY is
  * a VECTOR, and the width of a bare integer under a {@code time} column gives its unit. A misstated timestamp needs the
- * field's schema, as the column type does not say which unit the table declares; without one, nothing is repaired. Rows,
+ * field's schema, as the column type does not say which unit the table declares; without one, nothing is repaired. The
+ * field's schema also gives the length a VECTOR's file column must have, which fails the read when it differs. Rows,
  * arrays and maps are walked alongside their parquet columns, resolved with the helpers the reader itself uses, so
  * nested UUID, TIMESTAMP and TIME values convert too; subtrees that need no conversion pass through as they are. A
  * VECTOR is always a top-level column, as {@link HoodieSchema} rejects a nested one.
@@ -178,6 +179,7 @@ public final class ParquetReadConversions
         }
         if (columnType instanceof ArrayType arrayType) {
             if (isVectorLayout(arrayType, column.getType())) {
+                checkVectorLength(column, fieldSchema);
                 return Optional.of(new BinaryToVectorCoercer(arrayType));
             }
             return arrayElementColumn(arrayType, column)
@@ -442,6 +444,23 @@ public final class ParquetReadConversions
                 && parquetType.isPrimitive()
                 && !parquetType.isRepetition(REPEATED)
                 && parquetType.asPrimitiveType().getPrimitiveTypeName() == PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY;
+    }
+
+    /**
+     * Fails for a file column that is not as long as the vector the table declares, which would read as an array of
+     * another dimension. {@code HoodieSchemaAvroSerializer} rejects such a value on the merge path. Without a field
+     * schema the declared dimension is unknown, and nothing is checked.
+     */
+    private static void checkVectorLength(ColumnIO column, HoodieSchema fieldSchema)
+    {
+        if (!(nonNull(fieldSchema) instanceof HoodieSchema.Vector vector)) {
+            return;
+        }
+        int fileLength = column.getType().asPrimitiveType().getTypeLength();
+        if (fileLength != vector.getFixedSize()) {
+            throw new TrinoException(HUDI_BAD_DATA, "Vector column %s has dimension %s but the file stores %s bytes, not %s"
+                    .formatted(String.join(".", column.getFieldPath()), vector.getDimension(), fileLength, vector.getFixedSize()));
+        }
     }
 
     private static boolean isVectorElementType(Type elementType)
