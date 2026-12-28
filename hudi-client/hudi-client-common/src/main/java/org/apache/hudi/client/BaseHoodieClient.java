@@ -32,6 +32,7 @@ import org.apache.hudi.common.engine.HoodieEngineContext;
 import org.apache.hudi.common.model.HoodieCommitMetadata;
 import org.apache.hudi.common.model.HoodieWriteStat;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
+import org.apache.hudi.common.table.timeline.HoodieActiveTimeline;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
 import org.apache.hudi.common.table.timeline.TimeGenerator;
@@ -253,6 +254,13 @@ public abstract class BaseHoodieClient implements Serializable, AutoCloseable {
         conflictResolutionTimer.stop();
       }
     }
+  }
+
+  /**
+   * Loads the active timeline without changing the one of the meta client.
+   */
+  protected static HoodieActiveTimeline loadActiveTimeline(HoodieTableMetaClient metaClient) {
+    return metaClient.getTableFormat().getTimelineFactory().createActiveTimeline(metaClient);
   }
 
   /**

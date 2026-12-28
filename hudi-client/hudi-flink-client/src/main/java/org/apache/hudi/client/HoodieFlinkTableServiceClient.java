@@ -36,6 +36,8 @@ import org.apache.hudi.exception.HoodieClusteringException;
 import org.apache.hudi.exception.HoodieCommitException;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieIOException;
+import org.apache.hudi.exception.HoodieWriteConflictException;
+import org.apache.hudi.exception.HoodieWriteConflictException.ConflictCategory;
 import org.apache.hudi.metadata.FlinkHoodieBackedTableMetadataWriter;
 import org.apache.hudi.metadata.HoodieBackedTableMetadataWriter;
 import org.apache.hudi.storage.StorageConfiguration;
@@ -49,6 +51,7 @@ import lombok.extern.slf4j.Slf4j;
 
 import java.text.ParseException;
 import java.util.List;
+import java.util.Map;
 import java.util.stream.Collectors;
 
 @Slf4j
@@ -119,8 +122,16 @@ public class HoodieFlinkTableServiceClient<T> extends BaseHoodieTableServiceClie
           + writeStats.stream().filter(s -> s.getTotalWriteErrors() > 0L).map(HoodieWriteStat::getFileId).collect(Collectors.joining(",")));
     }
 
+    boolean conflictsWithWrites = false;
     try {
       this.txnManager.beginStateChange(Option.of(clusteringInstant), Option.empty());
+      Map<HoodieInstant, List<String>> missedWrites = findWritesMissedByClustering(table, clusteringCommitTime);
+      if (!missedWrites.isEmpty()) {
+        conflictsWithWrites = true;
+        // The commit sinks log the failure and go on
+        throw new HoodieWriteConflictException(ConflictCategory.TABLE_SERVICE_VS_INGESTION,
+            "Clustering " + clusteringCommitTime + " is not committed, because it has not read these writes: " + missedWrites);
+      }
       finalizeWrite(table, clusteringCommitTime, writeStats);
       // Only in some cases conflict resolution needs to be performed.
       // So, check if preCommit method that does conflict resolution needs to be triggered.
@@ -144,6 +155,10 @@ public class HoodieFlinkTableServiceClient<T> extends BaseHoodieTableServiceClie
           "Failed to commit " + table.getMetaClient().getBasePath() + " at time " + clusteringCommitTime, e);
     } finally {
       this.txnManager.endStateChange(Option.of(clusteringInstant));
+      if (conflictsWithWrites) {
+        // Takes the lock again
+        removeConflictingClustering(clusteringCommitTime);
+      }
     }
 
     WriteMarkersFactory.get(config.getMarkersType(), table, clusteringCommitTime)

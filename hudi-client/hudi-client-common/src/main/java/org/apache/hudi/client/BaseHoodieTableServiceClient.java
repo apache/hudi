@@ -32,6 +32,7 @@ import org.apache.hudi.client.heartbeat.HoodieHeartbeatClient;
 import org.apache.hudi.client.heartbeat.WriterHeartbeatUtils;
 import org.apache.hudi.client.timeline.HoodieTimelineArchiver;
 import org.apache.hudi.client.timeline.TimelineArchivers;
+import org.apache.hudi.client.transaction.ClusteringCommitCheck;
 import org.apache.hudi.common.HoodiePendingRollbackInfo;
 import org.apache.hudi.common.engine.HoodieEngineContext;
 import org.apache.hudi.common.model.ActionType;
@@ -65,6 +66,7 @@ import org.apache.hudi.exception.HoodieIOException;
 import org.apache.hudi.exception.HoodieLockException;
 import org.apache.hudi.exception.HoodieLogCompactException;
 import org.apache.hudi.exception.HoodieRollbackException;
+import org.apache.hudi.exception.HoodieWriteConflictException.ConflictCategory;
 import org.apache.hudi.metadata.HoodieTableMetadata;
 import org.apache.hudi.metadata.HoodieTableMetadataUtil;
 import org.apache.hudi.storage.StorageConfiguration;
@@ -522,7 +524,8 @@ public abstract class BaseHoodieTableServiceClient<I, T, O> extends BaseHoodieCl
    * Ensures clustering instant is in expected state and performs clustering for the plan stored in metadata.
    *
    * @param clusteringInstant Clustering Instant Time
-   * @return Collection of Write Status
+   * @return Collection of Write Status. If the clustering is not committed because of a concurrent write, its plan is removed and
+   *     the result has no commit metadata and no write statuses.
    */
   public HoodieWriteMetadata<O> cluster(String clusteringInstant, boolean shouldComplete) {
     HoodieTable<?, I, ?, T> table = createTable(config, context.getStorageConf());
@@ -545,10 +548,47 @@ public abstract class BaseHoodieTableServiceClient<I, T, O> extends BaseHoodieCl
     HoodieWriteMetadata<O> clusteringMetadata = convertToOutputMetadata(updatedWriteMetadata);
 
     // TODO : Where is shouldComplete used ?
-    if (shouldComplete) {
-      commitClustering(clusteringMetadata, table, clusteringInstant);
+    if (shouldComplete && !commitClustering(clusteringMetadata, table, clusteringInstant)) {
+      removeConflictingClustering(clusteringInstant);
+      // Without the write statuses, because evaluating them again would write the files again
+      return new HoodieWriteMetadata<>();
     }
     return clusteringMetadata;
+  }
+
+  /**
+   * Finds the files in the input file groups of a clustering that were committed while it was running, so that it has not read
+   * them. To be called with the lock, before the clustering is finalized.
+   */
+  protected Map<HoodieInstant, List<String>> findWritesMissedByClustering(HoodieTable table, String clusteringInstant) {
+    HoodieTableMetaClient metaClient = table.getMetaClient();
+    boolean checkedByConflictResolution = isPreCommitConflictResolutionRequired()
+        && config.needResolveWriteConflict(WriteOperationType.CLUSTER, table.isMetadataTable(), config, metaClient.getTableConfig());
+    if (!config.isClusteringCommitCheckEnabled() || checkedByConflictResolution) {
+      return Collections.emptyMap();
+    }
+    Map<HoodieInstant, List<String>> missedWrites =
+        ClusteringCommitCheck.findWritesMissedByClustering(metaClient, loadActiveTimeline(metaClient), clusteringInstant);
+    if (!missedWrites.isEmpty()) {
+      log.warn("Clustering {} of table {} is not committed, because it would hide these writes, which it has not read: {}",
+          clusteringInstant, config.getBasePath(), missedWrites);
+      metrics.emitConflictResolutionFailed();
+      metrics.emitConflictResolutionByCategory(ConflictCategory.TABLE_SERVICE_VS_INGESTION);
+    }
+    return missedWrites;
+  }
+
+  /**
+   * Rolls back a clustering and removes its plan. The plan does not have the files that were committed since, so running it
+   * again would conflict again. The next plan includes them.
+   */
+  protected void removeConflictingClustering(String clusteringInstant) {
+    purgePendingClustering(clusteringInstant);
+    if (config.isExpirationOfClusteringEnabled()) {
+      heartbeatClient.stop(clusteringInstant);
+    }
+    log.warn("Removed the plan of clustering {} of table {}. The next plan includes the writes that it has not read.",
+        clusteringInstant, config.getBasePath());
   }
 
   public boolean purgePendingClustering(String clusteringInstant) {
@@ -578,7 +618,10 @@ public abstract class BaseHoodieTableServiceClient<I, T, O> extends BaseHoodieCl
     throw new HoodieIOException("Precommit validation not implemented for all engines yet");
   }
 
-  private void commitClustering(HoodieWriteMetadata<O> clusteringWriteMetadata, HoodieTable table, String clusteringCommitTime) {
+  /**
+   * @return false if the clustering was not committed because of a concurrent write
+   */
+  private boolean commitClustering(HoodieWriteMetadata<O> clusteringWriteMetadata, HoodieTable table, String clusteringCommitTime) {
     // triggering the dag for the first time for clustering
     TableWriteStats tableWriteStats = triggerWritesAndFetchWriteStats(clusteringWriteMetadata);
     clusteringWriteMetadata.setWriteStats(tableWriteStats.getDataTableWriteStats());
@@ -602,15 +645,15 @@ public abstract class BaseHoodieTableServiceClient<I, T, O> extends BaseHoodieCl
               .forEach(metrics::updateClusteringFileCreationMetrics));
     }
 
-    completeClustering(replaceCommitMetadata, tableWriteStats.getDataTableWriteStats(), table, clusteringCommitTime,
+    return completeClustering(replaceCommitMetadata, tableWriteStats.getDataTableWriteStats(), table, clusteringCommitTime,
         tableWriteStats.getMetadataTableWriteStats());
   }
 
-  private void completeClustering(HoodieReplaceCommitMetadata replaceCommitMetadata,
-                                  List<HoodieWriteStat> writeStats,
-                                  HoodieTable table,
-                                  String clusteringCommitTime,
-                                  List<HoodieWriteStat> partialMetadataWriteStats) {
+  private boolean completeClustering(HoodieReplaceCommitMetadata replaceCommitMetadata,
+                                     List<HoodieWriteStat> writeStats,
+                                     HoodieTable table,
+                                     String clusteringCommitTime,
+                                     List<HoodieWriteStat> partialMetadataWriteStats) {
 
     handleWriteErrors(writeStats, TableServiceType.CLUSTER);
     final HoodieInstant clusteringInstant = ClusteringUtils.getInflightClusteringInstant(clusteringCommitTime,
@@ -619,6 +662,9 @@ public abstract class BaseHoodieTableServiceClient<I, T, O> extends BaseHoodieCl
       this.txnManager.beginStateChange(Option.of(clusteringInstant),
           lastCompletedTxnAndMetadata.isPresent() ? Option.of(lastCompletedTxnAndMetadata.get().getLeft()) : Option.empty());
 
+      if (!findWritesMissedByClustering(table, clusteringCommitTime).isEmpty()) {
+        return false;
+      }
       finalizeWrite(table, clusteringCommitTime, writeStats);
       // Only in some cases conflict resolution needs to be performed.
       // So, check if preCommit method that does conflict resolution needs to be triggered.
@@ -653,6 +699,7 @@ public abstract class BaseHoodieTableServiceClient<I, T, O> extends BaseHoodieCl
     log.info("Clustering successfully on commit {} for table {}", clusteringCommitTime, table.getConfig().getBasePath());
     fireCommitCallbackIfNecessary(clusteringCommitTime, HoodieTimeline.REPLACE_COMMIT_ACTION,
         writeStats, table::getBaseFileOnlyView, Option.empty());
+    return true;
   }
 
   protected void runTableServicesInline(HoodieTable table, HoodieCommitMetadata metadata, Option<Map<String, String>> extraMetadata) {

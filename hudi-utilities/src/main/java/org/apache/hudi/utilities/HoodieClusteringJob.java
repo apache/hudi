@@ -231,7 +231,7 @@ public class HoodieClusteringJob {
       }
       Option<HoodieCommitMetadata> commitMetadata = client.cluster(cfg.clusteringInstantTime).getCommitMetadata();
       clean(client);
-      return UtilHelpers.handleErrors(commitMetadata.get(), cfg.clusteringInstantTime);
+      return handleResult(commitMetadata, cfg.clusteringInstantTime);
     }
   }
 
@@ -278,8 +278,16 @@ public class HoodieClusteringJob {
       log.info("Step 2: Do cluster");
       Option<HoodieCommitMetadata> metadata = client.cluster(instantTime.get()).getCommitMetadata();
       clean(client);
-      return UtilHelpers.handleErrors(metadata.get(), instantTime.get());
+      return handleResult(metadata, instantTime.get());
     }
+  }
+
+  private static int handleResult(Option<HoodieCommitMetadata> commitMetadata, String instantTime) {
+    if (!commitMetadata.isPresent()) {
+      log.warn("Clustering {} was not committed because of a concurrent write. The next plan includes that write.", instantTime);
+      return 0;
+    }
+    return UtilHelpers.handleErrors(commitMetadata.get(), instantTime);
   }
 
   private int doPurgePendingInstant(JavaSparkContext jsc) throws Exception {

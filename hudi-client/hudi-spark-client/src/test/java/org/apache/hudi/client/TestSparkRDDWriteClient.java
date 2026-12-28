@@ -261,10 +261,11 @@ class TestSparkRDDWriteClient extends SparkClientFunctionalTestHarness {
   /**
    * Committing a write reads the table config and lists the timeline of the data table and the metadata table only for
    * the tables it needs: the commit reuses the table the write was prepared with, and builds a new one in the
-   * transaction only to resolve write conflicts.
+   * transaction only to resolve write conflicts. Without conflict resolution, it lists the data timeline in the transaction to
+   * check that clustering did not replace the updated file groups.
    */
   @ParameterizedTest
-  @CsvSource({"SINGLE_WRITER,true,7,3,5,5", "SINGLE_WRITER,false,3,3,0,0",
+  @CsvSource({"SINGLE_WRITER,true,7,4,5,5", "SINGLE_WRITER,false,3,4,0,0",
       "OPTIMISTIC_CONCURRENCY_CONTROL,true,8,4,5,5", "OPTIMISTIC_CONCURRENCY_CONTROL,false,4,4,0,0"})
   void testCommitTableConfigReadsOnDriver(WriteConcurrencyMode concurrencyMode, boolean metadataEnabled, long dataTableConfigReads,
                                          long dataTimelineListings, long metadataTableConfigReads, long metadataTimelineListings) throws IOException {
