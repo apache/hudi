@@ -19,9 +19,28 @@
 package org.apache.hudi.common.table.view;
 
 import org.apache.hudi.common.config.HoodieCommonConfig;
+import org.apache.hudi.common.model.HoodieFileGroupId;
+import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
+import org.apache.hudi.common.testutils.CompactionTestUtils;
+import org.apache.hudi.common.util.collection.ExternalSpillableMap;
+import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.metadata.FileSystemBackedTableMetadata;
 import org.apache.hudi.metadata.HoodieTableMetadata;
+
+import org.junit.jupiter.api.Test;
+import org.rocksdb.RocksDB;
+
+import java.lang.reflect.Field;
+
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 
 /**
  * Tests spillable map based file system view {@link SpillableMapBasedFileSystemView}.
@@ -30,11 +49,63 @@ public class TestSpillableMapBasedFileSystemView extends TestHoodieTableFileSyst
 
   @Override
   protected SyncableFileSystemView getFileSystemView(HoodieTimeline timeline) {
+    return getFileSystemView(timeline, HoodieCommonConfig.newBuilder().build());
+  }
+
+  private SpillableMapBasedFileSystemView getFileSystemView(HoodieTimeline timeline, HoodieCommonConfig commonConfig) {
     HoodieTableMetadata tableMetadata = new FileSystemBackedTableMetadata(getEngineContext(), metaClient.getTableConfig(), metaClient.getStorage(),
         metaClient.getBasePath().toString());
     return new SpillableMapBasedFileSystemView(tableMetadata, metaClient, timeline, FileSystemViewStorageConfig.newBuilder()
-        // pure disk base View
-        .withStorageType(FileSystemViewStorageType.SPILLABLE_DISK).withMaxMemoryForView(0L).build(),
-        HoodieCommonConfig.newBuilder().build());
+        .withStorageType(FileSystemViewStorageType.SPILLABLE_DISK).withMaxMemoryForView(0L).withIncrementalTimelineSync(false).build(), commonConfig);
+  }
+
+  @Test
+  void testCloseReleasesPendingCompactionRocksDBAfterFullSync() throws Exception {
+    CompactionTestUtils.scheduleCompaction(metaClient, "002",
+        CompactionTestUtils.createCompactionPlan(metaClient, "001", "002", 1, false, false));
+    HoodieCommonConfig config = HoodieCommonConfig.newBuilder()
+        .withSpillableDiskMapType(ExternalSpillableMap.DiskMapType.ROCKS_DB).build();
+    RocksDB replacement;
+    try (SpillableMapBasedFileSystemView view = getFileSystemView(metaClient.reloadActiveTimeline(), config)) {
+      RocksDB original = pendingCompactionDB(view);
+      assertTrue(original.isOwningHandle());
+      view.sync();
+      assertFalse(original.isOwningHandle());
+      replacement = pendingCompactionDB(view);
+      assertTrue(replacement.isOwningHandle());
+    }
+    assertFalse(replacement.isOwningHandle(), "Closing the view must release the RocksDB opened by full sync");
+  }
+
+  @Test
+  void testCloseContinuesAfterSpillableMapFailure() {
+    SpillableMapBasedFileSystemView view = (SpillableMapBasedFileSystemView) fsView;
+    ExternalSpillableMap<HoodieFileGroupId, HoodieInstant> clustering = mock();
+    ExternalSpillableMap<HoodieFileGroupId, HoodieInstant> replaceInstants = mock();
+    view.fgIdToPendingClustering = clustering;
+    view.fgIdToReplaceInstants = replaceInstants;
+    RuntimeException failure = new RuntimeException("Failed to close clustering map");
+    doAnswer(invocation -> {
+      assertTrue(view.writeLock.isHeldByCurrentThread());
+      throw failure;
+    }).when(clustering).close();
+
+    HoodieException thrown = assertThrows(HoodieException.class, view::close);
+    assertSame(failure, thrown.getCause());
+    verify(replaceInstants).close();
+    assertTrue(view.isClosed());
+    assertNull(view.fgIdToReplaceInstants);
+  }
+
+  private static RocksDB pendingCompactionDB(SpillableMapBasedFileSystemView view) throws ReflectiveOperationException {
+    Object diskMap = readField(view.fgIdToPendingCompaction, "diskBasedMap");
+    Object dao = readField(diskMap, "rocksDb");
+    return (RocksDB) readField(dao, "rocksDB");
+  }
+
+  private static Object readField(Object target, String name) throws ReflectiveOperationException {
+    Field field = target.getClass().getDeclaredField(name);
+    field.setAccessible(true);
+    return field.get(target);
   }
 }

@@ -166,7 +166,8 @@ public class UtilitiesTestBase {
 
     hadoopConf.set("hive.exec.scratchdir", basePath + "/.tmp/hive");
     if (needsHive) {
-      // a free HiveServer2 port instead of HiveTestService's fixed default, so concurrent test JVMs do not collide
+      // a free HiveServer2 port for this service: HiveTestService picks its default once per JVM, when its class loads, and
+      // another process or an earlier service of this JVM may hold that port by the time this service starts
       hadoopConf.setInt(HiveConf.ConfVars.HIVE_SERVER2_THRIFT_PORT.varname, NetworkTestUtils.nextFreePort());
       hiveTestService = new HiveTestService(hadoopConf);
       hiveServer = hiveTestService.start();

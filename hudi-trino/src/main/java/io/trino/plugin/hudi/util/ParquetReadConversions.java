@@ -104,13 +104,13 @@ import static org.apache.parquet.schema.Type.Repetition.REPEATED;
  * UUID, VECTOR and TIME are detected from the column type and the file's parquet type alone: a {@code uuid} column over
  * a BINARY is a UUID stored as a string, an array of real, double or tinyint over a non-repeated FIXED_LEN_BYTE_ARRAY is
  * a VECTOR, and the width of a bare integer under a {@code time} column gives its unit. A misstated timestamp needs the
- * field's schema, as the column type does not say which unit the table declares; without one, nothing is repaired. Rows,
+ * field's schema, as the column type does not say which unit the table declares; without one, nothing is repaired. The
+ * field's schema also gives the length a VECTOR's file column must have, which fails the read when it differs. Rows,
  * arrays and maps are walked alongside their parquet columns, resolved with the helpers the reader itself uses, so
  * nested UUID, TIMESTAMP and TIME values convert too; subtrees that need no conversion pass through as they are. A
  * VECTOR is always a top-level column, as {@link HoodieSchema} rejects a nested one.
  * <p>
- * The read path does not use these conversions yet: data columns still carry their metastore types, which the reader
- * decodes directly. Typing columns with {@link TrinoTypeMapper} wires them into base-file reads.
+ * {@code HudiPageSourceProvider} applies these to every parquet file it reads, base files and native delta logs alike.
  */
 public final class ParquetReadConversions
 {
@@ -130,6 +130,31 @@ public final class ParquetReadConversions
     {
         MessageType columnSchema = new MessageType("column", parquetType);
         return forColumn(columnType, getColumnIO(columnSchema, columnSchema).getChild(0), fieldSchema);
+    }
+
+    /**
+     * Whether a column of {@code columnType} can need a conversion, whatever its file column is: a type
+     * {@link #forColumn} converts, or a row, array or map that holds one. A reader skips resolving the file column and
+     * the field schema of the columns that cannot.
+     */
+    public static boolean canNeedConversion(Type columnType)
+    {
+        if (columnType instanceof TimestampType
+                || columnType instanceof TimestampWithTimeZoneType
+                || columnType instanceof TimeType
+                || columnType instanceof UuidType) {
+            return true;
+        }
+        if (columnType instanceof ArrayType arrayType) {
+            return isVectorElementType(arrayType.getElementType()) || canNeedConversion(arrayType.getElementType());
+        }
+        if (columnType instanceof MapType mapType) {
+            return canNeedConversion(mapType.getValueType());
+        }
+        if (columnType instanceof RowType rowType) {
+            return rowType.getFields().stream().anyMatch(field -> canNeedConversion(field.getType()));
+        }
+        return false;
     }
 
     // Resolves nested columns as ParquetTypeUtils.constructField does, so a conversion is found for the columns it reads
@@ -154,6 +179,7 @@ public final class ParquetReadConversions
         }
         if (columnType instanceof ArrayType arrayType) {
             if (isVectorLayout(arrayType, column.getType())) {
+                checkVectorLength(column, fieldSchema);
                 return Optional.of(new BinaryToVectorCoercer(arrayType));
             }
             return arrayElementColumn(arrayType, column)
@@ -414,11 +440,32 @@ public final class ParquetReadConversions
      */
     private static boolean isVectorLayout(ArrayType arrayType, org.apache.parquet.schema.Type parquetType)
     {
-        Type elementType = arrayType.getElementType();
-        return (REAL.equals(elementType) || DOUBLE.equals(elementType) || TINYINT.equals(elementType))
+        return isVectorElementType(arrayType.getElementType())
                 && parquetType.isPrimitive()
                 && !parquetType.isRepetition(REPEATED)
                 && parquetType.asPrimitiveType().getPrimitiveTypeName() == PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY;
+    }
+
+    /**
+     * Fails for a file column that is not as long as the vector the table declares, which would read as an array of
+     * another dimension. {@code HoodieSchemaAvroSerializer} rejects such a value on the merge path. Without a field
+     * schema the declared dimension is unknown, and nothing is checked.
+     */
+    private static void checkVectorLength(ColumnIO column, HoodieSchema fieldSchema)
+    {
+        if (!(nonNull(fieldSchema) instanceof HoodieSchema.Vector vector)) {
+            return;
+        }
+        int fileLength = column.getType().asPrimitiveType().getTypeLength();
+        if (fileLength != vector.getFixedSize()) {
+            throw new TrinoException(HUDI_BAD_DATA, "Vector column %s has dimension %s but the file stores %s bytes, not %s"
+                    .formatted(String.join(".", column.getFieldPath()), vector.getDimension(), fileLength, vector.getFixedSize()));
+        }
+    }
+
+    private static boolean isVectorElementType(Type elementType)
+    {
+        return REAL.equals(elementType) || DOUBLE.equals(elementType) || TINYINT.equals(elementType);
     }
 
     private static Optional<ColumnIO> arrayElementColumn(ArrayType arrayType, ColumnIO column)

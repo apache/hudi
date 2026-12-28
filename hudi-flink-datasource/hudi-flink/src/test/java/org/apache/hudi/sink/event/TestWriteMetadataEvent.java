@@ -21,9 +21,9 @@ package org.apache.hudi.sink.event;
 import org.apache.hudi.client.WriteStatus;
 import org.apache.hudi.common.model.HoodieDeltaWriteStat;
 import org.apache.hudi.common.model.HoodieWriteStat;
-import org.apache.hudi.common.util.SerializationUtils;
 import org.apache.hudi.configuration.FlinkOptions;
 import org.apache.hudi.sink.utils.EventBuffers;
+import org.apache.hudi.sink.utils.PendingTransaction;
 
 import org.apache.flink.FlinkVersion;
 import org.apache.flink.api.common.ExecutionConfig;
@@ -44,6 +44,8 @@ import java.util.List;
 import java.util.Set;
 import java.util.stream.Collectors;
 
+import static org.apache.hudi.sink.utils.TestFunctionWrapper.dataEvents;
+import static org.apache.hudi.sink.utils.TestFunctionWrapper.indexEvents;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -77,8 +79,8 @@ public class TestWriteMetadataEvent {
     conf.set(FlinkOptions.INDEX_TYPE, "RECORD_LEVEL_INDEX");
     conf.set(FlinkOptions.OPERATION, "upsert");
     conf.set(FlinkOptions.INDEX_WRITE_TASKS, 1);
-    EventBuffers buffers = EventBuffers.getInstance(conf, 1);
-    buffers.initNewEventBuffer(1L, "001");
+    EventBuffers buffers = EventBuffers.getInstance(conf, 2);
+    PendingTransaction transaction = buffers.startTransaction(1L, "001");
 
     WriteStatus first = newEvent(0, "001", "part", false, "file").getWriteStatuses().get(0);
     first.getStat().setPath("part/first");
@@ -87,11 +89,19 @@ public class TestWriteMetadataEvent {
     WriteStatus second = newEvent(0, "001", "part", false, "file").getWriteStatuses().get(0);
     second.getStat().setPath("part/second");
     second.setTotalRecords(3);
-    buffers.addEventToBuffer(event("001", false, false, first));
-    buffers.addEventToBuffer(event("001", true, false, second));
-    assertFalse(buffers.getEventBuffer(1L).allEventsReceived());
+    transaction.addFlush(event("001", false, false, first));
+    transaction.addFlush(event("001", true, false, second));
+    WriteMetadataEvent emptyBatch = WriteMetadataEvent.builder()
+        .taskID(1)
+        .checkpointId(1L)
+        .instantTime("001")
+        .writeStatus(Collections.emptyList())
+        .lastBatch(true)
+        .build();
+    transaction.addFlush(emptyBatch);
+    assertFalse(transaction.hasAllLastBatches());
 
-    WriteStatus delta = new WriteStatus();
+    WriteStatus delta = new WriteStatus(false, 0.0, true);
     HoodieDeltaWriteStat stat = new HoodieDeltaWriteStat();
     stat.setPartitionPath("metadata");
     stat.setFileId("index-file");
@@ -99,14 +109,14 @@ public class TestWriteMetadataEvent {
     stat.setLogFiles(Collections.singletonList("log-1"));
     delta.setStat(stat);
     delta.setTotalRecords(1);
-    WriteStatus delta2 = new WriteStatus();
+    WriteStatus delta2 = new WriteStatus(false, 0.0, true);
     HoodieDeltaWriteStat stat2 = new HoodieDeltaWriteStat();
     stat2.setPartitionPath("metadata");
     stat2.setFileId("index-file");
     stat2.setPath("metadata/log-2");
     stat2.setLogFiles(Collections.singletonList("log-2"));
     delta2.setStat(stat2);
-    WriteStatus delta3 = new WriteStatus();
+    WriteStatus delta3 = new WriteStatus(false, 0.0, true);
     HoodieDeltaWriteStat stat3 = new HoodieDeltaWriteStat();
     stat3.setPartitionPath("metadata");
     stat3.setFileId("index-file");
@@ -115,15 +125,23 @@ public class TestWriteMetadataEvent {
     stat3.setLogFiles(Collections.singletonList("log-1"));
     delta3.setStat(stat3);
     delta3.setTotalRecords(2);
-    buffers.addEventToBuffer(event("001", false, true, delta));
-    buffers.addEventToBuffer(event("001", false, true, delta2));
-    buffers.addEventToBuffer(event("001", true, true, delta3));
+    transaction.addFlush(event("001", false, true, delta));
+    transaction.addFlush(event("001", false, true, delta2));
+    assertFalse(transaction.hasAllLastBatches());
+    transaction.addFlush(event("001", true, true, delta3));
+    assertTrue(transaction.hasAllLastBatches());
 
-    byte[] checkpoint = SerializationUtils.serialize(buffers.getAllCompletedEvents());
-    EventBuffers restored = EventBuffers.getInstance(conf, 1);
-    restored.addEventsToBuffer(SerializationUtils.deserialize(checkpoint));
-    EventBuffers.EventBuffer recovered = restored.getEventBuffer(1L);
-    assertTrue(recovered.allEventsReceived());
+    byte[] checkpoint = buffers.snapshot();
+    conf.set(FlinkOptions.INDEX_WRITE_TASKS, 3);
+    EventBuffers restored = EventBuffers.getInstance(conf, 4);
+    restored.restore(checkpoint);
+    PendingTransaction recovered = restored.getTransaction(1L);
+    assertEquals(1L, recovered.getCheckpointId());
+    assertEquals("001", recovered.getInstantTime());
+    assertEquals(2, dataEvents(recovered).length);
+    assertEquals(1, indexEvents(recovered).length);
+    assertTrue(dataEvents(recovered)[1].getWriteStatuses().isEmpty());
+    assertTrue(recovered.hasAllLastBatches());
     List<WriteStatus> data = recovered.collectDataWriteStatuses();
     assertEquals(1, data.size());
     assertEquals(5, data.get(0).getTotalRecords());
@@ -131,6 +149,7 @@ public class TestWriteMetadataEvent {
     assertEquals("part/second", data.get(0).getStat().getPath());
     List<WriteStatus> index = recovered.collectIndexWriteStatuses();
     assertEquals(2, index.size());
+    assertTrue(index.stream().allMatch(WriteStatus::isMetadataTable));
     assertEquals(Set.of("metadata/log-1", "metadata/log-2"), index.stream()
         .map(status -> status.getStat().getPath())
         .collect(Collectors.toSet()));
@@ -140,9 +159,9 @@ public class TestWriteMetadataEvent {
 
     WriteStatus next = newEvent(0, "001", "part", false, "file").getWriteStatuses().get(0);
     next.setTotalRecords(7);
-    restored.addEventToBuffer(event("001", false, false, next));
+    recovered.addFlush(event("001", false, false, next));
     assertEquals(12, recovered.collectDataWriteStatuses().get(0).getTotalRecords());
-    assertTrue(recovered.allEventsReceived());
+    assertTrue(recovered.hasAllLastBatches());
   }
 
   @Test

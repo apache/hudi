@@ -33,7 +33,10 @@ import org.apache.hudi.io.SeekableDataInputStream;
 import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StorageConfiguration;
 
+import org.apache.avro.Conversions;
+import org.apache.avro.Schema;
 import org.apache.avro.generic.GenericData;
+import org.apache.avro.generic.GenericFixed;
 import org.apache.avro.generic.GenericRecord;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -42,7 +45,10 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.EOFException;
 import java.io.IOException;
+import java.math.BigDecimal;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
@@ -170,6 +176,60 @@ public class TestHoodieAvroDataBlock {
         assertEquals(expected.get("value"), actual.get("value"));
       }
     }
+  }
+
+  /**
+   * Reads the block content with a reader schema that stores a decimal of the same precision and scale differently.
+   */
+  @ParameterizedTest
+  @CsvSource({
+      "bytes, fixed5",
+      "fixed5, bytes",
+      "fixed5, fixed8",
+      "fixed8, fixed5"
+  })
+  void testGetRecordIteratorWithDecimalStoredDifferently(String writerDecimal, String readerDecimal) throws IOException {
+    HoodieSchema writerSchema = decimalSchema(writerDecimal);
+    HoodieSchema readerSchema = decimalSchema(readerDecimal);
+    Conversions.DecimalConversion conversion = new Conversions.DecimalConversion();
+    List<BigDecimal> amounts = Arrays.asList(new BigDecimal("11.25"), new BigDecimal("-11.25"), new BigDecimal("12345678.91"));
+
+    List<HoodieRecord> records = new ArrayList<>();
+    Schema writerAmount = writerSchema.toAvroSchema().getField("amount").schema();
+    for (int i = 0; i < amounts.size(); i++) {
+      GenericRecord record = new GenericData.Record(writerSchema.toAvroSchema());
+      record.put(RECORD_KEY_FIELD, "key_" + i);
+      record.put("amount", writerAmount.getType() == Schema.Type.FIXED
+          ? conversion.toFixed(amounts.get(i), writerAmount, writerAmount.getLogicalType())
+          : conversion.toBytes(amounts.get(i), writerAmount, writerAmount.getLogicalType()));
+      records.add(new HoodieAvroIndexedRecord(new HoodieKey("key_" + i, ""), record));
+    }
+
+    Map<HeaderMetadataType, String> header = new HashMap<>();
+    header.put(HeaderMetadataType.SCHEMA, writerSchema.toString());
+    HoodieAvroDataBlock dataBlock = new HoodieAvroDataBlock(() -> null, Option.of(createHoodieAvroDataBlockContent(writerSchema, records)), false,
+        NULL_BLOCK_CONTENT_LOCATION, Option.of(readerSchema), header, new HashMap<>(), RECORD_KEY_FIELD);
+
+    Schema readerAmount = readerSchema.toAvroSchema().getField("amount").schema();
+    try (ClosableIterator<HoodieRecord<Object>> recordIterator = dataBlock.getRecordIterator(HoodieRecord.HoodieRecordType.AVRO)) {
+      List<BigDecimal> retrievedAmounts = new ArrayList<>();
+      recordIterator.forEachRemaining(record -> {
+        Object amount = ((GenericRecord) record.getData()).get("amount");
+        retrievedAmounts.add(readerAmount.getType() == Schema.Type.FIXED
+            ? conversion.fromFixed((GenericFixed) amount, readerAmount, readerAmount.getLogicalType())
+            : conversion.fromBytes(((ByteBuffer) amount).duplicate(), readerAmount, readerAmount.getLogicalType()));
+      });
+      assertEquals(amounts, retrievedAmounts);
+    }
+  }
+
+  private static HoodieSchema decimalSchema(String decimal) {
+    String type = decimal.equals("bytes")
+        ? "{\"type\": \"bytes\", \"logicalType\": \"decimal\", \"precision\": 10, \"scale\": 2}"
+        : "{\"type\": \"fixed\", \"name\": \"amount_fixed\", \"size\": " + decimal.substring("fixed".length())
+        + ", \"logicalType\": \"decimal\", \"precision\": 10, \"scale\": 2}";
+    return HoodieSchema.parse("{\"type\": \"record\", \"name\": \"RandomRecord\", \"fields\": ["
+        + "{\"name\": \"" + RECORD_KEY_FIELD + "\", \"type\": \"string\"}, {\"name\": \"amount\", \"type\": " + type + "}]}");
   }
 
   /**

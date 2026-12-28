@@ -34,8 +34,24 @@ import java.util.Map;
  */
 public class HoodieStreamerDatasetBulkInsertCommitActionExecutor extends BaseDatasetBulkInsertCommitActionExecutor {
 
+  private final boolean allowInflightInstant;
+
   public HoodieStreamerDatasetBulkInsertCommitActionExecutor(HoodieWriteConfig config, SparkRDDWriteClient writeClient, String instantTime) {
+    this(config, writeClient, instantTime, false);
+  }
+
+  /**
+   * @param allowInflightInstant whether {@code instantTime} may already be INFLIGHT, as in a round with an instant-aware transformer
+   */
+  public HoodieStreamerDatasetBulkInsertCommitActionExecutor(HoodieWriteConfig config, SparkRDDWriteClient writeClient, String instantTime,
+                                                             boolean allowInflightInstant) {
     super(config, writeClient, instantTime);
+    this.allowInflightInstant = allowInflightInstant;
+  }
+
+  @Override
+  protected boolean allowInflightInstant() {
+    return allowInflightInstant;
   }
 
   @Override

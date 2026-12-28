@@ -154,7 +154,7 @@ public class TimelineService {
     public long markerBatchIntervalMs = 50;
 
     @Builder.Default
-    @Parameter(names = {"--marker-parallelism", "-mdp"}, description = "Parallelism to use for reading and deleting marker files")
+    @Parameter(names = {"--marker-parallelism", "-mdp"}, description = "Parallelism to use for reading marker files")
     public int markerParallelism = 100;
 
     @Builder.Default

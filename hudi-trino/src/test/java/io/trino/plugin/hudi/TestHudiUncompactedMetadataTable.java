@@ -21,6 +21,7 @@ import io.trino.testing.QueryRunner;
 import org.junit.jupiter.api.Test;
 
 import static io.trino.plugin.hudi.testing.UncompactedMetadataHudiTablesInitializer.CORRUPTED_TABLE_NAME;
+import static io.trino.plugin.hudi.testing.UncompactedMetadataHudiTablesInitializer.DECLARED_VARCHAR_TABLE_NAME;
 import static io.trino.plugin.hudi.testing.UncompactedMetadataHudiTablesInitializer.TABLE_NAME;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -124,15 +125,7 @@ public class TestHudiUncompactedMetadataTable
         // TestHudiSmokeTest): shouldSkipFileSlice keeps the file on any failure or timeout, so
         // with the default a broken col-stats read would still return correct rows and a
         // value-only assertion would pass without the deltas ever being read.
-        Session session = SessionBuilder.from(getSession())
-                .withMdtEnabled(true)
-                .withColStatsIndexEnabled(true)
-                .withRecordLevelIndexEnabled(false)
-                .withSecondaryIndexEnabled(false)
-                .withPartitionStatsIndexEnabled(false)
-                .withColumnStatsTimeout("10s")
-                .build();
-        MaterializedResult skipped = getQueryRunner().execute(session,
+        MaterializedResult skipped = getQueryRunner().execute(columnStatsSkippingOnly(),
                 "SELECT id, price FROM " + TABLE_NAME + " WHERE price = 15");
         assertThat(skipped.getMaterializedRows()).hasSize(1);
         assertThat(skipped.getMaterializedRows().get(0).getFields()).containsExactly("k1", 15L);
@@ -140,6 +133,25 @@ public class TestHudiUncompactedMetadataTable
         // File skipping must drop at least p2's file group (its prices [1000, 2000] exclude 15),
         // so the filtered scan uses strictly fewer splits than the unfiltered full scan
         int fullScanSplits = totalSplits(mdtEnabled(), "SELECT id, price FROM " + TABLE_NAME);
+        assertThat(skipped.getStatementStats().get().getTotalSplits()).isLessThan(fullScanSplits);
+    }
+
+    @Test
+    public void testColumnStatsFileSkippingOnAColumnDeclaredVarcharN()
+    {
+        // The metastore declares name a varchar(20), but the column is typed from the table schema's string, so it
+        // reads as an unbounded varchar and its column stats skip files as any string column's do. A bounded varchar
+        // or a char column gets no domain from the column stats, and would read every file group
+        assertThat(computeActual("DESCRIBE " + DECLARED_VARCHAR_TABLE_NAME).getMaterializedRows())
+                .anySatisfy(row -> assertThat(row.getFields().subList(0, 2)).containsExactly("name", "varchar"));
+
+        MaterializedResult skipped = getQueryRunner().execute(columnStatsSkippingOnly(),
+                "SELECT id, name FROM " + DECLARED_VARCHAR_TABLE_NAME + " WHERE name = 'k1_c3'");
+        assertThat(skipped.getMaterializedRows()).hasSize(1);
+        assertThat(skipped.getMaterializedRows().get(0).getFields()).containsExactly("k1", "k1_c3");
+
+        // File skipping must drop at least p2's file group (its names [k2_c1, k4_c2] exclude k1_c3)
+        int fullScanSplits = totalSplits(mdtEnabled(), "SELECT id, name FROM " + DECLARED_VARCHAR_TABLE_NAME);
         assertThat(skipped.getStatementStats().get().getTotalSplits()).isLessThan(fullScanSplits);
     }
 
@@ -151,6 +163,23 @@ public class TestHudiUncompactedMetadataTable
     private Session mdtDisabled()
     {
         return SessionBuilder.from(getSession()).withMdtEnabled(false).build();
+    }
+
+    /**
+     * MDT on with only the column-stats index enabled, isolating file skipping. The wait timeout is raised above its 1s
+     * default (matching the col-stats tests in TestHudiSmokeTest): shouldSkipFileSlice keeps the file on any failure or
+     * timeout, so with the default a broken col-stats read would still return correct rows.
+     */
+    private Session columnStatsSkippingOnly()
+    {
+        return SessionBuilder.from(getSession())
+                .withMdtEnabled(true)
+                .withColStatsIndexEnabled(true)
+                .withRecordLevelIndexEnabled(false)
+                .withSecondaryIndexEnabled(false)
+                .withPartitionStatsIndexEnabled(false)
+                .withColumnStatsTimeout("10s")
+                .build();
     }
 
     /** MDT on with only the partition-stats index enabled, isolating partition pruning. */

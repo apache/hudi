@@ -42,6 +42,7 @@ import org.apache.hudi.exception.SchemaCompatibilityException;
 
 import lombok.extern.slf4j.Slf4j;
 import org.apache.avro.AvroRuntimeException;
+import org.apache.avro.AvroTypeException;
 import org.apache.avro.Conversions;
 import org.apache.avro.Conversions.DecimalConversion;
 import org.apache.avro.JsonProperties;
@@ -1238,6 +1239,9 @@ public class HoodieAvroUtils {
     // convertValueForAvroLogicalTypes for the broader context — this is a read-side normalization
     // only and does not affect on-disk byte format.
     oldValue = normalizeAvroLogicalTypeToPrimitive(oldValue, oldSchema);
+    if (needsDecimalRewrite(oldSchema, newSchema)) {
+      return rewriteDecimal(oldValue, oldSchema, newSchema);
+    }
     if (oldSchema.getType() == newSchema.getType()) {
       switch (oldSchema.getType()) {
         case NULL:
@@ -1274,16 +1278,8 @@ public class HoodieAvroUtils {
           return oldValue;
         case FIXED:
           if (oldSchema.getFixedSize() != newSchema.getFixedSize()) {
-            // Check whether this is a [[Decimal]]'s precision change
-            if (oldSchema.getLogicalType() instanceof Decimal) {
-              final byte[] bytes;
-              bytes = ((GenericFixed) oldValue).bytes();
-              Decimal decimal = (Decimal) oldSchema.getLogicalType();
-              BigDecimal bd = new BigDecimal(new BigInteger(bytes), decimal.getScale()).setScale(((Decimal) newSchema.getLogicalType()).getScale());
-              return DECIMAL_CONVERSION.toFixed(bd, newSchema, newSchema.getLogicalType());
-            } else {
-              throw new HoodieAvroSchemaException("Fixed type size change is not currently supported");
-            }
+            // A decimal whose fixed size changes is rewritten by rewriteDecimal above
+            throw new HoodieAvroSchemaException("Fixed type size change is not currently supported");
           }
 
           // For [[Fixed]] data type both size and name have to match
@@ -1303,6 +1299,49 @@ public class HoodieAvroUtils {
     } else {
       return rewritePrimaryTypeWithDiffSchemaType(oldValue, oldSchema, newSchema);
     }
+  }
+
+  private static boolean isDecimalSchema(Schema schema) {
+    return (schema.getType() == Schema.Type.BYTES || schema.getType() == Schema.Type.FIXED)
+        && schema.getLogicalType() instanceof Decimal;
+  }
+
+  /**
+   * Whether a decimal value has to be rewritten to be read with {@code newSchema}. The bytes of a decimal hold its
+   * unscaled value, so they only mean the same number in the new schema when the scale is the same, and they are
+   * only laid out the same when the type and, for a fixed, the size are the same.
+   */
+  private static boolean needsDecimalRewrite(Schema oldSchema, Schema newSchema) {
+    if (!isDecimalSchema(oldSchema) || !isDecimalSchema(newSchema)) {
+      return false;
+    }
+    return ((Decimal) oldSchema.getLogicalType()).getScale() != ((Decimal) newSchema.getLogicalType()).getScale()
+        || oldSchema.getType() != newSchema.getType()
+        || (oldSchema.getType() == Schema.Type.FIXED && oldSchema.getFixedSize() != newSchema.getFixedSize());
+  }
+
+  /**
+   * Rewrites a decimal, stored as bytes or as a fixed, into the decimal of {@code newSchema}, keeping its value.
+   *
+   * @throws ArithmeticException if the value does not fit the scale of {@code newSchema} without rounding
+   * @throws AvroTypeException   if the value has more digits than the precision of {@code newSchema} holds
+   */
+  private static Object rewriteDecimal(Object oldValue, Schema oldSchema, Schema newSchema) {
+    byte[] unscaledBytes;
+    if (oldSchema.getType() == Schema.Type.FIXED) {
+      unscaledBytes = ((GenericFixed) oldValue).bytes();
+    } else {
+      // Read through a duplicate, so that the position of the buffer is kept for other readers of the record
+      ByteBuffer buffer = ((ByteBuffer) oldValue).duplicate();
+      unscaledBytes = new byte[buffer.remaining()];
+      buffer.get(unscaledBytes);
+    }
+    Decimal newDecimal = (Decimal) newSchema.getLogicalType();
+    BigDecimal value = new BigDecimal(new BigInteger(unscaledBytes), ((Decimal) oldSchema.getLogicalType()).getScale())
+        .setScale(newDecimal.getScale());
+    return newSchema.getType() == Schema.Type.FIXED
+        ? DECIMAL_CONVERSION.toFixed(value, newSchema, newDecimal)
+        : DECIMAL_CONVERSION.toBytes(value, newSchema, newDecimal);
   }
 
   private static Object rewritePrimaryTypeWithDiffSchemaType(Object oldValue, Schema oldSchema, Schema newSchema) {
@@ -1487,7 +1526,9 @@ public class HoodieAvroUtils {
     }
     if (readerSchema.getLogicalType() != null) {
       // check if logical types are equal
-      return !readerSchema.getLogicalType().equals(writerSchema.getLogicalType());
+      // A decimal of the same precision and scale still needs a rewrite when it is stored differently
+      return !readerSchema.getLogicalType().equals(writerSchema.getLogicalType())
+          || needsDecimalRewrite(writerSchema, readerSchema);
     }
     switch (readerSchema.getType()) {
       case RECORD:

@@ -19,7 +19,7 @@ package org.apache.spark.sql.hudi.ddl
 
 import org.apache.hudi.HoodieCLIUtils
 import org.apache.hudi.common.model.{HoodieCommitMetadata, HoodieRecord, WriteOperationType}
-import org.apache.hudi.common.table.TableSchemaResolver
+import org.apache.hudi.common.table.{HoodieTableMetaClient, TableSchemaResolver}
 import org.apache.hudi.common.table.timeline.HoodieInstant.State
 import org.apache.hudi.common.table.timeline.HoodieTimeline
 import org.apache.hudi.table.HoodieSparkTable
@@ -364,11 +364,19 @@ class TestAlterTable extends HoodieSparkSqlTestBase {
              | )
        """.stripMargin)
 
+        // a property the table config does not define is kept by the rename
+        val additional = new java.util.Properties()
+        additional.setProperty("hoodie.test.additional.key", "carried")
+        val created = createMetaClient(spark, tablePath)
+        HoodieTableMetaClient.newTableBuilder().fromTableConfig(created.getTableConfig)
+          .setAdditionalProperties(additional).initTable(created.getStorageConf, tablePath)
+
         // alter table name.
         val newLocTableName = s"${locTableName}_1"
         val oldLocation2 = spark.sessionState.catalog.getTableMetadata(new TableIdentifier(locTableName))
           .properties.get("path")
         spark.sql(s"alter table $locTableName rename to $newLocTableName")
+        assertResult("carried")(createMetaClient(spark, tablePath).getTableConfig.getProps.getProperty("hoodie.test.additional.key"))
         val newLocation2 = spark.sessionState.catalog.getTableMetadata(new TableIdentifier(newLocTableName))
           .properties.get("path")
         if (oldLocation2.nonEmpty) {

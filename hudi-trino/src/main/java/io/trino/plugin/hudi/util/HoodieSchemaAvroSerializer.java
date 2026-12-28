@@ -103,8 +103,8 @@ import static java.util.Objects.requireNonNull;
 import static org.apache.hudi.common.schema.HoodieSchema.VectorLogicalType.VECTOR_BYTE_ORDER;
 
 /**
- * Converts between Trino pages and Avro records for columns that carry {@link TrinoTypeMapper} types. Used by the
- * archived timeline reader; the merge path moves to it once data columns are typed with {@link TrinoTypeMapper}.
+ * Converts between Trino pages and Avro records for the merge path and the archived timeline reader. Columns carry
+ * {@link TrinoTypeMapper} types.
  * <p>
  * Every conversion is driven by the record field's {@code HoodieSchemaType}, compiled once per field from the field's
  * schema and the column's Trino type, and the switch over the type has no default branch so a new type does not

@@ -18,148 +18,129 @@
 
 package org.apache.hudi.sink.utils;
 
-import org.apache.hudi.client.WriteStatus;
-import org.apache.hudi.common.util.Option;
+import org.apache.hudi.common.util.SerializationUtils;
 import org.apache.hudi.common.util.collection.Pair;
 import org.apache.hudi.configuration.OptionsResolver;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.sink.event.WriteMetadataEvent;
 
 import lombok.Getter;
+import org.apache.flink.annotation.VisibleForTesting;
 import org.apache.flink.configuration.Configuration;
 
+import java.io.IOException;
 import java.io.Serializable;
-import java.util.Arrays;
-import java.util.Collection;
 import java.util.HashMap;
-import java.util.List;
 import java.util.Map;
-import java.util.Objects;
+import java.util.NavigableMap;
 import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 /**
- * Utilities for coordinator event buffer.
+ * Pending Flink writes ordered by checkpoint ID.
  */
 public class EventBuffers implements Serializable {
-  private static final long serialVersionUID = 1L;
+  private static final long serialVersionUID = 2L;
 
-  // {checkpointId -> (instant, data write events, index write events)}
-  private final Map<Long, Pair<String, EventBuffer>> eventBuffers;
+  // Instant requests and creation run concurrently with the coordinator's event executor.
+  private final NavigableMap<Long, PendingTransaction> transactions = new ConcurrentSkipListMap<>();
   private final int dataWriteParallelism;
   private final int indexWriteParallelism;
 
-  private EventBuffers(
-      Map<Long, Pair<String, EventBuffer>> eventBuffers,
-      int dataWriteParallelism,
-      int indexWriteParallelism) {
-    this.eventBuffers = eventBuffers;
+  private EventBuffers(int dataWriteParallelism, int indexWriteParallelism) {
     this.dataWriteParallelism = dataWriteParallelism;
     this.indexWriteParallelism = indexWriteParallelism;
   }
 
   public static EventBuffers getInstance(Configuration conf, int dataWriteParallelism) {
-    final int indexWriteParallelism = OptionsResolver.indexWriteParallelism(conf);
-    return new EventBuffers(new ConcurrentSkipListMap<>(), dataWriteParallelism, indexWriteParallelism);
+    return new EventBuffers(dataWriteParallelism, OptionsResolver.indexWriteParallelism(conf));
   }
 
-  public EventBuffer addEventToBuffer(WriteMetadataEvent event) {
-    EventBuffer eventBuffer = this.eventBuffers.get(event.getCheckpointId()).getRight();
-    eventBuffer.addEvent(event);
-    return eventBuffer;
+  /** A newly created instant starts with empty writer slots. */
+  public PendingTransaction startTransaction(long checkpointId, String instantTime) {
+    PendingTransaction transaction = newTransaction(checkpointId, instantTime);
+    transactions.put(checkpointId, transaction);
+    return transaction;
   }
 
-  public void addEventsToBuffer(Map<Long, Pair<String, ?>> events) {
-    events.forEach((ckpId, eventBufferPair) -> {
-      if (eventBufferPair.getRight() instanceof EventBuffer) {
-        this.eventBuffers.put(ckpId, (Pair<String, EventBuffer>) eventBufferPair);
-      } else if (eventBufferPair.getRight() instanceof WriteMetadataEvent[]) {
-        // This is for state compatibility handing when the checkpoint coordinator is recovered from the state of legacy format.
-        EventBuffer eventBuffer = new EventBuffer((WriteMetadataEvent[]) eventBufferPair.getRight(), new WriteMetadataEvent[indexWriteParallelism]);
-        this.eventBuffers.put(ckpId, Pair.of(eventBufferPair.getLeft(), eventBuffer));
+  /** A bootstrap report must reuse any results already buffered for this checkpoint. */
+  PendingTransaction getOrCreateBootstrapTransaction(WriteMetadataEvent event) {
+    return transactions.computeIfAbsent(event.getCheckpointId(), id -> newTransaction(id, event.getInstantTime()));
+  }
+
+  private PendingTransaction newTransaction(long checkpointId, String instantTime) {
+    return new PendingTransaction(checkpointId, instantTime, new EventBuffer(dataWriteParallelism, indexWriteParallelism));
+  }
+
+  public PendingTransaction getTransaction(long checkpointId) {
+    return transactions.get(checkpointId);
+  }
+
+  @VisibleForTesting
+  public PendingTransaction getTransaction(String instantTime) {
+    return transactions.values().stream().filter(txn -> txn.getInstantTime().equals(instantTime)).findFirst().orElse(null);
+  }
+
+  /** Clears the failed writer's results at and after the restored checkpoint. */
+  public void cleanLegacyEvents(WriteMetadataEvent event) {
+    transactions.tailMap(event.getCheckpointId()).values().forEach(txn -> txn.resetWriter(event));
+  }
+
+  /** Includes instants created before any writer has reported. */
+  public boolean hasTransactionsBefore(long checkpointId) {
+    return transactions.lowerKey(checkpointId) != null;
+  }
+
+  /** Streams pending writes in checkpoint order, excluding the given checkpoint. */
+  Stream<PendingTransaction> transactionsBefore(long checkpointId) {
+    // A headMap iterator reads ahead and can miss an instant created during the preceding commit.
+    return transactions.values().stream().filter(txn -> txn.getCheckpointId() < checkpointId);
+  }
+
+  public HashMap<Long, String> getAllCheckpointIdAndInstants() {
+    HashMap<Long, String> result = new HashMap<>(transactions.size());
+    transactions.forEach((id, txn) -> result.put(id, txn.getInstantTime()));
+    return result;
+  }
+
+  public void reset(long checkpointId) {
+    transactions.remove(checkpointId);
+  }
+
+  public boolean hasEvents() {
+    return transactions.values().stream().anyMatch(PendingTransaction::hasEvents);
+  }
+
+  /** Keep the original checkpoint format. Only complete batches can be replayed without writer state. */
+  public byte[] snapshot() throws IOException {
+    Map<Long, Pair<String, EventBuffer>> completed = transactions.values().stream()
+        .filter(PendingTransaction::hasAllLastBatches)
+        .collect(Collectors.toMap(PendingTransaction::getCheckpointId,
+            txn -> Pair.of(txn.getInstantTime(), txn.getBuffer())));
+    return SerializationUtils.serialize(completed);
+  }
+
+  public void restore(byte[] checkpointData) {
+    Map<Long, Pair<String, ?>> snapshot = SerializationUtils.deserialize(checkpointData);
+    snapshot.forEach((id, entry) -> {
+      Object value = entry.getRight();
+      EventBuffer buffer;
+      if (value instanceof EventBuffer) {
+        buffer = (EventBuffer) value;
+      } else if (value instanceof WriteMetadataEvent[]) {
+        // Legacy checkpoints only stored data writers.
+        buffer = new EventBuffer((WriteMetadataEvent[]) value, new WriteMetadataEvent[indexWriteParallelism]);
       } else {
-        throw new HoodieException("Unexpected event buffer type: " + eventBufferPair.getRight().getClass().getSimpleName());
+        throw new HoodieException("Unexpected event buffer type: " + value.getClass().getSimpleName());
       }
+      transactions.put(id, new PendingTransaction(id, entry.getLeft(), buffer));
     });
   }
 
   /**
-   * Returns existing bootstrap buffer or creates a new one.
-   */
-  public EventBuffer getOrCreateBootstrapBuffer(WriteMetadataEvent event) {
-    return this.eventBuffers.computeIfAbsent(event.getCheckpointId(),
-        ckpId -> Pair.of(event.getInstantTime(), new EventBuffer(dataWriteParallelism, indexWriteParallelism))).getRight();
-  }
-
-  /**
-   * Cleans the task events triggered after or on the give event checkpoint ID.
-   */
-  public void cleanLegacyEvents(WriteMetadataEvent event) {
-    this.eventBuffers.entrySet().stream()
-        .filter(entry -> entry.getKey().compareTo(event.getCheckpointId()) >= 0)
-        .map(entry -> entry.getValue().getRight())
-        .forEach(eventBuffer -> eventBuffer.resetBuffer(event));
-  }
-
-  /**
-   * Returns the pair of instant time and event buffer.
-   */
-  public Pair<String, EventBuffer> getInstantAndEventBuffer(long checkpointId) {
-    return this.eventBuffers.get(checkpointId);
-  }
-
-  public EventBuffer getLatestEventBuffer(String instantTime) {
-    return eventBuffers.values().stream().filter(val -> val.getLeft().equals(instantTime)).findFirst().map(Pair::getRight).orElse(null);
-  }
-
-  public EventBuffer getEventBuffer(long checkpointId) {
-    return Option.ofNullable(this.eventBuffers.get(checkpointId)).map(Pair::getRight).orElse(null);
-  }
-
-  public Stream<Map.Entry<Long, Pair<String, EventBuffer>>> getEventBufferStream() {
-    return this.eventBuffers.entrySet().stream();
-  }
-
-  public HashMap<Long, String> getAllCheckpointIdAndInstants() {
-    HashMap<Long, String> result = new HashMap<>(eventBuffers.size());
-    this.eventBuffers.forEach((k, v) -> result.put(k, v.getLeft()));
-    return result;
-  }
-
-  public void initNewEventBuffer(long checkpointId, String instantTime) {
-    this.eventBuffers.put(checkpointId, Pair.of(instantTime, new EventBuffer(dataWriteParallelism, indexWriteParallelism)));
-  }
-
-  public void reset(long checkpointId) {
-    this.eventBuffers.remove(checkpointId);
-  }
-
-  public boolean nonEmpty() {
-    return this.eventBuffers.values().stream()
-        .map(Pair::getValue)
-        .flatMap(eventBuffer -> Stream.concat(Arrays.stream(eventBuffer.getDataWriteEventBuffer()), Arrays.stream(eventBuffer.getIndexWriteEventBuffer())))
-        .anyMatch(Objects::nonNull);
-  }
-
-  public List<String> getPendingInstantsBefore(long checkpointId) {
-    return this.eventBuffers.entrySet().stream()
-        .filter(entry -> entry.getKey() < checkpointId)
-        .map(entry -> entry.getValue().getLeft())
-        .collect(Collectors.toList());
-  }
-
-  /**
-   * Get write metadata events where there exists no event sent by eager flushing from writers.
-   */
-  public Map<Long, Pair<String, EventBuffer>> getAllCompletedEvents() {
-    return this.eventBuffers.entrySet().stream()
-        .filter(entry -> entry.getValue().getRight().allEventsReceived())
-        .collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue));
-  }
-
-  /**
-   * Buffers for writing metadata event for both data table and metadata table.
+   * Writer results shared by ordinary flushes, end of input and recovery. Only this
+   * buffer and the instant are checkpointed. Keep its field layout stable for Kryo.
    */
   @Getter
   public static class EventBuffer implements Serializable {
@@ -168,90 +149,13 @@ public class EventBuffers implements Serializable {
     private final WriteMetadataEvent[] dataWriteEventBuffer;
     private final WriteMetadataEvent[] indexWriteEventBuffer;
 
+    private EventBuffer(int dataWriters, int indexWriters) {
+      this(new WriteMetadataEvent[dataWriters], new WriteMetadataEvent[indexWriters]);
+    }
+
     private EventBuffer(WriteMetadataEvent[] dataWriteEventBuffer, WriteMetadataEvent[] indexWriteEventBuffer) {
       this.dataWriteEventBuffer = dataWriteEventBuffer;
       this.indexWriteEventBuffer = indexWriteEventBuffer;
-    }
-
-    private EventBuffer(int dataWriteParallelism, int indexWriteParallelism) {
-      this.dataWriteEventBuffer = new WriteMetadataEvent[dataWriteParallelism];
-      this.indexWriteEventBuffer = new WriteMetadataEvent[indexWriteParallelism];
-    }
-
-    public void addEvent(WriteMetadataEvent event) {
-      WriteMetadataEvent[] eventBuffer = event.isMetadataTable() ? indexWriteEventBuffer : dataWriteEventBuffer;
-      if (eventBuffer[event.getTaskID()] != null
-          && eventBuffer[event.getTaskID()].getInstantTime().equals(event.getInstantTime())) {
-        eventBuffer[event.getTaskID()].mergeWith(event);
-      } else {
-        eventBuffer[event.getTaskID()] = event;
-      }
-    }
-
-    public void addBootstrapEvent(WriteMetadataEvent event) {
-      WriteMetadataEvent[] eventBuffer = event.isMetadataTable() ? indexWriteEventBuffer : dataWriteEventBuffer;
-      WriteMetadataEvent existing = eventBuffer[event.getTaskID()];
-      if (existing != null && existing.isBootstrap()) {
-        return;
-      }
-      eventBuffer[event.getTaskID()] = event;
-    }
-
-    /**
-     * Checks the buffer is ready to commit.
-     */
-    public boolean allEventsReceived() {
-      return Arrays.stream(dataWriteEventBuffer).allMatch(event -> event != null && event.isLastBatch())
-          // all index write metadata events are received.
-          && Arrays.stream(indexWriteEventBuffer).allMatch(event -> event != null && event.isLastBatch());
-    }
-
-    /**
-     * Checks the buffer is ready to recommit on bootstrap.
-     */
-    public boolean allBootstrapEventsReceived() {
-      return Arrays.stream(dataWriteEventBuffer).allMatch(event -> event != null && event.isBootstrap())
-          // all index write metadata events are received.
-          && Arrays.stream(indexWriteEventBuffer).allMatch(event -> event != null && event.isBootstrap());
-    }
-
-    /**
-     * Reset write metadata event according to the task id in the event.
-     */
-    public void resetBuffer(WriteMetadataEvent event) {
-      WriteMetadataEvent[] eventBuffer = event.isMetadataTable() ? indexWriteEventBuffer : dataWriteEventBuffer;
-      if (eventBuffer.length > event.getTaskID()) {
-        eventBuffer[event.getTaskID()] = null;
-      }
-    }
-
-    /**
-     * Return true if all the events in the data write buffer are null.
-     */
-    public boolean isEmptyDataWriteBuffer() {
-      return Arrays.stream(dataWriteEventBuffer).allMatch(Objects::isNull);
-    }
-
-    /**
-     * Returns the write status for data table.
-     */
-    public List<WriteStatus> collectDataWriteStatuses() {
-      return Arrays.stream(dataWriteEventBuffer)
-          .filter(Objects::nonNull)
-          .map(WriteMetadataEvent::getWriteStatuses)
-          .flatMap(Collection::stream)
-          .collect(Collectors.toList());
-    }
-
-    /**
-     * Returns the write status for index partitions of the metadata table.
-     */
-    public List<WriteStatus> collectIndexWriteStatuses() {
-      return Arrays.stream(indexWriteEventBuffer)
-          .filter(Objects::nonNull)
-          .map(WriteMetadataEvent::getWriteStatuses)
-          .flatMap(Collection::stream)
-          .collect(Collectors.toList());
     }
   }
 }

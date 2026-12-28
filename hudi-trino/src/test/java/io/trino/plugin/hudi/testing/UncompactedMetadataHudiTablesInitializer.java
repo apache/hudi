@@ -21,6 +21,7 @@ import io.trino.filesystem.TrinoFileSystemFactory;
 import io.trino.metastore.Column;
 import io.trino.metastore.HiveMetastore;
 import io.trino.metastore.HiveMetastoreFactory;
+import io.trino.metastore.HiveType;
 import io.trino.metastore.Partition;
 import io.trino.metastore.PartitionStatistics;
 import io.trino.metastore.PartitionWithStatistics;
@@ -80,6 +81,7 @@ import static io.trino.plugin.hive.HivePartitionManager.extractPartitionValues;
 import static io.trino.plugin.hive.TableType.EXTERNAL_TABLE;
 import static io.trino.plugin.hudi.testing.HudiTestUtils.hiveSyncStorageSchema;
 import static io.trino.plugin.hudi.testing.HudiTestUtils.metastoreDataColumns;
+import static io.trino.plugin.hudi.testing.HudiTestUtils.withDeclaredTypes;
 import static java.nio.file.Files.createTempDirectory;
 
 /**
@@ -121,6 +123,11 @@ public class UncompactedMetadataHudiTablesInitializer
 {
     public static final String TABLE_NAME = "hudi_uncompacted_mdt_pt_cow";
     public static final String CORRUPTED_TABLE_NAME = "hudi_corrupted_mdt_pt_cow";
+    /**
+     * {@link #TABLE_NAME}'s files under a metastore entry that declares {@code name} a {@code varchar(20)}, as a Spark
+     * SQL {@code CREATE TABLE} leaves it, where Hive sync registers the schema's {@code string}.
+     */
+    public static final String DECLARED_VARCHAR_TABLE_NAME = "hudi_declared_varchar_mdt_pt_cow";
 
     private static final String RECORD_KEY_FIELD = "id";
     private static final String PARTITION_FIELD = "part_col";
@@ -155,13 +162,22 @@ public class UncompactedMetadataHudiTablesInitializer
                 Location tableLocation = externalLocation.appendPath(tableName);
                 ResourceHudiTablesInitializer.copyDir(tempTableDir, fileSystem, tableLocation);
 
-                metastore.createTable(createTableDefinition(schemaName, tableName, tableLocation, dataColumns), PrincipalPrivileges.NO_PRIVILEGES);
-                metastore.addPartitions(schemaName, tableName, createPartitions(schemaName, tableName, tableLocation, dataColumns));
+                registerTable(metastore, schemaName, tableName, tableLocation, dataColumns);
+                if (tableName.equals(TABLE_NAME)) {
+                    registerTable(metastore, schemaName, DECLARED_VARCHAR_TABLE_NAME, tableLocation,
+                            withDeclaredTypes(dataColumns, ImmutableMap.of("name", HiveType.valueOf("varchar(20)"))));
+                }
             }
         }
         finally {
             deleteRecursively(tempDir, ALLOW_INSECURE);
         }
+    }
+
+    private static void registerTable(HiveMetastore metastore, String schemaName, String tableName, Location tableLocation, List<Column> dataColumns)
+    {
+        metastore.createTable(createTableDefinition(schemaName, tableName, tableLocation, dataColumns), PrincipalPrivileges.NO_PRIVILEGES);
+        metastore.addPartitions(schemaName, tableName, createPartitions(schemaName, tableName, tableLocation, dataColumns));
     }
 
     /**
