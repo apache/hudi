@@ -1108,6 +1108,34 @@ class TestMORDataSource extends HoodieSparkClientTestBase with SparkDatasetMixin
     }
   }
 
+  @Test
+  def testPartialUpdateOfAnotherKeyKeepsReinsertedRow(): Unit = {
+    spark.conf.set(ENABLE_MERGE_INTO_PARTIAL_UPDATES.key, "true")
+    spark.conf.set(HoodieWriteConfig.MERGE_SMALL_FILE_GROUP_CANDIDATES_LIMIT.key, "0")
+    spark.conf.set(HoodieIndexConfig.INDEX_TYPE.key, IndexType.SIMPLE.name())
+    spark.conf.set(DataSourceWriteOptions.SPARK_SQL_INSERT_INTO_OPERATION.key, UPSERT_OPERATION_OPT_VAL)
+    spark.sql(
+      s"""create table $tableName (id int, name string, price double, _ts int) using hudi
+         |tblproperties (type='mor', primaryKey='id', preCombineField='_ts', recordMergeMode='EVENT_TIME_ORDERING')
+         |location '$basePath'""".stripMargin)
+    try {
+      spark.sql(s"insert into $tableName values (1, 'a', 10, 100), (2, 'b', 20, 100)")
+      spark.sql(s"delete from $tableName where id = 1")
+      spark.sql(s"insert into $tableName values (1, 'c', 30, 90)")
+      def rows = spark.sql(s"select id, name, price, _ts from $tableName order by id").collect().toSeq
+      assertEquals(Seq(Row(1, "c", 30.0, 90), Row(2, "b", 20.0, 100)), rows)
+
+      // A partial update of key 2 changes the merger of the file group, which must not bring back version 100 of key 1.
+      spark.sql(
+        s"""merge into $tableName t using (select 2 as id, 25.0 as price, 101 as ts) s
+           |on t.id = s.id
+           |when matched then update set price = s.price, _ts = s.ts""".stripMargin)
+      assertEquals(Seq(Row(1, "c", 30.0, 90), Row(2, "b", 25.0, 101)), rows)
+    } finally {
+      spark.sql(s"drop table if exists $tableName")
+    }
+  }
+
   private def writeData(data: (Int, String, Int, Int, Boolean), opts: Map[String, String]): Unit = {
     val _spark = spark
     import _spark.implicits._
