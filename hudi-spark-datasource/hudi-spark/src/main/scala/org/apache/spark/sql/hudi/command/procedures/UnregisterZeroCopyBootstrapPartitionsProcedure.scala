@@ -35,9 +35,8 @@ import scala.collection.JavaConverters._
 /**
  * Unregisters partitions registered by zero copy bootstrap. Their files are not deleted.
  *
- * The restrictions that registering put on the table stay, even once no partition is registered: only the files
- * partition of the metadata table, no bucket index, no schema-on-read evolution, and reads with Spark only. Time travel
- * to an instant before the unregistration fails.
+ * Unregistering the last partition ends the restrictions that registering put on the table, and removes the bootstrap
+ * base path from the table. Time travel to an instant before the unregistration fails, and streaming reads stop at it.
  *
  * {{{
  *   call unregister_zero_copy_bootstrap_partitions(table => 'db.t', partitions => 'datestr=2022-01-01',
