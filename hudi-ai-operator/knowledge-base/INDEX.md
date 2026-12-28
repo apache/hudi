@@ -16,6 +16,15 @@ See the License for the specific language governing permissions and
 limitations under the License.
 -->
 
+<!--
+The introduction, the sections and the order of the entries are written by hand.
+The text after " : " on each entry is generated from the topic: its "# " title and
+the first three questions of its `answers` header. Edit the topic, not this file,
+then run `python validate_knowledge_base.py --write-index`. To add a topic, add
+"- `<folder>/<name>` : " to its section and run the same command. CI fails when an
+entry is out of date or a topic is missing from this file.
+-->
+
 # Knowledge base index
 
 How to use this: before answering a question about how Hudi or Iceberg behaves, find

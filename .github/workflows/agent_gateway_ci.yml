@@ -44,7 +44,7 @@ permissions:
 
 jobs:
   knowledge-base-check:
-    name: hudi-ai-operator knowledge base headers and references
+    name: hudi-ai-operator knowledge base headers, references and index
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4

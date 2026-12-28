@@ -61,3 +61,4 @@ Rules for authors:
 - A statement that differs by engine or version says so on the same line.
 - Defaults come from the code, not from the website.
 - Mark anything unchecked "to verify". Do not guess.
+- The "# " title and the first three `answers` make the topic's entry in INDEX.md, so put the questions that best identify the topic first. After a change to either, run `python validate_knowledge_base.py --write-index`. For a new topic, first add "- `<folder>/<name>` : " to the right section of INDEX.md.

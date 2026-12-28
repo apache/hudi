@@ -26,17 +26,34 @@ For every topic (each .md file except INDEX.md and TEMPLATE.md):
 - every backticked reference to a topic (`<folder>/<name>`, for a folder of
   this knowledge base) names a topic that exists.
 
+And for INDEX.md:
+
+- every topic is listed exactly once, and every listed topic exists;
+- each entry is up to date. An entry is one line,
+  "- `<topic>` : <title>. <first answers>", where the title is the topic's
+  "# " heading and the answers are the first INDEX_ANSWERS entries of its
+  `answers` header. The introduction, the sections and the order of the
+  entries are written by hand; the text after " : " is generated.
+
 References under `lists/` are maintained outside this knowledge base and are
 not checked. Exits 1 and prints one line per problem when anything fails.
 
-Usage: python validate_knowledge_base.py [knowledge base root]
+Usage:
+  python validate_knowledge_base.py [knowledge base root]
+  python validate_knowledge_base.py --write-index [knowledge base root]
+
+--write-index regenerates the text of every INDEX.md entry from the topic
+headers and headings, then validates. Add a new topic's entry line,
+"- `<topic>` : ", to the right section first; the text is filled in.
 """
 
 from __future__ import annotations
 
+import argparse
 import re
 import sys
 from pathlib import Path
+from typing import Any
 
 import yaml
 
@@ -44,21 +61,29 @@ SKIP = {"INDEX.md", "TEMPLATE.md"}
 STRING_FIELDS = ("topic", "applies_to", "last_verified")
 LIST_FIELDS = ("answers", "sources", "used_by")
 REFERENCE = re.compile(r"`([a-z][a-z-]*)/([a-z0-9][a-z0-9-]*)`")
+INDEX = "INDEX.md"
+INDEX_ANSWERS = 3
+INDEX_ENTRY = re.compile(r"^- `([a-z][a-z-]*/[a-z0-9][a-z0-9-]*)` :(?: (.*))?$")
+TITLE = re.compile(r"^# (.+)$", re.MULTILINE)
 
 
 def topic_files(root: Path) -> list[Path]:
     return sorted(p for p in root.rglob("*.md") if p.name not in SKIP)
 
 
-def check_header(name: str, text: str) -> list[str]:
+def parse_header(name: str, text: str) -> tuple[dict[str, Any] | None, list[str]]:
     if not text.startswith("---\n") or "\n---\n" not in text[4:]:
-        return [f"{name}: no YAML header"]
+        return None, [f"{name}: no YAML header"]
     try:
         header = yaml.safe_load(text[4:].split("\n---\n", 1)[0])
     except yaml.YAMLError as e:
-        return [f"{name}: header does not parse: {str(e).splitlines()[0]}"]
+        return None, [f"{name}: header does not parse: {str(e).splitlines()[0]}"]
     if not isinstance(header, dict):
-        return [f"{name}: header is not a mapping"]
+        return None, [f"{name}: header is not a mapping"]
+    return header, []
+
+
+def check_header(name: str, header: dict[str, Any]) -> list[str]:
     problems = []
     for field in STRING_FIELDS:
         if not isinstance(header.get(field), str):
@@ -76,20 +101,78 @@ def check_header(name: str, text: str) -> list[str]:
     return problems
 
 
+def index_entry(header: dict[str, Any], text: str) -> str | None:
+    """The generated text of a topic's INDEX.md entry, or None when the topic
+    lacks what it is built from (reported by the header and title checks)."""
+    title = TITLE.search(text)
+    answers = header.get("answers")
+    if title is None or not isinstance(answers, list) or not answers:
+        return None
+    return f"{title.group(1).strip()}. " + " ".join(str(a) for a in answers[:INDEX_ANSWERS])
+
+
+def check_index(root: Path, entries: dict[str, str | None], write: bool) -> list[str]:
+    path = root / INDEX
+    if not path.exists():
+        return [f"{INDEX}: missing"]
+    lines = path.read_text(encoding="utf-8").split("\n")
+    problems = []
+    listed: set[str] = set()
+    for i, line in enumerate(lines):
+        m = INDEX_ENTRY.match(line)
+        if not m:
+            continue
+        topic, current = m.group(1), m.group(2) or ""
+        if topic in listed:
+            problems.append(f"{INDEX}:{i + 1}: `{topic}` is listed more than once")
+        listed.add(topic)
+        if topic not in entries:
+            problems.append(f"{INDEX}:{i + 1}: `{topic}` is not a topic")
+            continue
+        expected = entries[topic]
+        if expected is None or expected == current:
+            continue
+        if write:
+            lines[i] = f"- `{topic}` : {expected}"
+        else:
+            problems.append(f"{INDEX}:{i + 1}: entry for `{topic}` is out of date "
+                            "(run with --write-index)")
+    for topic in sorted(set(entries) - listed):
+        problems.append(f"{INDEX}: `{topic}` is not listed; add \"- `{topic}` : \" "
+                        "to its section, then run with --write-index")
+    if write:
+        path.write_text("\n".join(lines), encoding="utf-8")
+    return problems
+
+
 def main() -> int:
-    root = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parent
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("root", nargs="?", type=Path, default=Path(__file__).resolve().parent)
+    parser.add_argument("--write-index", action="store_true",
+                        help="regenerate the INDEX.md entries before validating")
+    args = parser.parse_args()
+    root: Path = args.root
     files = topic_files(root)
     topics = {p.relative_to(root).with_suffix("").as_posix() for p in files}
     folders = {t.split("/", 1)[0] for t in topics}
     problems: list[str] = []
+    entries: dict[str, str | None] = {}
     for path in files:
         name = path.relative_to(root).with_suffix("").as_posix()
         text = path.read_text(encoding="utf-8")
-        problems.extend(check_header(name, text))
+        header, parse_problems = parse_header(name, text)
+        problems.extend(parse_problems)
+        entries[name] = None
+        if header is not None:
+            problems.extend(check_header(name, header))
+            entries[name] = index_entry(header, text)
+        if TITLE.search(text) is None:
+            problems.append(f"{name}: no \"# \" title")
         for folder, topic in REFERENCE.findall(text):
             ref = f"{folder}/{topic}"
             if folder in folders and ref not in topics:
                 problems.append(f"{name}: reference to missing topic `{ref}`")
+    problems.extend(check_index(root, entries, args.write_index))
     for problem in problems:
         print(problem)
     print(f"{len(files)} topics checked, {len(problems)} problems")
