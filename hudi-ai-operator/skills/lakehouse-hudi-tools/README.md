@@ -72,14 +72,18 @@ A tool prints exactly one JSON object on stdout and exits `0` for a result or `1
 | `TOOL_ERROR` | The tool failed unexpectedly: a bug to report. |
 
 - `call`, when present, is a read-only statement to show the user, never to run unasked.
-- Credentials are kept out of the output. Data values (rows) lose the user and password of a
-  URI and query or fragment parameters with a secret-looking name, such as `sig=`, and nothing
-  else, so that a schema or a property value reads as stored. Free text (warnings, gap details,
-  error messages) loses those plus secret-looking `key=value` pairs, authorization tokens,
-  private keys and access key ids. A dict value whose key looks secret is masked, and a tool
-  that returns key/value rows passes `secret_pairs=(key_column, value_column)` to `result()`
-  so that the value of a secret key is masked. Text of an exception raised by `hudi-rs` or by a
-  bug is not shown, only its type, unless `LAKEHOUSE_TOOLS_DEBUG=1` is set.
+- Credentials are kept out of the output. Data values (rows, struct fields included) lose the
+  user and password of a URI and query or fragment parameters with a secret-looking name, such
+  as `sig=`, and nothing else, so that a schema or a value reads as stored. Free text
+  (warnings, gap details, error messages, echoed arguments) loses those plus secret-looking
+  `key=value` pairs and `--secret-option value` arguments, authorization values, private keys
+  and access key ids. A tool that returns configuration as key/value rows passes
+  `secret_pairs=(key_column, value_column)` to `result()`, so that the value of a key that
+  names a secret (a password, token, access, encryption or SAS key) is masked. Text of an
+  exception raised by `hudi-rs` or by a bug is not shown, only its type, unless
+  `LAKEHOUSE_TOOLS_DEBUG=1` is set.
+- Table properties are what the table stores: `lt.table_options()` drops the base path, the
+  options the tool opened the table with, and `$HUDI_CONF_DIR/hudi-defaults.conf`.
 - `--help` and `--version` are results too, with one column, `usage`. Anything a tool or a
   library prints while working goes to stderr, so stdout holds the one JSON object only.
 - A Spark `Row` in a result becomes a JSON object, as an Arrow struct does.
@@ -146,8 +150,9 @@ if __name__ == "__main__":
   `hudi-rs`. Where `hudi-rs` lacks it, report a gap (`lt.gap(...)`, naming the issue that
   tracks it) or raise `CAPABILITY_NOT_AVAILABLE`. A tool never adds the missing capability
   itself.
-- A tool in another skill's `scripts/` folder carries an identical copy of `lakehouse_tool.py`;
-  the header check fails when the copies differ.
+- A tool in another skill's `scripts/` folder carries an identical copy of `lakehouse_tool.py`
+  in its own folder; the header check fails when a tool imports it without a copy beside it,
+  or when the copies differ.
 - Call `hudi-rs` after opening through `lt.hudi_call(what, fn, ...)`, so that its failures
   become the fixed error codes.
 - A tool that picks its back end at run time passes `engine=` to `result()` or `ToolError`.

@@ -29,7 +29,9 @@ class: metadata, data, metadata-action or data-action (RFC-119, tier 3).
 formats: Hudi, Iceberg, or Hudi, Iceberg.  back ends: python, spark, or python, spark.
 Metadata tools and metadata actions run on Python only and do not benefit from Spark. A data
 tool has a Python back end and benefits from Spark. A data action has a Spark back end and
-benefits from Spark. A file under ``scripts/`` that can run but is not ``.py`` is refused.
+benefits from Spark. A file under ``scripts/`` that can run but is not ``.py`` is refused, and
+so is a script that imports the shared helper without a copy of it in its own folder. A
+directory with no scripts to check fails too, so that a wrong path cannot pass.
 
 Usage: check_tool_headers.py [skills directory]; prints the problems and exits 1 if any.
 """
@@ -47,11 +49,12 @@ HEADER = re.compile(
     r" \| Benefits from Spark: (?P<spark>yes|no)")
 HELPER_MARK = re.compile(r"# Tool helper: \S.*")
 HELPER = "lakehouse_tool.py"
+IMPORTS_HELPER = re.compile(r"^\s*(?:import|from)\s+lakehouse_tool\b", re.MULTILINE)
 
 
 def leading_comments(text):
     lines = []
-    for line in text.splitlines():
+    for line in text.lstrip("\ufeff").splitlines():
         stripped = line.strip()
         if stripped and not stripped.startswith("#"):
             break
@@ -130,6 +133,8 @@ def problems(skills_dir):
         if path.suffix == ".py":
             text = path.read_bytes().decode("utf-8", "replace")
             found += ["%s: %s" % (path, p) for p in header_problems(text)]
+            if IMPORTS_HELPER.search(text) and not (path.parent / HELPER).is_file():
+                found.append("%s: imports %s but no copy of it sits beside it" % (path, HELPER))
         elif os.access(path, os.X_OK) or path.read_bytes()[:2] == b"#!":
             found.append("%s: a runnable file under scripts/ is a .py tool with a header" % path)
     copies = sorted(Path(skills_dir).glob("*/scripts/**/" + HELPER))
@@ -141,6 +146,10 @@ def problems(skills_dir):
 
 def main(argv):
     skills_dir = Path(argv[1]) if len(argv) > 1 else Path(__file__).resolve().parents[3] / "skills"
+    if not any(path.suffix == ".py" for path in scripts(skills_dir)):
+        # A wrong or moved directory must not pass as "nothing to check".
+        print("%s holds no skills/<skill>/scripts/*.py to check" % skills_dir)
+        return 1
     found = problems(skills_dir)
     for problem in found:
         print(problem)

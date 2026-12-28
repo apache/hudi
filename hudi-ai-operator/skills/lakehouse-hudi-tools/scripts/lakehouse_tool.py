@@ -78,8 +78,8 @@ ERROR_CODES = {
     "TOOL_ERROR": "The tool failed unexpectedly. This is a bug in the tool.",
 }
 
-INSTANT_TIME = re.compile(r"\d{14}(\d{3})?")
-TRACKED_IN = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#\d+")
+INSTANT_TIME = re.compile(r"[0-9]{14}(?:[0-9]{3})?")
+TRACKED_IN = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[0-9]+")
 COMMAND = re.compile(r"[a-z][a-z0-9_]*")
 TABLE_TYPES = ("COPY_ON_WRITE", "MERGE_ON_READ")
 TABLE_KEYS = {"format": ("hudi", "iceberg", None), "name": None,
@@ -97,7 +97,9 @@ class ToolError(Exception):
             raise ValueError("unknown error code " + code)
         if not (message and message.strip() and remedy and remedy.strip()):
             raise ValueError("an error needs a message and a remedy")
-        if (code == "NEEDS_SPARK") != bool(call and call.strip()):
+        if call is not None and not (isinstance(call, str) and call.strip()):
+            raise ValueError("a call is a non-blank statement")
+        if (code == "NEEDS_SPARK") != (call is not None):
             raise ValueError("NEEDS_SPARK, and only NEEDS_SPARK, carries a call")
         if engine is not None and engine not in ENGINES:
             raise ValueError("unknown engine " + engine)
@@ -208,8 +210,7 @@ def json_value(value):
     if hasattr(value, "asDict"):                   # a Spark Row
         return json_value(value.asDict(recursive=True))
     if isinstance(value, dict):
-        return {redact_uri(str(k)): (MASK if is_secret_key(str(k)) and v is not None
-                                     else json_value(v)) for k, v in value.items()}
+        return {redact_uri(str(k)): json_value(v) for k, v in value.items()}
     if isinstance(value, (set, frozenset)):
         return [json_value(v) for v in sorted(value, key=repr)]
     if isinstance(value, (list, tuple)):
@@ -233,6 +234,10 @@ def result(columns, rows, table=None, warnings=None, gaps=None, limit=None, tota
     if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 1):
         raise ValueError("limit must be a positive integer")
     columns = [redact(c) for c in columns]
+    for row in rows:
+        if isinstance(row, (dict, str, bytes)) or not hasattr(row, "__iter__"):
+            raise TypeError("a row is a sequence of values in column order, not %s"
+                            % type(row).__name__)
     rows = [json_value(list(row)) for row in rows]
     if secret_pairs:
         key_at, value_at = columns.index(secret_pairs[0]), columns.index(secret_pairs[1])
@@ -321,7 +326,7 @@ def _describe(exc):
 
 def _error_payload(command, engine, code, message, remedy, call=None):
     error = {"code": code, "message": redact(message), "remedy": redact(remedy)}
-    if call:
+    if call is not None:
         error["call"] = redact(call)
     return {"command": command, "engine": engine, "error": error}
 
@@ -395,26 +400,33 @@ def run(command, parser, execute, argv=None, engine="python"):
 
 _SECRET_WORDS = (r"secret|password|passwd|passphrase|token|credential|access[_.\-]?key"
                  r"|session[_.\-]?key|account[_.\-]?key|api[_.\-]?key|private[_.\-]?key"
-                 r"|signature|authorization")
+                 r"|signature|authorization|encryption[_.\-]?key|(?<![a-z])sas\.")
 # Short names (a SAS signature, a password) count only as a whole key.
 _SECRET_KEY = (r"(?:[\w.\-]*(?:" + _SECRET_WORDS + r")[\w.\-]*"
                r"|(?<![\w.\-])(?:sig|sas|pwd)(?![\w.\-]))")
 _SECRET_KEY_RE = re.compile(_SECRET_KEY, re.IGNORECASE)
 _QUOTED = r"\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'"
 _URI_REDACTIONS = [
-    # user:password@ in a URI; a password holds no '/', which a URI must escape
-    (re.compile(r"(?i)\b([a-z][a-z0-9+.\-]*://)[^/@\s:]+:[^/\s]*@"), r"\1***@"),
+    # user:password@ in a URI, up to the last '@' before the path; a password may hold an
+    # unescaped '/', as an AWS secret key does, but host:port/path@x is not one
+    (re.compile(r"(?i)\b([a-z][a-z0-9+.\-]*://)[^/@\s:]+:(?![0-9]+(?:[/?#\s]|$))"
+                r"\S*?@(?![^/\s]*@)"), r"\1***@"),
     # a token as the user of an http(s) URI
     (re.compile(r"(?i)\b(https?://)[^/@\s:]+@"), r"\1***@"),
     # a query or fragment parameter whose name looks secret, such as sig= or X-Amz-Signature=
-    (re.compile(r"(?i)([?&#;](?:" + _SECRET_KEY + r")=)[^&#;\s'\"]*"), r"\1***"),
+    (re.compile(r"(?i)((?:^|[?&#;])(?:" + _SECRET_KEY + r")=)[^&#;\s'\"]*"), r"\1***"),
 ]
 _TEXT_REDACTIONS = _URI_REDACTIONS + [
     (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(-----END [A-Z ]*PRIVATE KEY-----|$)",
                 re.DOTALL), MASK),
-    # an authorization value: a token with a digit or punctuation, never a plain word
-    (re.compile(r"(?i)\b(bearer|basic)\s+(?=[A-Za-z]*[0-9._~+/=\-])[A-Za-z0-9._~+/=\-]{8,}"),
+    # an authorization value: a bearer token with a digit or punctuation, never a plain word,
+    # and basic credentials, which are base64 of user:password
+    (re.compile(r"(?i)\b(bearer)\s+(?=[A-Za-z]*[0-9._~+/=\-])[A-Za-z0-9._~+/=\-]{8,}"),
      r"\1 ***"),
+    (re.compile(r"(?i)\b(basic)\s+([A-Za-z0-9+/]{4,}={0,2})(?![A-Za-z0-9+/=])"),
+     lambda m: m.group(1) + " ***" if _is_basic_credential(m.group(2)) else m.group(0)),
+    # a secret option given as its own argument: --password VALUE
+    (re.compile(r"(?i)(?<![\w.\-])(--?(?:" + _SECRET_KEY + r"))\s+(?!-)\S+"), r"\1 ***"),
     # key = value, key: value, key => value, 'key' = 'value', "key": "value"
     (re.compile(r"(?i)([\"']?\b" + _SECRET_KEY + r"\b[\"']?\s*(?:=>|[=:])\s*)"
                 r"(" + _QUOTED + r"|[^\s,;&}\])>]+)"), r"\1***"),
@@ -422,10 +434,18 @@ _TEXT_REDACTIONS = _URI_REDACTIONS + [
 ]
 
 
+def _is_basic_credential(token):
+    try:
+        return b":" in base64.b64decode(token + "=" * (-len(token) % 4), validate=True)
+    except ValueError:
+        return False
+
+
 def _apply(text, redactions):
     if text is None:
         return None
-    text = str(text)
+    # A lone surrogate, as non-UTF-8 arguments become, is not valid JSON text for strict readers.
+    text = str(text).encode("utf-8", "replace").decode("utf-8")
     for pattern, replacement in redactions:
         text = pattern.sub(replacement, text)
     return text
@@ -514,7 +534,14 @@ def open_hudi_table(path, hudi_options=None):
     """A ``HudiTable`` for ``path``; storage errors become the fixed error codes."""
     hudi = hudi_module()
     options = dict(hudi_options or {})
-    table = hudi_call("opening the table", hudi.HudiTable, table_path(path), options)
+    # hudi-rs merges $HUDI_CONF_DIR/hudi-defaults.conf into the options it reports, which would
+    # then pass for stored table properties; open the table without it.
+    conf_dir = os.environ.pop("HUDI_CONF_DIR", None)
+    try:
+        table = hudi_call("opening the table", hudi.HudiTable, table_path(path), options)
+    finally:
+        if conf_dir is not None:
+            os.environ["HUDI_CONF_DIR"] = conf_dir
     _PASSED_OPTIONS[id(table)] = (table, set(options))
     return table
 
@@ -559,7 +586,8 @@ def readable_table_versions():
 
 def table_options(table):
     """The table's stored properties: ``hudi_options()`` without what hudi-rs adds, which are
-    the base path (it can carry credentials) and the options the table was opened with."""
+    the base path (it can carry credentials) and the options the table was opened with.
+    ``open_hudi_table`` keeps ``$HUDI_CONF_DIR/hudi-defaults.conf`` out of them."""
     options = dict(hudi_call("reading the table properties", table.hudi_options))
     options.pop("hoodie.base.path", None)
     _, passed = _PASSED_OPTIONS.get(id(table), (None, set()))
