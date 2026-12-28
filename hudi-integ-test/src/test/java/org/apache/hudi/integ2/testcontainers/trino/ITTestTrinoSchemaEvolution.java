@@ -80,8 +80,9 @@ public class ITTestTrinoSchemaEvolution extends ITTestBaseTestcontainers {
 
   @Test
   public void testTrinoSeesWidenedColumnType() throws Exception {
-    // Trino reads the column type from the metastore, so it must see the
-    // widened type that hive sync wrote after the v2 append.
+    // The v2 append commits the widened type to the table's Hudi schema, which
+    // Trino types the column from, and hive sync writes it to the metastore
+    // too, so Trino must see it.
     trino.execute("DESCRIBE schema_evolution_trino")
         .expectToSucceed()
         .assertStdOutContains("metric,double");
