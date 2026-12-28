@@ -61,7 +61,7 @@ operations themselves (`concepts/write-operations`) or the services
 | Hudi Streamer, `--continuous` | `upsert` | Async on a background thread in the same job | Inline after each commit | Same as run-once | Same as run-once |
 | Flink streaming | `upsert` | Async inside the pipeline: scheduled and executed | Async inside the pipeline | `WITH (...)` options on the table, or the DataStream options | Flink checkpoint. Hudi commits when a checkpoint completes |
 | Flink batch (bounded input) | `upsert` | Runs synchronously in the pipeline | In the pipeline | Same as Flink streaming | None. Commits at end of input |
-| Kafka Connect sink | Insert only | Scheduled by the sink, never executed by it | Inline in the coordinator after each commit; off in the workers | Connector properties | Kafka offsets in Hudi commit metadata |
+| Kafka Connect sink | Copy-on-write: `bulk_insert`. Merge-on-read: prepped `upsert` routed by Kafka partition, no index lookup | Scheduled by the sink, never executed by it | Inline in the coordinator after each commit; off in the workers | Connector properties | Kafka offsets in Hudi commit metadata |
 
 Clustering is not in the table because it is off everywhere. Each writer runs it
 only when its clustering switch is set. See `table-services/clustering`.
@@ -110,7 +110,7 @@ only when its clustering switch is set. See `table-services/clustering`.
 ### Kafka Connect sink
 
 - Runs on the Java engine inside Kafka Connect workers. One coordinator commits on an interval, `hoodie.kafka.commit.interval.secs` (default `60`).
-- Records are written as inserts with an in-memory index. It does not update existing records by key.
+- The operation depends on the table type. Copy-on-write: each flush is a `bulk_insert` of the buffered records, so a key that arrives again is written again. Merge-on-read: each flush is an `upsert` of prepped records. There is no index lookup; each record is sent to a file id derived from its Kafka partition and its Hudi partition path. A key that arrives again through the same Kafka partition lands in the same file group and is merged. If the same key arrives through a different Kafka partition, it goes to a different file group and is duplicated. So keep the Kafka partitioning by record key stable.
 - The workers run no table services. The coordinator schedules compaction for a merge-on-read table (`hoodie.kafka.compaction.async.enable`, default `true`) and schedules clustering when `hoodie.clustering.async.enabled=true`. Nothing in the sink executes those plans. A separate Spark job or the CLI must.
 - Consumed Kafka offsets are stored in commit metadata under `kafka.commit.offsets`.
 

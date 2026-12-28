@@ -156,4 +156,4 @@ Further reader facts, Spark:
 ## Related
 
 `indexes/metadata-table`, `indexes/write-side`, `table-services/indexing`,
-`table-services/clustering`, `reading/query-types`, `concepts/file-layout`.
+`table-services/clustering`, `concepts/query-types`, `concepts/file-layout`.

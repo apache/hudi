@@ -8,7 +8,7 @@ applies_to: Hudi 1.x on Spark, table versions 8 and 9. Covers the record-based w
 sources:
   - no website page covers this (tuning-guide.md @ asf-site ba7e6f79f7 has a short, older description of the upsert job sequence)
   - BaseWriteHelper.java, BaseSparkCommitActionExecutor.java, UpsertPartitioner.java, HoodieBloomIndex.java, SparkHoodieBloomIndexHelper.java, BucketizedBloomCheckPartitioner.java, HoodieSimpleIndex.java, SparkMetadataTableGlobalRecordLevelIndex.java, HoodieSparkEngineContext.java, StreamSync.java, HoodieTable.java, HoodieCompactor.java, ListingBasedRollbackStrategy.java, HoodieBackedTableMetadataWriter.java, HoodieWriteConfig.java, HoodieIndexConfig.java @ master
-  - skill references: workflow-catalog (how to read this; upsert phase table; Spark stage symptom to likely Hudi phase), observation-catalog OBS-006 to OBS-011
+  - "skill references: workflow-catalog (how to read this; upsert phase table; Spark stage symptom to likely Hudi phase), observation-catalog OBS-006 to OBS-011"
 used_by: [table-service-debugger, table-service-tuning, stage-breakdown, write-performance-analysis]
 last_verified: 2026-12-18 (items marked "to verify" are not yet checked)
 ---
@@ -53,7 +53,7 @@ give sizing rules; see `operating/sizing-and-memory`.
 |---|---|---|---|---|
 | 1 | Deduplicate incoming records (when `hoodie.combine.before.upsert` is `true`, the default) | Executors, one shuffle | No description of its own; it is grouped with tagging | `hoodie.upsert.shuffle.parallelism`, or the input when `0` |
 | 2 | Index lookup (tagging) | Mixed | `Tagging: <table>` | Depends on the index (next table) |
-| 3 | Workload profile | Executors count, driver collects | `Building workload profile:<table>` | The tagged input |
+| 3 | Workload profile | Executors count, driver collects | `Building workload profile:<table>`. Tagging is lazy, so deduplication and the index lookup execute inside this job too (with the record-level index, the lookups run here). A slow workload profile job is usually the index lookup, not the profile | The tagged input |
 | 4 | Small-file lookup for the partitioner | Driver plus one small job | `Getting small files from partitions: <table>` | Number of partitions being written |
 | 5 | Partition and write files | Executors, one shuffle | `Doing partition and writing data: <table>` | Number of write buckets |
 | 6 | Collect write statuses | Driver | `Commit write status collect: <table>` | Same stage results, collected |

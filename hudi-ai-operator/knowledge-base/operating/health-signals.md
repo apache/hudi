@@ -9,7 +9,7 @@ sources:
   - website/docs/metrics.md @ asf-site ba7e6f79f7
   - hudi-utilities health/*.java (CompactionCadenceCheck, CleanerCadenceCheck, ArchivalCadenceCheck, SavepointArchivalBlockCheck, MetadataTableSyncCheck, MetadataCompactionLagCheck, RecordIndexSizingCheck), HoodieTableLayoutAnalyzer.java @ master
   - HoodieWriteConfig.java, HoodieCleanConfig.java, HoodieArchivalConfig.java, HoodieMetadataConfig.java, HoodieMetrics.java, TimelineArchiverV2.java, CleanupStaleInflightCommitsProcedure.scala @ master
-  - skill references: hudi-table-health checks, hudi-mdt-health checks, hudi-table-layout detectors, observation-catalog OBS-001, 003, 015 to 020
+  - "skill references: hudi-table-health checks, hudi-mdt-health checks, hudi-table-layout detectors, observation-catalog OBS-001, 003, 015 to 020"
 used_by: [table-service-check, table-service-activity, table-service-debugger, storage-footprint, ingestion-check, history-check, metadata-check, file-size-check]
 last_verified: 2026-12-18 (items marked "to verify" are not yet checked)
 ---

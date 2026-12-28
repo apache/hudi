@@ -60,7 +60,9 @@ limitations under the License.
 - Each writer writes its files without coordination. At commit, under the lock, it checks the instants that completed since it started. If one of them changed a file group this writer also changed, this writer fails.
 - Conflict detection is per file group, not per partition and not per record. Two writers that touch different file groups both succeed, though they still take turns on the lock.
 - Works on both table types and with any index.
-- Guarantee: `upsert` never produces duplicates. `insert` and `bulk_insert` from two writers can produce duplicate keys, because neither looks up the index.
+- Guarantee, for keys that already exist in the table: two `upsert` writers that update the same key both write to the file group that holds it, so the second to commit fails on the conflict check and no duplicate is created.
+- No guarantee for new keys. Two `upsert` writers can both look up a key that is not yet in the table, find nothing, and each place it in a different new file group of the same partition (with `SIMPLE`, `BLOOM` and the record-level index alike). The default conflict strategy (`SimpleConcurrentFileWritesConflictResolutionStrategy`) only intersects the partitions and file ids of the two writes, so both commits succeed and the key is duplicated. Avoid this by sending each key to one writer only, or by using the bucket index, where the key decides the file group.
+- `insert` and `bulk_insert` from two writers can produce duplicate keys for the same reason and also for existing keys, because neither looks up the index.
 - An ingestion writer can conflict with a table service running in another process, for example an update to a file group that a pending clustering plan is rewriting. See `table-services/clustering`.
 
 ## NBCC

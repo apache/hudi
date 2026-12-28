@@ -96,7 +96,9 @@ The effective default differs per writer. For Spark and Hudi Streamer the mode h
 
 Common settings: `hoodie.datasource.hive_sync.database` (default `default`), `hoodie.datasource.hive_sync.table` (taken from the table name when unset), `hoodie.datasource.hive_sync.partition_fields` and `hoodie.datasource.hive_sync.partition_extractor_class` (both inferred from the table's partitioning in most cases; the fallback extractor is `org.apache.hudi.hive.MultiPartKeysValueExtractor`).
 
-`hoodie.datasource.meta_sync.condition.sync` (default `false`): when `true`, sync runs only on a schema or partition change. With the default, every commit updates the catalog, and Glue stores a new table version each time.
+`hoodie.datasource.meta_sync.condition.sync` (default `false`): when `true`, sync runs only on a schema or partition change. With the default, every commit updates the catalog.
+
+Glue table versions: `hoodie.datasource.meta.sync.glue.skip_table_archive` (default `true` since 0.14.0) tells Glue not to keep the previous table version on each update. With the default, commits do not pile up Glue table versions. Set to `false`, every table update stores a version.
 
 ## Running it on demand
 
@@ -130,7 +132,7 @@ Common settings: `hoodie.datasource.hive_sync.database` (default `default`), `ho
 | Sync succeeds, queries return no rows or wrong partition values | Partition extractor does not match the partition path layout | same |
 | Engine does not see the table, no error anywhere | Sync is off; or the engine reads a different catalog or database | this topic |
 | New columns or partitions missing in the engine | Sync stopped running or is failing; or exceptions are ignored through `hoodie.datasource.hive_sync.ignore_exceptions=true` | this topic |
-| Glue sync starts failing after many commits | Too many table versions in Glue. Set `hoodie.datasource.meta_sync.condition.sync=true` | this topic |
+| Glue sync starts failing after many commits | Too many table versions in Glue: `hoodie.datasource.meta.sync.glue.skip_table_archive` was set to `false`, or the table was synced by a release before 0.14.0. Set it back to `true` (and delete old versions in Glue); `condition.sync=true` only reduces how often the table is updated | this topic |
 | BigQuery partition pruning does not work | Table is not hive-style partitioned (`hoodie.datasource.write.hive_style_partitioning=true`), which is fixed at table creation | `changing/in-place-changes` |
 
 In the Spark writers and Hudi Streamer a failed sync throws after the commit, so the job fails while the data is committed. Rerunning the write to "fix" it writes the data again; run the sync on demand instead.

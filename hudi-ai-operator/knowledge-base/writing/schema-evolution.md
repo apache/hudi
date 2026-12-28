@@ -67,7 +67,7 @@ or "widen a type". Readers in every engine handle it with no extra work.
 ## What a write accepts by default
 
 - **A new nullable column**, at the top level or inside a struct. It evolves automatically: the writer sends the batch with the new column, the commit records the new schema, and older files return null for it. No `ALTER TABLE` is needed.
-- **A new non-nullable column: no.** Existing files have no value for it.
+- **A new non-nullable column**: on the Spark writer it is accepted and added as nullable, because existing files have no value for it (`hoodie.internal.write.schema.canonicalize`, default `true`, relaxes it; since #19665, after release 1.2.1). Readers see it as nullable. Earlier releases reject it. (Other writers: to verify.)
 - **Type promotions**, table type to incoming type: `int` to `long`, `float`, `double`; `long` to `float`, `double`; `float` to `double`; any of these numeric types to `string`; `string` to and from `bytes`; a decimal to a wider decimal (integer digits and scale both equal or larger).
 - **A narrower incoming type** (for example the table has `long`, the batch has `int`): the batch is written with the table's type.
 - **A missing column: no.** The write fails with `MissingSchemaFieldException`, which names the columns.
@@ -123,7 +123,7 @@ columns the statement uses.
 | Symptom | Usual cause | See |
 |---|---|---|
 | `MissingSchemaFieldException: Schema validation failed due to missing field` (1.x). On 0.14: `SchemaCompatibilityException: Incoming batch schema is not compatible with the table's one`, with no column named | The source dropped a column the table has. Re-add it as a typed null, or set `hoodie.write.set.null.for.missing.columns` | `lists/failure-patterns` (HUDI-RCA-003) |
-| `SchemaBackwardsCompatibilityException` or `SchemaCompatibilityException` on the driver | A column was retyped in a way that is not a promotion, or a non-nullable column was added | `lists/failure-patterns` (HUDI-RCA-001) |
+| `SchemaBackwardsCompatibilityException` or `SchemaCompatibilityException` on the driver | A column was retyped in a way that is not a promotion (on releases before #19665, also a non-nullable column was added) | `lists/failure-patterns` (HUDI-RCA-001) |
 | `AvroTypeException: Cannot encode decimal with precision ...` | Decimal precision or scale changed between table and batch. Get both schemas before deciding which way | `lists/failure-patterns` (HUDI-RCA-001) |
 | `InvalidRecordException: Parquet/Avro schema mismatch: Avro field '...' not found` during merge | Releases before 0.14 had no driver check, so a dropped column fails while reading the table's files | `lists/failure-patterns` (HUDI-RCA-003) |
 | Merge-on-read: writes succeed, compaction fails later with a schema error | An incompatible write was committed earlier by another job. Look at the writes from that window, not at the compaction job | `table-services/compaction`, `lists/failure-patterns` |

@@ -8,10 +8,10 @@ answers:
   - Why does expire_snapshots not free storage on this table?
 applies_to: Apache Iceberg 1.12.0 (the release the docs at iceberg.apache.org/docs/latest describe on 2026-12-18). Snapshot references are stored in `refs` for format version 2 and 3 tables. Branch and tag DDL needs the Iceberg SQL extensions in Spark; procedures need them on Spark 3.x and are native (and case-sensitive) on Spark 4.0.
 sources:
-  - format/spec.md @ apache-iceberg-1.12.0 (c234952a14bd): Snapshot References, Snapshot Retention Policy, Table Metadata, Optional Snapshot Summary Fields
+  - "format/spec.md @ apache-iceberg-1.12.0 (c234952a14bd): Snapshot References, Snapshot Retention Policy, Table Metadata, Optional Snapshot Summary Fields"
   - docs/docs/branching.md, spark-ddl.md, spark-procedures.md, spark-queries.md, spark-writes.md, spark-configuration.md, configuration.md @ apache-iceberg-1.12.0
-  - PyIceberg @ pyiceberg-0.12.0: mkdocs/docs/api.md, pyiceberg/table/update/snapshot.py (ManageSnapshots)
-  - Iceberg Java source @ apache-iceberg-1.12.0: core RemoveSnapshots.java, SetSnapshotOperation.java, CherryPickOperation.java, UpdateSnapshotReferencesOperation.java, SnapshotProducer.java, TableMetadata.java, RefsTable.java, util/WapUtil.java, util/SnapshotUtil.java; spark/v4.0 SparkWriteConf.java, source/SparkTable.java, source/SparkWrite.java, procedures/*.java, spark-extensions IcebergSqlExtensions.g4
+  - "PyIceberg @ pyiceberg-0.12.0: mkdocs/docs/api.md, pyiceberg/table/update/snapshot.py (ManageSnapshots)"
+  - "Iceberg Java source @ apache-iceberg-1.12.0: core RemoveSnapshots.java, SetSnapshotOperation.java, CherryPickOperation.java, UpdateSnapshotReferencesOperation.java, SnapshotProducer.java, TableMetadata.java, RefsTable.java, util/WapUtil.java, util/SnapshotUtil.java; spark/v4.0 SparkWriteConf.java, source/SparkTable.java, source/SparkWrite.java, procedures/*.java, spark-extensions IcebergSqlExtensions.g4"
 used_by: [table-config, metadata-check, storage-footprint, table-service-check, table-service-execution, savepoint-restore, rollback-execution]
 last_verified: 2026-12-18 against the documentation and the Iceberg Java source at apache-iceberg-1.12.0 (items marked "to verify" are settled by neither)
 ---

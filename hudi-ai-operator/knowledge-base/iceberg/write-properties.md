@@ -8,7 +8,7 @@ applies_to: Apache Iceberg 1.12.0 (the release that iceberg.apache.org/docs/late
 sources:
   - iceberg docs/docs/configuration.md, spark-configuration.md, spark-writes.md, maintenance.md @ tag apache-iceberg-1.12.0
   - iceberg-python mkdocs/docs/configuration.md, pyiceberg/table/__init__.py @ tag pyiceberg-0.12.0
-  - iceberg Java source @ tag apache-iceberg-1.12.0: core TableProperties.java, TableMetadata.java, CatalogProperties.java; parquet Parquet.java; spark/v4.0 SparkWriteConf.java, SparkTableProperties.java, SparkWriteOptions.java, SparkSQLProperties.java, SparkWriteUtil.java, source/SparkWrite.java
+  - "iceberg Java source @ tag apache-iceberg-1.12.0: core TableProperties.java, TableMetadata.java, CatalogProperties.java; parquet Parquet.java; spark/v4.0 SparkWriteConf.java, SparkTableProperties.java, SparkWriteOptions.java, SparkSQLProperties.java, SparkWriteUtil.java, source/SparkWrite.java"
 used_by: [config-review, file-size-check, write-performance-analysis, table-service-tuning]
 last_verified: 2026-12-18 against the documentation and the Iceberg Java source at apache-iceberg-1.12.0 (items marked "to verify" are settled by neither)
 ---

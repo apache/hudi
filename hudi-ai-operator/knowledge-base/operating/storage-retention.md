@@ -9,7 +9,7 @@ sources:
   - website/docs/cleaning.md, website/docs/file_sizing.md @ asf-site ba7e6f79f7
   - HoodieCleanConfig.java, HoodieCompactionConfig.java, HoodieStorageConfig.java, HoodieClusteringConfig.java, HoodieArchivalConfig.java, HoodieWriteConfig.java, CleanPlanner.java, RepairOrphanFilesProcedure.scala, FlinkOptions.java @ master
   - Spark SQL procedures folder @ master
-  - skill references: observation-catalog OBS-001, 002, 012, 016, 019, 020; hudi-table-layout detectors; failure-catalog HUDI-RCA-025
+  - "skill references: observation-catalog OBS-001, 002, 012, 016, 019, 020; hudi-table-layout detectors; failure-catalog HUDI-RCA-025"
 used_by: [storage-footprint, storage-cost-analysis, table-service-check, table-service-tuning, layout-tuning]
 last_verified: 2026-12-18 (items marked "to verify" are not yet checked)
 ---

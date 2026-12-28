@@ -5,7 +5,7 @@ answers:
   - How do I read a Hudi data file name?
   - Where does an update land on storage for each table type?
   - What is the latest file slice, and what is in the .hoodie folder?
-applies_to: Hudi 1.x, table versions 8 and 9; version 6 differences are called out
+applies_to: Hudi 1.x, table versions 8, 9 and 10; version 6 and version 10 differences are called out
 sources:
   - website/docs/table_format.md, hudi_stack.md @ asf-site ba7e6f79f7
   - FSUtils.java, HoodieLogFile.java, FileSlice.java, HoodieFileGroup.java, HoodieTableMetaClient.java, HoodieTableConfig.java, HoodiePartitionMetadata.java, HoodieStorageConfig.java, HoodieCompactionConfig.java, HoodieBackedTableMetadataWriter.java, HoodieFileFormat.java, BucketIdentifier.java, HoodieAppendHandle.java @ master
@@ -51,7 +51,7 @@ limitations under the License.
 | File group | All versions of one set of records | No folder. Files that share a file id |
 | File slice | One version of a file group | One base file and zero or more log files |
 | Base file | Full records, columnar. Parquet by default (`hoodie.table.base.file.format` = `PARQUET`; ORC and HFile also exist, Lance since 1.2.0, Vortex since 1.3.0 on Spark only) | `<file id>_<write token>_<instant time>.parquet` |
-| Log file | Changes against the base file: data blocks (inserts and updates), delete blocks, command blocks. Merge-on-read only | `.<file id>_<instant time>.log.<version>_<write token>` |
+| Log file | Changes against the base file: data blocks (inserts and updates), delete blocks, command blocks. Merge-on-read only | Versions 6 to 9: `.<file id>_<instant time>.log.<version>_<write token>`. Version 10 (the default for new tables on master) writes native log files: `<file id>_<write token>_<instant time>_<version>.log.<format>`, for example `.log.parquet`, with no leading dot |
 
 ## Reading a file name
 
@@ -59,7 +59,8 @@ limitations under the License.
 - **Write token:** `<task partition id>-<stage id>-<task attempt id>` of the task that wrote the file, for example `12-45-3301`. Two base files with the same file id and instant time but different tokens come from task retries; only the one the commit refers to counts.
 - **Instant time:** the requested time of the instant that wrote the file. It ties the file to the timeline.
 - **Base file example:** `3f6c1a9e-2b47-4d0a-9c61-7a1e5d2b8f10-0_12-45-3301_20261218093000123.parquet`
-- **Log file example:** `.3f6c1a9e-2b47-4d0a-9c61-7a1e5d2b8f10-0_20261218093500456.log.1_3-51-3410`. The name starts with a dot, so many listing tools hide it.
+- **Log file example, versions 6 to 9:** `.3f6c1a9e-2b47-4d0a-9c61-7a1e5d2b8f10-0_20261218093500456.log.1_3-51-3410`. The name starts with a dot, so many listing tools hide it.
+- **Log file example, version 10:** `3f6c1a9e-2b47-4d0a-9c61-7a1e5d2b8f10-0_3-51-3410_20261218093500456_1.log.parquet`. No leading dot. A table upgraded from version 9 can hold both kinds until compaction; version 10 readers read both.
 - In table versions 8 and 9 the instant time in a log file name is the delta commit that wrote the log file. In version 6 it is the instant time of the base file of the slice the log file belongs to.
 
 ## How updates land

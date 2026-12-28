@@ -81,7 +81,8 @@ To keep writing an older table version with a newer release, set `hoodie.write.t
 - Runs under the table lock, before the write.
 - Rolls back failed and incomplete writes first.
 - For the steps to version 8 and to version 9 it also runs a full compaction on a merge-on-read table. The step from 9 to 10 does not: version 10 readers read version 9 log files.
-- Rewrites metadata. The step to 8 rewrites every instant in the active timeline to the new layout and converts the archived timeline. The steps to 9 and 10 change table properties only.
+- Rewrites metadata. The step to 8 rewrites every instant in the active timeline to the new layout and converts the archived timeline. The step to 9 changes table properties only.
+- The step from 9 to 10 changes table properties and drops the `column_stats` and `partition_stats` metadata table partitions (version 9 writers could store wrong statistics for some column types). Data skipping on those indexes is off until a writer or the indexer rebuilds them (`table-services/indexing`).
 - On the step to 8, if the metadata table is enabled and behind the data table, it is deleted; it is rebuilt by a later write.
 - Writes the new `hoodie.table.version` last. An upgrade that fails part way is retried by the next write; the steps are meant to be idempotent.
 
@@ -101,7 +102,7 @@ Old code cannot read a newer table version. So:
 2. Upgrade writers and table service jobs to the new release while keeping the table version: `hoodie.write.auto.upgrade=false`, or `hoodie.write.table.version` set to the current table version.
 3. When every reader and writer runs the new release, remove that setting from the writer. Its next write upgrades the table.
 
-For 0.x to 1.x the website adds: stop async table services in 0.x first, and keep `hoodie.metadata.enable=false` on writers and readers while the table stays at version 6 under a 1.x writer, because the metadata table is not updated in that period. Turn it back on after the table is at version 8 or above.
+For 0.x to 1.x, stop async table services in 0.x first. The website also says to keep `hoodie.metadata.enable=false` while the table stays at version 6 under a 1.x writer; do not follow that. A 1.x writer does keep the metadata table of a version 6 table up to date (it uses a version 6 metadata writer), and a writer with `hoodie.metadata.enable=false` deletes the existing metadata table (`hoodie.metadata.auto.delete.partitions` defaults to `true`), so the indexes in it, the record index included, would need a rebuild.
 
 With more than one writer, stop the others before the one that upgrades the table, and give all of them the same write version (to verify what a second writer with a lower write version does).
 
@@ -118,6 +119,7 @@ What it may do:
 - Run a full compaction on a merge-on-read table. This applies to the steps 10 to 9, 9 to 8, and 8 to 7 (which a downgrade to 6 passes through). It can take as long as compacting the whole table.
 - Rewrite the timeline to the older layout (8 to 6).
 - Delete metadata table partitions the older version does not support. Going below 8 keeps only files, column stats, bloom filters and record index; secondary, expression and partition stats indexes are deleted.
+- From 10 to 9, drop the `column_stats` and `partition_stats` partitions (version 10 statistics are not valid for version 9 readers). Data skipping is off until they are rebuilt.
 - Rewrite table properties, for example restoring the payload class when going from 9 to 8.
 
 A downgrade is refused when the older version cannot express the table: for example, going below 8 with a custom merge mode and no payload class, or going below 10 with a selective meta fields mode or timestamp partition paths that keep fractional seconds. A 1.x release cannot downgrade below 6.

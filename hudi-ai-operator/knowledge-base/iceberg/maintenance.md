@@ -10,7 +10,7 @@ sources:
   - iceberg docs/docs/maintenance.md, spark-procedures.md, configuration.md, flink-maintenance.md @ tag apache-iceberg-1.12.0
   - iceberg format/spec.md @ tag apache-iceberg-1.12.0 (snapshot operations)
   - iceberg-python mkdocs/docs/api.md, pyiceberg/table/maintenance.py, pyiceberg/table/update/snapshot.py @ tag pyiceberg-0.12.0
-  - iceberg Java source @ tag apache-iceberg-1.12.0: spark/v4.0 procedures/*.java, actions/DeleteOrphanFilesSparkAction.java, ExpireSnapshotsSparkAction.java, RewriteManifestsSparkAction.java, ComputeTableStatsSparkAction.java, ComputePartitionStatsSparkAction.java; core RemoveSnapshots.java, actions/SizeBasedFileRewritePlanner.java, BinPackRewriteFilePlanner.java, RewritePositionDeletesCommitManager.java, RemoveDanglingDeleteFilesAction.java; api actions/RewriteDataFiles.java, RewritePositionDeleteFiles.java
+  - "iceberg Java source @ tag apache-iceberg-1.12.0: spark/v4.0 procedures/*.java, actions/DeleteOrphanFilesSparkAction.java, ExpireSnapshotsSparkAction.java, RewriteManifestsSparkAction.java, ComputeTableStatsSparkAction.java, ComputePartitionStatsSparkAction.java; core RemoveSnapshots.java, actions/SizeBasedFileRewritePlanner.java, BinPackRewriteFilePlanner.java, RewritePositionDeletesCommitManager.java, RemoveDanglingDeleteFilesAction.java; api actions/RewriteDataFiles.java, RewritePositionDeleteFiles.java"
 used_by: [table-service-activity, table-service-check, storage-footprint, table-service-execution]
 last_verified: 2026-12-18 against the documentation and the Iceberg Java source at apache-iceberg-1.12.0 (items marked "to verify" are settled by neither)
 ---

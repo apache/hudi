@@ -5,7 +5,7 @@ answers:
   - Which side decides whether a commit happened, the Hudi timeline or the Iceberg metadata?
   - May I run Iceberg maintenance procedures (rewrite_data_files, expire_snapshots, remove_orphan_files) on it?
   - What should a health check compare on such a table?
-applies_to: Hudi 1.x with pluggable table formats (RFC-93). The Iceberg implementation is not in the Hudi repository; it is in Apache XTable (Incubating). Which Hudi and XTable releases ship it together: to verify.
+applies_to: "Hudi 1.x with pluggable table formats (RFC-93). The Iceberg implementation is not in the Hudi repository; it is in Apache XTable (Incubating). Which Hudi and XTable releases ship it together: to verify."
 sources:
   - rfc/rfc-93/rfc-93.md @ apache/hudi master f9845c98616a
   - HoodieTableFormat.java, NativeTableFormat.java, HoodieTableConfig.java (TABLE_FORMAT, getTableFormat), HoodieTableMetaClient.java, ActiveTimelineV2.java, BaseRollbackActionExecutor.java, TimelineArchiverV2.java @ apache/hudi master f9845c98616a
@@ -61,9 +61,10 @@ in Iceberg format.
 - `hoodie.table.format` in `.hoodie/hoodie.properties` is not `native`. [Hudi]
 
 `hoodie.table.format` is a table property with default `native`; a table without the
-key is a native Hudi table. The value is matched, ignoring case, against the name of
-a `HoodieTableFormat` implementation found on the classpath through the Java service
-loader. The XTable implementation's name is `ICEBERG`. [Hudi] [XTable] (to verify)
+key is a native Hudi table. The value is matched against the name of a
+`HoodieTableFormat` implementation found on the classpath through the Java service
+loader. On master (after release 1.2.1) the match ignores case; in 1.2.1 and earlier it
+is exact. The XTable implementation's name is `ICEBERG`. [Hudi] [XTable] (to verify)
 
 Settings under `hoodie.table.format.*` are kept in the table properties and passed
 to the implementation. [Hudi]
@@ -127,7 +128,7 @@ configuration applies (`writing/concurrency-control`); details to verify.
 - Do not run `rewrite_data_files`, `rewrite_manifests` or `rewrite_position_delete_files`. Hudi manages the files; files written by Iceberg are outside Hudi's file groups and index.
 - Do not run `expire_snapshots`, and do not rely on `history.expire.*`. A completed instant whose snapshot is gone becomes inflight for Hudi, and the next writer would roll back committed data. The implementation turns off time-based expiry for this reason. [XTable] (to verify)
 - Do not run `remove_orphan_files`. Hudi keeps files that Iceberg metadata does not reference (for example files of a write in progress), and rollback is how Hudi removes leftovers of failed writes (`table-services/rollback-and-savepoints`). Whether Iceberg's listing would also touch `.hoodie`: to verify.
-- Every writer and table service job must have the table format jar on the classpath. Hudi fails with "matches none of the table formats found" when it is missing. [Hudi]
+- Every writer and table service job must have the table format jar on the classpath. On master (after release 1.2.1) Hudi fails with "matches none of the table formats found" when it is missing. In 1.2.1 and earlier there is no error: Hudi falls back to the native format and the writer commits natively, so the Iceberg metadata silently stops following the table. [Hudi]
 - Keep the Hudi metadata table disabled on every writer, including jobs that only run procedures. [XTable] (to verify)
 - Do not use restore. Use rollback of single instants. [XTable] (to verify)
 
@@ -161,7 +162,7 @@ configuration applies (`writing/concurrency-control`); details to verify.
 
 | Symptom | Usual cause | See |
 |---|---|---|
-| `Table format '...' matches none of the table formats found` | Implementation jar missing on the classpath | this topic |
+| `Table format '...' matches none of the table formats found` (after 1.2.1; earlier releases fall back to native with no error) | Implementation jar missing on the classpath | this topic |
 | `The Iceberg table format only supports COPY_ON_WRITE tables` | Merge-on-read table | `concepts/table-types` |
 | `The Iceberg table format does not support the Hudi metadata table` | A writer or procedure built the metadata table | `indexes/metadata-table` |
 | `The Iceberg table format does not support restore yet` | Restore attempted, or left pending by a writer without the format | `table-services/rollback-and-savepoints` |

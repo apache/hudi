@@ -8,10 +8,10 @@ answers:
   - What is the difference between format versions 1, 2 and 3?
 applies_to: Apache Iceberg 1.12.0 (the release the docs at iceberg.apache.org/docs/latest describe on 2026-12-18); table format versions 1, 2 and 3. Spark procedures need the Iceberg SQL extensions on Spark 3.x and are native (and case-sensitive) on Spark 4.0.
 sources:
-  - format/spec.md @ apache-iceberg-1.12.0 (c234952a14bd): Overview, Snapshots, Manifests, Table Metadata, Commit Conflict Resolution and Retry, Appendix E and F
+  - "format/spec.md @ apache-iceberg-1.12.0 (c234952a14bd): Overview, Snapshots, Manifests, Table Metadata, Commit Conflict Resolution and Retry, Appendix E and F"
   - docs/docs/configuration.md, maintenance.md, reliability.md, spark-queries.md, spark-procedures.md @ apache-iceberg-1.12.0
-  - PyIceberg docs and source @ pyiceberg-0.12.0: mkdocs/docs/configuration.md, api.md; pyiceberg/table/inspect.py
-  - Iceberg Java source @ apache-iceberg-1.12.0: core TableProperties.java, TableMetadata.java, BaseMetastoreTableOperations.java, RemoveSnapshots.java, BaseRowDelta.java, BaseOverwriteFiles.java, BaseReplacePartitions.java, BaseRewriteFiles.java, BaseRewriteManifests.java, StreamingDelete.java, MetadataTableType.java
+  - "PyIceberg docs and source @ pyiceberg-0.12.0: mkdocs/docs/configuration.md, api.md; pyiceberg/table/inspect.py"
+  - "Iceberg Java source @ apache-iceberg-1.12.0: core TableProperties.java, TableMetadata.java, BaseMetastoreTableOperations.java, RemoveSnapshots.java, BaseRowDelta.java, BaseOverwriteFiles.java, BaseReplacePartitions.java, BaseRewriteFiles.java, BaseRewriteManifests.java, StreamingDelete.java, MetadataTableType.java"
 used_by: [table-config, metadata-check, storage-footprint, table-service-check, table-service-debugger]
 last_verified: 2026-12-18 against the documentation and the Iceberg Java source at apache-iceberg-1.12.0 (items marked "to verify" are settled by neither)
 ---

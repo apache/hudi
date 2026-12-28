@@ -8,10 +8,10 @@ answers:
   - Which ALTER TABLE statements does Spark support for these?
 applies_to: Apache Iceberg 1.12.0 (the release the docs at iceberg.apache.org/docs/latest describe on 2026-12-18); format versions 1, 2 and 3, with differences noted. Partition field and write order statements need the Iceberg SQL extensions in Spark.
 sources:
-  - format/spec.md @ apache-iceberg-1.12.0 (c234952a14bd): Schema Evolution, Column Projection, Partitioning, Partition Transforms, Partition Evolution, Sorting, Scan Planning
+  - "format/spec.md @ apache-iceberg-1.12.0 (c234952a14bd): Schema Evolution, Column Projection, Partitioning, Partition Transforms, Partition Evolution, Sorting, Scan Planning"
   - docs/docs/partitioning.md, evolution.md, spark-ddl.md, spark-writes.md, configuration.md @ apache-iceberg-1.12.0
-  - PyIceberg @ pyiceberg-0.12.0: mkdocs/docs/api.md, pyiceberg/table/__init__.py (update_schema, update_spec)
-  - Iceberg Java source @ apache-iceberg-1.12.0: spark/v4.0 spark-extensions IcebergSqlExtensions.g4, IcebergSqlExtensionsAstBuilder.scala, SetWriteDistributionAndOrderingExec.scala; spark/v4.0 Spark3Util.java, SparkWriteConf.java; api Schema.java
+  - "PyIceberg @ pyiceberg-0.12.0: mkdocs/docs/api.md, pyiceberg/table/__init__.py (update_schema, update_spec)"
+  - "Iceberg Java source @ apache-iceberg-1.12.0: spark/v4.0 spark-extensions IcebergSqlExtensions.g4, IcebergSqlExtensionsAstBuilder.scala, SetWriteDistributionAndOrderingExec.scala; spark/v4.0 Spark3Util.java, SparkWriteConf.java; api Schema.java"
 used_by: [table-config, design-review, layout-tuning, metadata-check, schema-evolution-execution, partition-evolution-execution, partition-design]
 last_verified: 2026-12-18 against the documentation and the Iceberg Java source at apache-iceberg-1.12.0 (items marked "to verify" are settled by neither)
 ---

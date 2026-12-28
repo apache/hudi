@@ -105,7 +105,7 @@ wins. What a writer does when it passes a different type than the stored one:
 ## What working looks like
 
 - Copy-on-write: the timeline shows `commit` instants for writes. Partition folders hold only base files.
-- Merge-on-read: the timeline shows `deltacommit` instants for writes and a `commit` for each completed compaction. Partition folders hold base files and log files (names start with a dot and contain `.log.`).
+- Merge-on-read: the timeline shows `deltacommit` instants for writes and a `commit` for each completed compaction. Partition folders hold base files and log files. Log file names contain `.log.`; up to table version 9 they start with a dot, and from version 10 they do not (`concepts/file-layout`).
 - On both: `replacecommit` for clustering and for overwrite operations, and `clean` instants.
 
 ## Looks wrong but is fine

@@ -59,9 +59,16 @@ are read and how they are combined. It does not change the table.
 | Time travel | Snapshot as of a past instant | Yes | Yes |
 | CDC | Every change in a time range: `op`, `ts_ms`, `before`, `after` | Yes | Yes |
 
-Incremental ranges on table version 8 and later are in completion time: the start
-is exclusive, the end is inclusive, and the end defaults to the latest completed
-commit. On version 6 the range is in requested instant time.
+Incremental ranges on table version 8 and later are in completion time, and the end
+defaults to the latest completed commit. On version 6 the range is in requested
+instant time. Whether the start is included depends on the reader:
+
+- Spark (DataFrame, SQL, Structured Streaming): the start is exclusive and the end inclusive, `(start, end]`.
+- Flink batch, and the first scan of a Flink streaming read: an explicitly set `read.start-commit` is included, `[start, end]`. Once a streaming read has issued an offset, later scans start after it, `(offset, end]`.
+
+So the last consumed completion time can be passed as the start to Spark as is. Passed
+to Flink as `read.start-commit`, it replays that commit; for a Flink streaming job,
+resume from the Flink checkpoint instead of resetting the start.
 
 ## How it is requested
 
@@ -96,13 +103,13 @@ Consequences:
 
 - Cleaner retention must exceed the largest lag of any incremental consumer and the oldest point anyone time travels to (`table-services/cleaning`).
 - Archival moves old instants out of the active timeline. On version 8 and later an incremental range can still be resolved from the archived timeline, but the files it names are usually cleaned by then (`table-services/archival`).
-- A savepoint keeps the files of one instant from being cleaned and is the way to guarantee a time travel point (`table-services/rollback-and-savepoints`).
+- A savepoint keeps the files of one instant from being cleaned, so the table can be restored to it (`table-services/rollback-and-savepoints`). It does not keep a Spark time travel query to that instant working: the query checks the timestamp against the earliest commit the last clean retained, with no exception for savepoints, and fails with the cleaner message once retention moves past it. Size cleaner retention for the time travel window that is needed.
 - Compaction and clustering commits rewrite data without changing it. Spark incremental reads include compaction instants by default (`hoodie.datasource.read.incr.skip_compact` = `false`). Flink streaming reads skip compaction and clustering instants by default (`read.streaming.skip_compaction` = `true`, `read.streaming.skip_clustering` = `true`).
 
 ## What working looks like
 
 - On merge-on-read, snapshot and read-optimized return the same rows right after a compaction of every file group with no writes since. Between compactions they differ by what is in the log files.
-- An incremental read from the last consumed completion time returns only keys written after it; `_hoodie_commit_time` of every row falls in the range.
+- A Spark incremental read from the last consumed completion time returns only keys written after it; `_hoodie_commit_time` of every row falls in the range. A Flink read with that time as `read.start-commit` also returns the commit at that time.
 - A time travel read to an instant returns the count that a snapshot returned at that instant.
 
 ## Looks wrong but is fine
@@ -111,7 +118,7 @@ Consequences:
 - Only a `_ro` and a `_rt` table where one table was expected, or one table for copy-on-write where two were expected.
 - Incremental returns fewer rows than the number of writes in the range. It returns the latest value per key; use CDC to see each change.
 - Incremental over a long range is as slow as a full scan. The fallback in the table above took effect.
-- An empty result from an incremental query whose start is the latest completion time. The start is exclusive.
+- An empty result from a Spark incremental query whose start is the latest completion time. The start is exclusive for Spark. (A Flink read with the same start returns that commit.)
 
 ## What goes wrong
 
@@ -137,7 +144,7 @@ snapshot is right, the write is fine and the wiring of the query is the problem.
 - Merge-on-read, read latency matters more than freshness, staleness up to the compaction interval is acceptable: read-optimized.
 - Downstream pipeline that processes only new or changed records: incremental. Store the last consumed completion time as the checkpoint.
 - Need every change with before and after images, or deletes as events: CDC, and enable it at table creation.
-- Audit, reproducing a past result, comparing before and after a change: time travel, with a savepoint if the point must outlive the cleaner retention.
+- Audit, reproducing a past result, comparing before and after a change: time travel, with cleaner retention that covers the oldest point needed. A savepoint does not extend the time travel window; it keeps the point restorable.
 
 ## Related
 

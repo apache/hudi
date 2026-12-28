@@ -119,7 +119,7 @@ Used for a new record key, partition scheme, key generator, table type, or a mov
 into or out of the bucket index.
 
 1. Create the new table at a new path with the target design.
-2. Read the old table as a snapshot and write it with `bulk_insert`. The Spark DataFrame writer drops the `_hoodie_*` meta columns from the input itself (batch writes that are not prepped); the new table writes its own. The Spark SQL procedure `copy_to_table` copies a snapshot, incremental range or point in time of a table into a new table (`save_mode` default `overwrite`).
+2. Read the old table as a snapshot and write it with `bulk_insert`. The Spark DataFrame writer drops the `_hoodie_*` meta columns from the input itself (batch writes that are not prepped); the new table writes its own. Do not use the Spark SQL procedure `copy_to_table` for this: it writes with `saveAsTable` and no format, so a new table is created in `spark.sql.sources.default` (Parquet unless changed), not as a Hudi table.
 3. If the new record key is coarser than the old one, several old rows map to one new key. `bulk_insert` keeps all of them; deduplicate before writing, by the ordering field.
 4. Rebuild what does not carry over: indexes in the metadata table, catalog registration, savepoints, clustering sort order.
 
@@ -133,7 +133,9 @@ into or out of the bucket index.
 
 ## Cutover
 
-- Backfill, then catch up. Record the point of the source the backfill read (a commit time for a Hudi source, an offset or snapshot for others). Apply changes after that point with `upsert` until the new table is close behind. From a Hudi source, an incremental query from the recorded commit time gives those changes, as long as the source's cleaner retention covers the gap (`table-services/cleaning`).
+- Backfill, then catch up. Record the point of the source the backfill read (a commit time for a Hudi source, an offset or snapshot for others). Apply changes after that point until the new table is close behind.
+- Catching up with `upsert` alone is correct only when the source has no deletes. From a Hudi source, an incremental query from the recorded commit time returns the latest value of each changed key, as long as the source's cleaner retention covers the gap (`table-services/cleaning`). It does not return keys that were hard deleted: a commit that only deletes returns zero rows. The target keeps those rows.
+- When the source has deletes, replay them as well: read the gap as CDC (`concepts/query-types`; the source must have CDC enabled) and apply deletes as deletes. Without CDC, reconcile against a final snapshot of the source after the old writer stops: delete target keys that are not in the source, then validate.
 - Stop the old writer, apply the last changes, validate, then start the new writer. Two writers to two tables from the same input, run in parallel for a period, is a safer check when the pipeline can afford it.
 - Switch readers after the writer. Readers by path need a config change; readers by catalog name can be moved by registering the new table (`changing/catalog-sync`). Merge-on-read registers `_ro` and `_rt` tables, and by default the plain table name as the snapshot table; a move from copy-on-write changes the names readers see.
 - Incremental and streaming readers must restart from a new checkpoint on the new table. Old commit times mean nothing there.

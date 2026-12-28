@@ -7,10 +7,10 @@ answers:
   - What removes delete files, and when?
 applies_to: Apache Iceberg 1.12.0 (the release the docs at iceberg.apache.org/docs/latest describe on 2026-12-18). Row-level deletes need format version 2 or higher; deletion vectors need format version 3.
 sources:
-  - format/spec.md @ apache-iceberg-1.12.0 (c234952a14bd): Row-level Deletes, Scan Planning, Delete Formats, Appendix E
+  - "format/spec.md @ apache-iceberg-1.12.0 (c234952a14bd): Row-level Deletes, Scan Planning, Delete Formats, Appendix E"
   - docs/docs/configuration.md, maintenance.md, spark-writes.md, spark-procedures.md, spark-queries.md, flink-writes.md @ apache-iceberg-1.12.0
-  - PyIceberg @ pyiceberg-0.12.0: mkdocs/docs/configuration.md, pyiceberg/table/__init__.py
-  - Iceberg Java source @ apache-iceberg-1.12.0: core TableProperties.java, SnapshotSummary.java, PartitionsTable.java, deletes/BaseDVFileWriter.java, io/BaseTaskWriter.java, actions/BinPackRewriteFilePlanner.java, actions/RemoveDanglingDeleteFilesAction.java; api actions/RewriteDataFiles.java; spark/v4.0 SparkWriteConf.java, source/SparkRowLevelOperationBuilder.java, source/SparkTable.java; flink/v2.1 FlinkWriteConf.java, sink/BaseDeltaTaskWriter.java
+  - "PyIceberg @ pyiceberg-0.12.0: mkdocs/docs/configuration.md, pyiceberg/table/__init__.py"
+  - "Iceberg Java source @ apache-iceberg-1.12.0: core TableProperties.java, SnapshotSummary.java, PartitionsTable.java, deletes/BaseDVFileWriter.java, io/BaseTaskWriter.java, actions/BinPackRewriteFilePlanner.java, actions/RemoveDanglingDeleteFilesAction.java; api actions/RewriteDataFiles.java; spark/v4.0 SparkWriteConf.java, source/SparkRowLevelOperationBuilder.java, source/SparkTable.java; flink/v2.1 FlinkWriteConf.java, sink/BaseDeltaTaskWriter.java"
 used_by: [table-config, metadata-check, table-service-check, table-service-debugger, table-service-tuning, layout-tuning]
 last_verified: 2026-12-18 against the documentation and the Iceberg Java source at apache-iceberg-1.12.0 (items marked "to verify" are settled by neither)
 ---

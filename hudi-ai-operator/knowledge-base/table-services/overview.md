@@ -3,7 +3,7 @@ topic: table-services/overview
 answers:
   - Which table services does Hudi have and what is each for?
   - Which ones run by default with my writer?
-  - How can a table service be run: in the writer, or separately?
+  - "How can a table service be run: in the writer, or separately?"
 applies_to: Hudi 1.x, table versions 8 and 9 (version 6 behaves the same unless noted)
 sources:
   - website/docs/compaction.md, clustering.md, cleaning.md, timeline.md, metadata_indexing.md @ asf-site ba7e6f79f7
