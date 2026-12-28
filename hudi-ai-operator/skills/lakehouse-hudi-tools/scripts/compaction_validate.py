@@ -19,7 +19,7 @@
 # Tool: metadata | Formats: Hudi | Backends: python | Benefits from Spark: no
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["hudi==0.7.0"]
+# dependencies = ["hudi>=0.8.0"]
 # ///
 """Check a pending compaction plan against the files on storage.
 
@@ -112,9 +112,9 @@ def execute(args):
                      if e.time == args.instant and not e.pending
                      and compaction_show.is_compaction(timeline, e)]
         if completed:
-            raise lt.ToolError("INVALID_ARGUMENT",
-                               "Compaction %s is already completed: its file groups are "
-                               "compacted." % args.instant,
+            raise lt.ToolError("INSTANT_NOT_FOUND",
+                               "No pending compaction at %s: that compaction is already "
+                               "completed, so its file groups are compacted." % args.instant,
                                "Validate a pending compaction; list them with "
                                "compaction_show.py --state pending.")
         raise lt.ToolError("INSTANT_NOT_FOUND",

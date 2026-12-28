@@ -19,7 +19,7 @@
 # Tool: metadata | Formats: Hudi | Backends: python | Benefits from Spark: no
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["hudi==0.7.0"]
+# dependencies = ["hudi>=0.8.0"]
 # ///
 """List restores with the instant restored to and the instants each removed, or show the files
 of one restore.
@@ -90,7 +90,10 @@ def list_rows(timeline, args):
                 rows.append([entry.time, entry.state, None, entry.timeline, restored_to,
                              instant, action, None])
             continue
-        if plan is None:
+        if plan is None and entry.timeline == si.ARCHIVED:
+            missing = si.gap(si.ARCHIVED_PLAN)
+            gaps[missing["capability"]] = missing
+        elif plan is None:
             missing = si.gap(si.PLAN_OF_LATER_STATE, "A completed restore's metadata names the "
                              "instants it removed, not the instant it restored to, which only "
                              "its plan holds; hudi-rs does not return the plan once the restore "
@@ -108,10 +111,8 @@ def list_rows(timeline, args):
 def file_rows(timeline, args):
     entry = si.find(timeline, ACTIONS, args.instant, what="restore")
     if entry.pending:
-        raise lt.ToolError("INVALID_ARGUMENT",
-                           "Restore %s is %s: it has deleted no files yet." % (entry.time,
-                                                                               entry.state),
-                           "List the instants it will remove with restores_show.py.")
+        return [], ["Restore %s is %s: it has deleted no files yet. List the instants it will "
+                    "remove with restores_show.py without --instant." % (entry.time, entry.state)]
     meta = si.metadata(timeline, entry.instant) or {}
     rows = []
     for removed, rollbacks in sorted((meta.get("hoodieRestoreMetadata") or {}).items()):
@@ -119,7 +120,7 @@ def file_rows(timeline, args):
             for row in rollbacks_show.rollback_files(entry.time, removed,
                                                      (rollback or {}).get("partitionMetadata")):
                 rows.append(row)
-    return rows
+    return rows, None
 
 
 def execute(args):
@@ -127,7 +128,8 @@ def execute(args):
     table, timeline = si.open_table(args.path)
     identity = lt.table_identity(table)
     if args.instant:
-        return lt.result(FILE_COLUMNS, file_rows(timeline, args), table=identity,
+        rows, warnings = file_rows(timeline, args)
+        return lt.result(FILE_COLUMNS, rows, table=identity, warnings=warnings,
                          limit=args.limit)
     rows, gaps = list_rows(timeline, args)
     return lt.result(LIST_COLUMNS, rows, table=identity, gaps=gaps, limit=args.limit)

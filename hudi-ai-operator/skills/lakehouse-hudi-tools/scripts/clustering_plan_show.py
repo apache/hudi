@@ -19,7 +19,7 @@
 # Tool: metadata | Formats: Hudi | Backends: python | Benefits from Spark: no
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["hudi==0.7.0"]
+# dependencies = ["hudi>=0.8.0"]
 # ///
 """Show the clustering plan of one instant: input file groups, output groups, strategy and sort
 columns. Without --instant, list the clustering instants to choose from.

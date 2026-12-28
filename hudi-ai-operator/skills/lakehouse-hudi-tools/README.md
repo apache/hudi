@@ -32,7 +32,9 @@ folder holds the Hudi tools and the shared pieces every tool uses, wherever it l
 
 ## Table service and recovery tools
 
-Each takes `--path` and prints the output contract below. The list form takes `--state`
+Each takes `--path` and prints the output contract below. They need `hudi>=0.8.0`, the first
+`hudi-rs` release with the timeline API they call. The list form (all but `savepoints_show.py`,
+which takes `--limit` only) takes `--state`
 (`pending`, `completed` or `all`), `--start` and `--end` (instant times; one given in seconds
 covers that whole second), `--include-archived` and `--limit`. `--instant` switches to the
 detail of one instant and cannot be combined with the list filters.

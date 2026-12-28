@@ -19,7 +19,7 @@
 # Tool: metadata | Formats: Hudi | Backends: python | Benefits from Spark: no
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["hudi==0.7.0"]
+# dependencies = ["hudi>=0.8.0"]
 # ///
 """List savepoints with the commit each one pins and when it was made.
 

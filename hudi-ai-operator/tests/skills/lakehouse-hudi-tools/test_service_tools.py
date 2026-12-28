@@ -151,7 +151,7 @@ class HudiTable:
 fake = types.ModuleType("hudi")
 fake.HudiTable, fake.HudiCoreError = HudiTable, HudiCoreError
 fake.HudiTableNotFoundError = HudiTableNotFoundError
-fake.__version__ = "0.7.0"
+fake.__version__ = "0.8.0"
 sys.modules["hudi"] = fake
 
 import clean_show  # noqa: E402
@@ -372,10 +372,12 @@ class CompactionValidateTest(unittest.TestCase):
 
     def test_errors(self):
         path = validate_table("/t/validate", TABLES[MOR]["groups"])
-        for instant, code in ((T3, "INVALID_ARGUMENT"), (T1, "INSTANT_NOT_FOUND"),
+        for instant, code in ((T3, "INSTANT_NOT_FOUND"), (T1, "INSTANT_NOT_FOUND"),
                               (T6, "CAPABILITY_NOT_AVAILABLE")):
             _, out = run(compaction_validate, "--path", path, "--instant", instant)
             self.assertEqual(out["error"]["code"], code, instant)
+        _, out = run(compaction_validate, "--path", path, "--instant", T3)
+        self.assertIn("already completed", out["error"]["message"])
         _, out = run(compaction_validate, "--path", COW, "--instant", T5)
         self.assertEqual(out["error"]["code"], "INSTANT_NOT_FOUND")
         _, out = run(compaction_validate, "--path", MOR)
@@ -573,9 +575,19 @@ class RestoresShowTest(unittest.TestCase):
         self.assertEqual(out["rows"], [[T4, T2, "p=a", "/t/a/2", True],
                                        [T4, T2, "p=a", "/t/a/x", False],
                                        [T4, T3, "p=a", "/t/a/3", True]])
-        for instant, code in ((T6, "INVALID_ARGUMENT"), (T3, "INSTANT_NOT_FOUND")):
-            _, out = run(restores_show, "--path", RESTORES, "--instant", instant)
-            self.assertEqual(out["error"]["code"], code)
+        code, out = run(restores_show, "--path", RESTORES, "--instant", T6)
+        self.assertEqual((code, out["rows"]), (0, []))
+        self.assertIn("deleted no files yet", out["warnings"][0])
+        _, out = run(restores_show, "--path", RESTORES, "--instant", T3)
+        self.assertEqual(out["error"]["code"], "INSTANT_NOT_FOUND")
+
+    def test_archived_restore_on_version_8(self):
+        path = table("/t/restore_v8", version="8", archived=[
+            (Instant(T4, "restore", "", T5), {"restoreInstantInfo": [
+                {"action": "commit", "commitTime": T2}], "timeTakenInMillis": 5})])
+        _, out = run(restores_show, "--path", path, "--include-archived")
+        self.assertEqual([g["tracked_in"] for g in out["gaps"]], ["apache/hudi#21215"])
+        self.assertEqual([(r["instant"], r["instant_removed"]) for r in rows(out)], [(T4, T2)])
 
 
 SAVEPOINTS = table("/t/savepoints", active=[
@@ -626,6 +638,7 @@ class EdgeCasesTest(unittest.TestCase):
             code, out = run(tool, *argv)
             self.assertEqual(out["error"]["code"], "CAPABILITY_NOT_AVAILABLE", tool.COMMAND)
             self.assertIn("get_archived_instants", out["error"]["message"])
+            self.assertIn("hudi>=0.8.0", out["error"]["remedy"])
 
     def test_metadata_not_json(self):
         path = table("/t/garbled", active=[(Instant(T5, "clean", "requested"), Raw("{oops"))])

@@ -140,6 +140,9 @@ def check_listing_args(args):
                                "Drop %s, or drop --instant to list." % ", ".join(given))
 
 
+# The hudi-rs these tools need: the first release with the timeline API below. It is newer than
+# the helper's HUDI_RS_REQUIREMENT, which the other tools pin.
+HUDI_RS_FOR_SERVICES = "hudi>=0.8.0"
 # What these tools call on hudi-rs objects; an older hudi-rs lacks some of them.
 REQUIRED_API = {
     "HudiTable": ("get_timeline", "is_mor"),
@@ -154,8 +157,9 @@ def require_api(obj, kind, names):
                            "The installed hudi-rs%s has no %s.%s."
                            % (" " + lt.hudi_rs_version() if lt.hudi_rs_version() else "",
                               kind, ", ".join(missing)),
-                           "Run the tool with 'uv run', which installs the hudi-rs release it "
-                           "names, or install that release.")
+                           "These tools need %s, which adds the timeline API: run them with "
+                           "'uv run', or pip install '%s'." % (HUDI_RS_FOR_SERVICES,
+                                                               HUDI_RS_FOR_SERVICES))
 
 
 def open_table(path):
