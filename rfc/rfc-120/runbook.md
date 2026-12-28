@@ -113,6 +113,9 @@ Concurrent registrations need the usual multi-writer setup (a lock provider and 
 Registered partitions are read-only. Inserts, upserts, deletes, insert overwrite and drop partition that touch one fail
 with "registered by zero copy bootstrap and are read-only". Native partitions take writes as usual.
 
+Known behavior: incremental queries and Spark streaming reads skip registrations. A stream continues, but never delivers
+the rows of registered partitions; backfill them downstream if they are needed there.
+
 ## 5. Take a partition out
 
 ```sql
@@ -125,8 +128,15 @@ call unregister_zero_copy_bootstrap_partitions(
 The partition leaves the table; its files stay under the source root. With the metadata table, the next clean removes
 its entries. Nothing under the source root is ever deleted.
 
-Unregistering does not lift the table's restrictions, even once no partition is registered: the metadata indexes stay
-off, and Flink, Hive and Trino still cannot read the table. Registering a partition is a permanent choice for the table.
+Unregistering the last partition ends the restrictions of the table: `hoodie.bootstrap.register.only.enable`,
+`hoodie.bootstrap.base.path` and `.hoodie/.aux/.register_only_bootstrap/` are removed, metadata indexes can be turned on,
+and Flink, Hive and Trino can read the table. If they are still there, the process stopped in between: the next write
+removes them. To register partitions again after that, pass `source_base_path`.
+
+Restoring to a savepoint from before the unregistration brings the partitions back, and the restrictions with them: run
+the restore with the metadata indexes off (section 1).
+
+A Spark streaming read of the table stops at an unregistration, since rows leave the table.
 
 Time travel to an instant before the unregistration fails, whichever partitions the query matches.
 
@@ -134,7 +144,10 @@ Time travel to an instant before the unregistration fails, whichever partitions 
 
 | Error | Cause | Fix |
 |---|---|---|
-| "supports only the files partition of the metadata table" | A metadata index other than `files` is enabled or exists | Turn the index off for every writer (section 1) |
+| "supports only the files partition of the metadata table. Disable these metadata indexes" | The writer enables a metadata index other than `files` | Turn the index off for every writer (section 1) |
+| "supports only the files partition of the metadata table, but the table has" | The table already has another metadata index | Write to the table once with the index off, which removes it. If a bootstrap mixing modes never completed, there is nothing to write to yet: run `call delete_metadata_table(table => 'db.t')` and bootstrap again with the index off |
+| "does not support the bucket index" | A writer uses `hoodie.index.type=BUCKET` | Use another index while the table has registered partitions |
+| "Failed insert schema compatibility check" | Registering with a schema older than the table's | Pass the table's current schema |
 | "the schema must be provided in the write config" | Register-only bootstrap with no schema | Set `hoodie.avro.schema` |
 | "already registered" / "already exists under the table" | The partition is in the table already | Leave it out |
 | "can only be registered from the table's bootstrap base path" | Another source root | Move or register from the configured root |
@@ -142,6 +155,7 @@ Time travel to an instant before the unregistration fails, whichever partitions 
 | "does not exist at" | A mistyped partition or source root, or the partition directory is gone | Fix the name, or restore the directory |
 | "has a subdirectory" | Files nested below the partition directory | Move them into the partition directory |
 | "registered or unregistered concurrently" | Another registration that started later completed first | Retry |
+| "was unregistered concurrently" / "were unregistered concurrently" | The last registered partition was unregistered while registering, or while a query ran | Retry |
 | "cannot read yet; read it with Spark" | Flink, Hive or Trino reading a table with registered partitions | Read it with Spark |
 | "schema-on-read" | The table has a saved evolution schema, or the writer would save one | A table with a saved evolution schema cannot register partitions. Otherwise turn off `hoodie.schema.on.read.enable` or `hoodie.datasource.write.reconcile.schema` |
 | "Time travel to ... is not supported" | The instant is before the latest unregistration, whichever partitions the query matches | Query a later instant |
@@ -149,5 +163,5 @@ Time travel to an instant before the unregistration fails, whichever partitions 
 ## Limits
 
 Copy-on-write, partitioned, parquet tables, Spark reads only; read-only registered partitions; metadata table `files`
-partition only; one source root per table; no schema-on-read evolution; no time travel before an unregistration; readers from earlier Hudi releases
+partition only; one source root per table; no schema-on-read evolution; no time travel before an unregistration; registered rows are not in incremental or streaming reads; readers from earlier Hudi releases
 do not see registered partitions, and other engines fail on the table.
