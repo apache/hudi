@@ -84,12 +84,12 @@ public class HudiSplitManager
             Constraint constraint)
     {
         HudiTableHandle hudiTableHandle = (HudiTableHandle) tableHandle;
-        ZeroCopyBootstrapRegistry.validateReadable(hudiTableHandle.getMetaClient().getTableConfig(), "Trino");
         // The planner turns a none() domain into an empty ValuesNode before applyFilter, so a none() predicate
         // should never reach here; guard anyway, as computePartitionKeyFilter below throws on a none() domain.
         if (hudiTableHandle.getPartitionPredicates().isNone() || hudiTableHandle.getRegularPredicates().isNone()) {
             return emptySplitSource();
         }
+        ZeroCopyBootstrapRegistry.validateReadable(hudiTableHandle.getMetaClient().getTableConfig(), "Trino");
 
         HiveMetastore metastore = metastoreProvider.apply(session.getIdentity(), (HiveTransactionHandle) transaction);
         Lazy<Map<String, Partition>> lazyAllPartitions = Lazy.lazily(() -> {
