@@ -30,6 +30,26 @@ folder holds the Hudi tools and the shared pieces every tool uses, wherever it l
 | `../../tests/skills/contract/check_tool_headers.py` | The build check that every tool has a header. |
 | `../../tests/skills/contract/test_contract.py` | Tests of the helper, the schema and the header check. |
 
+## Table service and recovery tools
+
+Each takes `--path` and prints the output contract below. The list form takes `--state`
+(`pending`, `completed` or `all`), `--start` and `--end` (instant times; one given in seconds
+covers that whole second), `--include-archived` and `--limit`. `--instant` switches to the
+detail of one instant and cannot be combined with the list filters.
+
+| Script | Returns | hudi-cli command it replaces |
+|---|---|---|
+| `compaction_show.py` | Compactions of a MOR table; with `--instant`, the plan per file group. | `compactions show all`, `compaction show`, `compactions showarchived`, `compaction showarchived` |
+| `compaction_validate.py` | A pending compaction plan checked against the file groups on storage. | `compaction validate` |
+| `clean_show.py` | Cleans; with `--instant`, the clean per partition. | `cleans show`, `clean showpartitions` |
+| `clustering_plan_show.py` | Clustering instants; with `--instant`, the plan per input group. | none |
+| `rollbacks_show.py` | Rollbacks and the instant each rolled back; with `--instant`, the files. | `show rollbacks`, `show rollback` |
+| `restores_show.py` | Restores and the instants each removed; with `--instant`, the files a completed restore deleted. | `show restores`, `show restore` (the list form) |
+| `savepoints_show.py` | Completed savepoints. | `savepoints show` |
+
+`service_instants.py` is the module they share. A plan that `hudi-rs` cannot return, such as
+the plan of a completed compaction or of an archived instant, is reported in `gaps`.
+
 ## Output contract
 
 A tool prints exactly one JSON object on stdout and exits `0` for a result or `1` for an error.

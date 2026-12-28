@@ -150,8 +150,13 @@ jobs:
           ruff check --line-length 100 --select E,F,W,B
           hudi-ai-operator/skills/lakehouse-hudi-tools/scripts
           hudi-ai-operator/tests/skills/contract
+          hudi-ai-operator/tests/skills/lakehouse-hudi-tools
       - name: Test the output contract and the shared helper
         run: python -m unittest discover -s hudi-ai-operator/tests/skills/contract -v
+      - name: Unit tests of the Hudi tools
+        run: >-
+          python -m unittest discover -s hudi-ai-operator/tests/skills/lakehouse-hudi-tools
+          -p 'test_*_tools.py' -v
 
   flink-sql-fixtures:
     name: Hudi 1.2.0 / Flink 1.20.1 SQL fixtures
