@@ -22,9 +22,10 @@ import org.apache.hudi.storage.StoragePath
 
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.UTF8String
-import org.junit.jupiter.api.Assertions.{assertEquals, assertNull}
+import org.junit.jupiter.api.Assertions.{assertEquals, assertFalse, assertNull, assertThrows}
 import org.junit.jupiter.api.Test
 
 import java.time.{LocalDateTime, ZoneOffset}
@@ -108,5 +109,120 @@ class TestHoodieSparkUtilsPartitionValues {
     assertEquals(UTF8String.fromString("san/francisco"), values(1))
     assertEquals(DateTimeUtils.fromJavaDate(java.sql.Date.valueOf("2023-03-01")),
       InternalRow.fromSeq(values.toSeq).getInt(0))
+  }
+
+  @Test
+  def testParseTimestampPartitionValuesWrittenAsEpochMicros(): Unit = {
+    val schema = StructType(Seq(StructField("id", IntegerType), StructField("ts", TimestampType)))
+    val cases = Seq(
+      "0" -> 0L,
+      "2023" -> 2023L,
+      "123456" -> 123456L,
+      "1123456" -> 1123456L,
+      "-1" -> -1L,
+      "-1000000" -> -1000000L,
+      "1700000000123456" -> 1700000000123456L,
+      Long.MaxValue.toString -> Long.MaxValue,
+      Long.MinValue.toString -> Long.MinValue
+    )
+
+    Seq(false, true).foreach { ansiEnabled =>
+      withAnsiEnabled(ansiEnabled) {
+        Seq(UTC, "Asia/Kolkata").foreach { zoneId =>
+          cases.foreach { case (raw, expectedMicros) =>
+            // Regular partition-path parsing through SparkParsePartitionUtil.parsePartition
+            val parsed = HoodieSparkUtils.doParsePartitionColumnValues(
+              Array("ts"), raw, new StoragePath("/tmp/table"), schema, zoneId,
+              shouldValidatePartitionCols = true, slashSeparatedDatePartitioning = false)
+            assertEquals(1, parsed.length)
+            val row = InternalRow.fromSeq(parsed.toSeq)
+            assertFalse(row.isNullAt(0), s"Unexpected null for raw='$raw', ansi=$ansiEnabled, tz=$zoneId")
+            assertEquals(expectedMicros, row.getLong(0),
+              s"Failed for raw='$raw', ansi=$ansiEnabled, tz=$zoneId")
+
+            // Direct cast fallback path
+            assertEquals(expectedMicros, HoodieSparkUtils.castStringToType(raw, TimestampType, zoneId),
+              s"castStringToType failed for raw='$raw', ansi=$ansiEnabled, tz=$zoneId")
+          }
+        }
+      }
+    }
+  }
+
+  @Test
+  def testParseFormattedAndInvalidTimestampPartitionValues(): Unit = {
+    val schema = StructType(Seq(StructField("id", IntegerType), StructField("ts", TimestampType)))
+    val expectedMicros = LocalDateTime.of(2023, 3, 1, 1, 2, 3, 123456000)
+      .toInstant(ZoneOffset.UTC)
+      .getEpochSecond * 1000000L + 123456L
+    val expectedWholeSec = LocalDateTime.of(2023, 3, 1, 1, 2, 3)
+      .toInstant(ZoneOffset.UTC)
+      .getEpochSecond * 1000000L
+    val expectedMidnight = LocalDateTime.of(2023, 3, 1, 0, 0, 0)
+      .toInstant(ZoneOffset.UTC)
+      .getEpochSecond * 1000000L
+
+    Seq(false, true).foreach { ansiEnabled =>
+      withAnsiEnabled(ansiEnabled) {
+        assertEquals(expectedMicros, HoodieSparkUtils.doParsePartitionColumnValues(
+          Array("ts"), "2023-03-01 01%3A02%3A03.123456", new StoragePath("/tmp/table"), schema, UTC,
+          shouldValidatePartitionCols = true, slashSeparatedDatePartitioning = false).head)
+        assertEquals(expectedWholeSec, HoodieSparkUtils.doParsePartitionColumnValues(
+          Array("ts"), "2023-03-01 01%3A02%3A03.0", new StoragePath("/tmp/table"), schema, UTC,
+          shouldValidatePartitionCols = true, slashSeparatedDatePartitioning = false).head)
+        assertEquals(expectedWholeSec,
+          HoodieSparkUtils.castStringToType("2023-03-01 01:02:03.0", TimestampType, UTC))
+        assertEquals(expectedWholeSec - 19800L * 1000000L, HoodieSparkUtils.doParsePartitionColumnValues(
+          Array("ts"), "2023-03-01 01%3A02%3A03", new StoragePath("/tmp/table"), schema, "Asia/Kolkata",
+          shouldValidatePartitionCols = true, slashSeparatedDatePartitioning = false).head)
+        assertEquals(expectedMidnight, HoodieSparkUtils.doParsePartitionColumnValues(
+          Array("ts"), "2023-03-01", new StoragePath("/tmp/table"), schema, UTC,
+          shouldValidatePartitionCols = true, slashSeparatedDatePartitioning = false).head)
+        // Leading-zero and plus-signed ISO years are not canonical Long strings, so Spark parses them as years
+        val expectedYear1 = LocalDateTime.of(1, 1, 1, 0, 0, 0).toInstant(ZoneOffset.UTC).getEpochSecond * 1000000L
+        assertEquals(expectedYear1, HoodieSparkUtils.doParsePartitionColumnValues(
+          Array("ts"), "0001", new StoragePath("/tmp/table"), schema, UTC,
+          shouldValidatePartitionCols = true, slashSeparatedDatePartitioning = false).head)
+        val expectedYear2023 = LocalDateTime.of(2023, 1, 1, 0, 0, 0).toInstant(ZoneOffset.UTC).getEpochSecond * 1000000L
+        assertEquals(expectedYear2023, HoodieSparkUtils.doParsePartitionColumnValues(
+          Array("ts"), "+2023", new StoragePath("/tmp/table"), schema, UTC,
+          shouldValidatePartitionCols = true, slashSeparatedDatePartitioning = false).head)
+        assertNull(HoodieSparkUtils.doParsePartitionColumnValues(
+          Array("ts"), "__HIVE_DEFAULT_PARTITION__", new StoragePath("/tmp/table"), schema, UTC,
+          shouldValidatePartitionCols = true, slashSeparatedDatePartitioning = false).head)
+      }
+    }
+
+    // Non-canonical numeric strings and malformed values still go through Spark's timestamp cast
+    withAnsiEnabled(true) {
+      Seq("not-a-timestamp", "99999999999999999999999", "-0").foreach { invalid =>
+        assertThrows(classOf[RuntimeException], () =>
+          HoodieSparkUtils.doParsePartitionColumnValues(
+            Array("ts"), invalid, new StoragePath("/tmp/table"), schema, UTC,
+            shouldValidatePartitionCols = true, slashSeparatedDatePartitioning = false))
+      }
+    }
+    withAnsiEnabled(false) {
+      Seq("not-a-timestamp", "99999999999999999999999").foreach { invalid =>
+        assertNull(HoodieSparkUtils.doParsePartitionColumnValues(
+          Array("ts"), invalid, new StoragePath("/tmp/table"), schema, UTC,
+          shouldValidatePartitionCols = true, slashSeparatedDatePartitioning = false).head)
+      }
+    }
+  }
+
+  private def withAnsiEnabled[T](enabled: Boolean)(f: => T): T = {
+    val conf = SQLConf.get
+    val previous = conf.getConfString(SQLConf.ANSI_ENABLED.key, null)
+    conf.setConfString(SQLConf.ANSI_ENABLED.key, enabled.toString)
+    try {
+      f
+    } finally {
+      if (previous == null) {
+        conf.unsetConf(SQLConf.ANSI_ENABLED.key)
+      } else {
+        conf.setConfString(SQLConf.ANSI_ENABLED.key, previous)
+      }
+    }
   }
 }

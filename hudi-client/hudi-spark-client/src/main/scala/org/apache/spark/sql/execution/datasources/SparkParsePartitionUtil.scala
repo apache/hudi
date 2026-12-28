@@ -269,14 +269,54 @@ object SparkParsePartitionUtil extends Serializable {
       Cast(Literal(value), DateType, Some(zoneId.getId)).eval()
     // Timestamp types
     case dt: TimestampType =>
-      Try {
-        Cast(Literal(unescapePathName(value)), dt, Some(zoneId.getId)).eval()
-      }.getOrElse {
-        Cast(Cast(Literal(value), DateType, Some(zoneId.getId)), dt).eval()
+      val unescaped = unescapePathName(value)
+      parseEpochMicros(unescaped).getOrElse {
+        Try {
+          Cast(Literal(unescaped), dt, Some(zoneId.getId)).eval()
+        }.getOrElse {
+          Cast(Cast(Literal(value), DateType, Some(zoneId.getId)), dt).eval()
+        }
       }
     case BinaryType => value.getBytes()
     case BooleanType => value.toBoolean
     case dt => throw new IllegalArgumentException(s"Unexpected type $dt")
+  }
+
+  /**
+   * Parses a canonical signed integer string written by Hudi's Avro key generators for
+   * `timestamp-micros` partition columns (when consistent logical timestamps are disabled)
+   * directly as epoch microseconds. This runs before Spark's string-to-timestamp cast because
+   * Spark parses 4-to-6-digit integers such as `123456` as a year instead of failing, and
+   * rejects 7+-digit integers under ANSI mode.
+   */
+  private def parseEpochMicros(value: String): Option[Long] = {
+    if (value.isEmpty) {
+      None
+    } else {
+      val start = if (value.charAt(0) == '-') 1 else 0
+      val digitCount = value.length - start
+      val validLeadingDigit = (digitCount == 1 && start == 0) || (digitCount > 0 && value.charAt(start) != '0')
+      if (!validLeadingDigit) {
+        None
+      } else {
+        var i = start
+        var allDigits = true
+        while (i < value.length && allDigits) {
+          val c = value.charAt(i)
+          allDigits = c >= '0' && c <= '9'
+          i += 1
+        }
+        if (allDigits) {
+          try {
+            Some(JLong.parseLong(value))
+          } catch {
+            case _: NumberFormatException => None
+          }
+        } else {
+          None
+        }
+      }
+    }
   }
 
   private def fromDecimal(d: Decimal): DecimalType = DecimalType(d.precision, d.scale)
