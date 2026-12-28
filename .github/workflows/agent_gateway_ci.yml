@@ -129,6 +129,30 @@ jobs:
           python -m pip install "$sqlglot_min_requirement"
           python -m pytest tests/test_guardrails.py -q
 
+  lakehouse-tools-tests:
+    name: lakehouse tools contract and unit tests (python ${{ matrix.python }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.10', '3.12']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install
+        run: pip install 'jsonschema>=4.18,<5' 'ruff==0.8.6'
+      - name: Check tool headers and shared helper copies
+        run: python hudi-ai-operator/tests/skills/contract/check_tool_headers.py
+      - name: Lint
+        run: >-
+          ruff check --line-length 100 --select E,F,W,B
+          hudi-ai-operator/skills/lakehouse-hudi-tools/scripts
+          hudi-ai-operator/tests/skills/contract
+      - name: Test the output contract and the shared helper
+        run: python -m unittest discover -s hudi-ai-operator/tests/skills/contract -v
+
   flink-sql-fixtures:
     name: Hudi 1.2.0 / Flink 1.20.1 SQL fixtures
     runs-on: ubuntu-24.04

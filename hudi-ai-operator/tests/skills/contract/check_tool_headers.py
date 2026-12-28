@@ -1,0 +1,153 @@
+#!/usr/bin/env python3
+#
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements.  See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License.  You may obtain a copy of the License at
+#
+#    http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+
+"""Fails when a tool has no header, or a wrong one, or a copy of the shared helper differs.
+
+Every ``.py`` file anywhere under ``skills/<skill>/scripts/`` declares what it is in its leading
+comment block (the comment and blank lines before the first line of code or docstring),
+with exactly one of:
+
+    # Tool: <class> | Formats: <formats> | Backends: <back ends> | Benefits from Spark: <yes|no>
+    # Tool helper: <what it is for>
+
+class: metadata, data, metadata-action or data-action (RFC-119, tier 3).
+formats: Hudi, Iceberg, or Hudi, Iceberg.  back ends: python, spark, or python, spark.
+Metadata tools and metadata actions run on Python only and do not benefit from Spark. A data
+tool has a Python back end and benefits from Spark. A data action has a Spark back end and
+benefits from Spark. A file under ``scripts/`` that can run but is not ``.py`` is refused.
+
+Usage: check_tool_headers.py [skills directory]; prints the problems and exits 1 if any.
+"""
+
+import hashlib
+import os
+import re
+import sys
+from pathlib import Path
+
+HEADER = re.compile(
+    r"# Tool: (?P<cls>metadata|data|metadata-action|data-action)"
+    r" \| Formats: (?P<formats>Hudi|Iceberg|Hudi, Iceberg)"
+    r" \| Backends: (?P<backends>python|spark|python, spark)"
+    r" \| Benefits from Spark: (?P<spark>yes|no)")
+HELPER_MARK = re.compile(r"# Tool helper: \S.*")
+HELPER = "lakehouse_tool.py"
+
+
+def leading_comments(text):
+    lines = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#"):
+            break
+        lines.append(line.rstrip())
+    return lines
+
+
+def parse_header(text):
+    """The header fields of a tool, {"helper": True} for a helper, None when the file declares
+    neither, or {"malformed": why}."""
+    lines = leading_comments(text)
+    tools = [line for line in lines if line.startswith("# Tool:")]
+    helpers = [line for line in lines if line.startswith("# Tool helper:")]
+    if len(tools) + len(helpers) == 0:
+        return None
+    if len(tools) + len(helpers) > 1:
+        return {"malformed": "%d header lines" % (len(tools) + len(helpers))}
+    if helpers:
+        return {"helper": True} if HELPER_MARK.fullmatch(helpers[0]) else \
+            {"malformed": helpers[0]}
+    match = HEADER.fullmatch(tools[0])
+    if not match:
+        return {"malformed": tools[0]}
+    fields = match.groupdict()
+    fields["backends"] = fields["backends"].split(", ")
+    return fields
+
+
+def header_problems(text):
+    header = parse_header(text)
+    if header is None:
+        return ["no '# Tool:' header and no '# Tool helper:' line before the first code line"]
+    if "malformed" in header:
+        return ["malformed header: %r" % header["malformed"]]
+    if header.get("helper"):
+        return []
+    cls, backends, spark = header["cls"], header["backends"], header["spark"]
+    problems = []
+    if cls in ("metadata", "metadata-action"):
+        if backends != ["python"]:
+            problems.append("a %s tool runs on python only" % cls)
+        if spark != "no":
+            problems.append("a %s tool does not benefit from Spark" % cls)
+    if cls == "data":
+        if "python" not in backends:
+            problems.append("a data tool has a python back end")
+        if spark != "yes":
+            problems.append("a data tool benefits from Spark")
+    if cls == "data-action":
+        if "spark" not in backends:
+            problems.append("a data action has a spark back end")
+        if spark != "yes":
+            problems.append("a data action benefits from Spark")
+    return problems
+
+
+def scripts(skills_dir):
+    """(path, text or None) of every file under a skill's scripts folder."""
+    for path in sorted(Path(skills_dir).glob("*/scripts/**/*")):
+        if path.is_file() and "__pycache__" not in path.parts:
+            yield path
+
+
+def tools(skills_dir):
+    for path in scripts(skills_dir):
+        if path.suffix == ".py":
+            text = path.read_bytes().decode("utf-8", "replace")
+            header = parse_header(text)
+            if not (header and header.get("helper")):
+                yield path, text
+
+
+def problems(skills_dir):
+    found = []
+    for path in scripts(skills_dir):
+        if path.suffix == ".py":
+            text = path.read_bytes().decode("utf-8", "replace")
+            found += ["%s: %s" % (path, p) for p in header_problems(text)]
+        elif os.access(path, os.X_OK) or path.read_bytes()[:2] == b"#!":
+            found.append("%s: a runnable file under scripts/ is a .py tool with a header" % path)
+    copies = sorted(Path(skills_dir).glob("*/scripts/**/" + HELPER))
+    digests = {hashlib.sha256(p.read_bytes()).hexdigest() for p in copies}
+    if len(digests) > 1:
+        found.append("the copies of %s differ: %s" % (HELPER, ", ".join(map(str, copies))))
+    return found
+
+
+def main(argv):
+    skills_dir = Path(argv[1]) if len(argv) > 1 else Path(__file__).resolve().parents[3] / "skills"
+    found = problems(skills_dir)
+    for problem in found:
+        print(problem)
+    count = sum(1 for _ in tools(skills_dir))
+    print("%d tools checked, %d problems" % (count, len(found)))
+    return 1 if found else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
