@@ -350,6 +350,59 @@ class TestKeyBasedFileGroupRecordBuffer extends BaseTestFileGroupRecordBuffer {
   }
 
   @ParameterizedTest
+  @CsvSource({"false,false", "false,true", "true,false", "true,true"})
+  void deleteWithoutOrderingValueResetsOnlyTheBaseRecord(boolean sorted, boolean spill) throws IOException {
+    HoodieTableConfig tableConfig = mock(HoodieTableConfig.class);
+    when(tableConfig.getPayloadClassIfPresent()).thenReturn(Option.empty());
+    when(tableConfig.getRecordKeyFields()).thenReturn(Option.of(new String[] {"record_key"}));
+    when(tableConfig.getPartitionFields()).thenReturn(Option.empty());
+    HoodieReaderContext<IndexedRecord> context = new HoodieAvroReaderContext(mock(StorageConfiguration.class), tableConfig, Option.empty(), Option.empty());
+    TypedProperties props = new TypedProperties();
+    if (spill) {
+      props.setProperty(HoodieMemoryConfig.MAX_MEMORY_FOR_MERGE.key(), "0");
+    }
+    context.setRecordMerger(Option.empty());
+    setSchemaHandler(context, props);
+    HoodieReadStats stats = new HoodieReadStats();
+    UpdateProcessor<IndexedRecord> processor = UpdateProcessor.create(stats, context, false, Option.empty(), props);
+    List<String> orderingFields = Collections.singletonList("ts");
+    KeyBasedFileGroupRecordBuffer<IndexedRecord> buffer = sorted
+        ? new SortedKeyBasedFileGroupRecordBuffer<>(context, RecordMergeMode.EVENT_TIME_ORDERING, Option.empty(), props, orderingFields, processor)
+        : new KeyBasedFileGroupRecordBuffer<>(context, RecordMergeMode.EVENT_TIME_ORDERING, Option.empty(), props, orderingFields, processor);
+    try {
+      IndexedRecord first = createTestRecord("1", 1, 100L);
+      IndexedRecord fourth = createTestRecord("4", 1, 100L);
+      IndexedRecord survivingDuplicate = createTestRecord("0", 2, 110L);
+      buffer.setBaseFileIterator(ClosableIterator.wrap(Arrays.asList(createTestRecord("0", 1, 70L), survivingDuplicate,
+          first, createTestRecord("2", 1, 100L), createTestRecord("2", 2, 101L),
+          createTestRecord("3", 1, 100L), createTestRecord("3", 2, 101L), fourth).iterator()));
+      // The ordered delete of key 0 only removes its older duplicate. Keys 2 and 3 have unconditional deletes.
+      HoodieDeleteBlock deletes = mock(HoodieDeleteBlock.class);
+      mockDeleteRecords(deletes, DeleteRecord.create("0", "", 80L), DeleteRecord.create("1", "", 80L), DeleteRecord.create("2", ""), DeleteRecord.create("3", ""));
+      buffer.processDeleteBlock(deletes);
+      HoodieDeleteBlock orderedDelete = mock(HoodieDeleteBlock.class);
+      mockDeleteRecords(orderedDelete, DeleteRecord.create("3", "", 95L));
+      buffer.processDeleteBlock(orderedDelete);
+
+      // The highest version after the delete wins for key 2. For key 3 the later ordered delete beats the upsert.
+      IndexedRecord winner = createTestRecord("2", 3, 95L);
+      HoodieDataBlock updates = mock(HoodieDataBlock.class);
+      when(updates.getSchema()).thenReturn(SCHEMA);
+      when(updates.getEngineRecordIterator(context)).thenReturn(ClosableIterator.wrap(Arrays.asList(
+          createTestRecord("1", 2, 90L), createTestRecord("2", 2, 90L), winner, createTestRecord("2", 4, 85L),
+          createTestRecord("3", 3, 90L), createTestRecord("4", 2, 90L)).iterator()));
+      buffer.processDataBlock(updates, Option.empty());
+
+      assertEquals(Arrays.asList(survivingDuplicate, first, winner, fourth), getActualRecords(buffer));
+      assertEquals(1, stats.getNumUpdates());
+      assertEquals(4, stats.getNumDeletes());
+      assertEquals(0, stats.getNumInserts());
+    } finally {
+      buffer.close();
+    }
+  }
+
+  @ParameterizedTest
   @CsvSource({
       "COMMIT_TIME_ORDERING, 1073741824",
       "EVENT_TIME_ORDERING, 1073741824",
@@ -366,12 +419,11 @@ class TestKeyBasedFileGroupRecordBuffer extends BaseTestFileGroupRecordBuffer {
     StorageConfiguration<?> storageConfiguration = mock(StorageConfiguration.class);
     HoodieReaderContext<IndexedRecord> readerContext = new HoodieAvroReaderContext(storageConfiguration, tableConfig, Option.empty(), Option.empty());
     List<String> orderingFields = mergeMode == RecordMergeMode.EVENT_TIME_ORDERING ? Collections.singletonList("ts") : Collections.emptyList();
-    // Sets the schema handler on the reader context
-    buildKeyBasedFileGroupRecordBuffer(readerContext, tableConfig, readStats, null, mergeMode, orderingFields, Option.of(Pair.of("counter", "3"))).close();
     TypedProperties props = new TypedProperties();
     props.setProperty(DELETE_KEY, "counter");
     props.setProperty(DELETE_MARKER, "3");
     props.setProperty(HoodieMemoryConfig.MAX_MEMORY_FOR_MERGE.key(), String.valueOf(maxMemoryForMerge));
+    setSchemaHandler(readerContext, props);
     KeyBasedFileGroupRecordBuffer<IndexedRecord> fileGroupRecordBuffer = buildKeyBasedFileGroupRecordBuffer(readerContext, tableConfig, readStats, null,
         mergeMode, orderingFields, props, Option.empty());
 
@@ -413,8 +465,8 @@ class TestKeyBasedFileGroupRecordBuffer extends BaseTestFileGroupRecordBuffer {
     when(tableConfig.getPartitionFields()).thenReturn(Option.empty());
     HoodieReaderContext<IndexedRecord> readerContext = new HoodieAvroReaderContext(mock(StorageConfiguration.class), tableConfig, Option.empty(), Option.empty());
     List<String> orderingFields = Collections.singletonList("ts");
-    // Sets the schema handler on the reader context
-    buildKeyBasedFileGroupRecordBuffer(readerContext, tableConfig, readStats, null, RecordMergeMode.EVENT_TIME_ORDERING, orderingFields, Option.empty()).close();
+    readerContext.setRecordMerger(Option.empty());
+    setSchemaHandler(readerContext, new TypedProperties());
     BaseFileUpdateCallback<IndexedRecord> callback = mock(BaseFileUpdateCallback.class);
     UpdateProcessor<IndexedRecord> updateProcessor = new UpdateProcessor.CallbackProcessor<>(
         callback, new UpdateProcessor.StandardUpdateProcessor<>(readStats, readerContext, emitDeletes));

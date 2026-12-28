@@ -19,9 +19,11 @@
 
 package org.apache.hudi.functional;
 
+import org.apache.hudi.BaseSparkInternalRecordContext;
 import org.apache.hudi.DefaultSparkRecordMerger;
 import org.apache.hudi.HoodieSchemaConversionUtils;
 import org.apache.hudi.OverwriteWithLatestSparkRecordMerger;
+import org.apache.hudi.SparkFileFormatInternalRecordContext$;
 import org.apache.hudi.common.avro.HoodieAvroReaderContext;
 import org.apache.hudi.common.config.RecordMergeMode;
 import org.apache.hudi.common.config.TypedProperties;
@@ -39,14 +41,21 @@ import org.apache.hudi.common.model.HoodieSparkRecord;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.schema.HoodieSchemaField;
 import org.apache.hudi.common.schema.HoodieSchemaType;
+import org.apache.hudi.common.schema.HoodieSchemaUtils;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.PartialUpdateMode;
 import org.apache.hudi.common.table.log.InstantRange;
+import org.apache.hudi.common.table.log.block.HoodieDataBlock;
 import org.apache.hudi.common.table.read.BufferedRecord;
 import org.apache.hudi.common.table.read.BufferedRecordMerger;
 import org.apache.hudi.common.table.read.BufferedRecordMergerFactory;
+import org.apache.hudi.common.table.read.BufferedRecords;
+import org.apache.hudi.common.table.read.DeleteContext;
 import org.apache.hudi.common.table.read.FileGroupReaderSchemaHandler;
+import org.apache.hudi.common.table.read.HoodieReadStats;
+import org.apache.hudi.common.table.read.UpdateProcessor;
+import org.apache.hudi.common.table.read.buffer.KeyBasedFileGroupRecordBuffer;
 import org.apache.hudi.common.util.DefaultJavaTypeConverter;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.OrderingValues;
@@ -78,6 +87,7 @@ import javax.annotation.Nullable;
 
 import java.io.IOException;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.function.UnaryOperator;
@@ -88,11 +98,12 @@ import static org.apache.hudi.common.config.RecordMergeMode.COMMIT_TIME_ORDERING
 import static org.apache.hudi.common.config.RecordMergeMode.EVENT_TIME_ORDERING;
 import static org.apache.hudi.common.table.HoodieTableConfig.ORDERING_FIELDS;
 import static org.apache.hudi.common.table.HoodieTableConfig.PARTIAL_UPDATE_UNAVAILABLE_VALUE;
+import static org.apache.hudi.common.table.read.buffer.BaseTestFileGroupRecordBuffer.getActualRecords;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
-import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -318,27 +329,28 @@ class TestBufferedRecordMerger extends SparkClientFunctionalTestHarness {
           HoodieTableConfig.RECORD_MERGE_PROPERTY_PREFIX + PARTIAL_UPDATE_UNAVAILABLE_VALUE,
           IGNORE_MARKERS_VALUE);
     }
-    BufferedRecordMerger<InternalRow> merger = createMerger(readerContext, EVENT_TIME_ORDERING, Option.ofNullable(updateMode));
-    BufferedRecord<InternalRow> base = new BufferedRecord<>(
-        RECORD_KEY, ORDERING_VALUE, createFullRecord("base_id", "Base Name", 25, "Base City", 1000L), 1, null);
-    BufferedRecord<InternalRow> delete = new BufferedRecord<>(RECORD_KEY, OrderingValues.getDefault(), null, 1, HoodieOperation.DELETE);
-    BufferedRecord<InternalRow> first = new BufferedRecord<>(
-        RECORD_KEY, ORDERING_VALUE - 2, createFullRecord("first_id", "First Name", 30, "First City", 500L), 1, null);
-    BufferedRecord<InternalRow> second = new BufferedRecord<>(
-        RECORD_KEY, secondIsHigher ? ORDERING_VALUE - 1 : ORDERING_VALUE - 3,
-        createFullRecord("second_id", "Second Name", 0, IGNORE_MARKERS_VALUE, 0L), 1, null);
+    HoodieReaderContext<InternalRow> context = createBufferContext();
+    KeyBasedFileGroupRecordBuffer<InternalRow> buffer = createEventTimeBuffer(context, Option.ofNullable(updateMode));
+    try {
+      InternalRow base = createFullRecordForPartial(100, RECORD_KEY, "Base Name", 25, "Base City", 1000L);
+      InternalRow first = createFullRecordForPartial(98, RECORD_KEY, "First Name", 30, "First City", 500L);
+      InternalRow second = createFullRecordForPartial(secondIsHigher ? 99 : 97, RECORD_KEY, "Second Name", 0, IGNORE_MARKERS_VALUE, 0L);
+      buffer.setBaseFileIterator(ClosableIterator.wrap(Collections.singletonList(base).iterator()));
+      buffer.processNextDataRecord(BufferedRecords.createDelete(RECORD_KEY, OrderingValues.getDefault()), RECORD_KEY);
+      buffer.processDataBlock(dataBlock(context, READER_SCHEMA, false, first, second), Option.empty());
 
-    BufferedRecord<InternalRow> afterDelete = merger.deltaMerge(first, delete).get();
-    BufferedRecord<InternalRow> logRecord = merger.deltaMerge(second, afterDelete).orElse(afterDelete);
-    BufferedRecord<InternalRow> result = merger.finalMerge(base, logRecord);
-
-    assertSame(logRecord, result);
-    assertEquals(secondIsHigher ? "Second Name" : "First Name", result.getRecord().getString(1));
-    // The columns the second record leaves out come from the first record, not from the deleted base record
-    if (updateMode == PartialUpdateMode.IGNORE_DEFAULTS) {
-      assertEquals(30, result.getRecord().getInt(2));
-    } else if (updateMode == PartialUpdateMode.FILL_UNAVAILABLE) {
-      assertEquals("First City", result.getRecord().getString(3));
+      List<InternalRow> rows = getActualRecords(buffer);
+      assertEquals(1, rows.size());
+      InternalRow result = rows.get(0);
+      assertEquals(secondIsHigher ? "Second Name" : "First Name", result.getString(2));
+      // The columns the second record leaves out come from the first record, not from the deleted base record
+      if (updateMode == PartialUpdateMode.IGNORE_DEFAULTS) {
+        assertEquals(30, result.getInt(3));
+      } else if (updateMode == PartialUpdateMode.FILL_UNAVAILABLE) {
+        assertEquals("First City", result.getString(4));
+      }
+    } finally {
+      buffer.close();
     }
   }
 
@@ -350,6 +362,72 @@ class TestBufferedRecordMerger extends SparkClientFunctionalTestHarness {
   void testPartialMerging(RecordMergeMode mergeMode) throws IOException {
     runPartialDeltaMerge(mergeMode);
     runPartialFinalMerge(mergeMode);
+  }
+
+  private HoodieReaderContext<InternalRow> createBufferContext() {
+    HoodieReaderContext<InternalRow> context = new DummyInternalRowReaderContext(
+        storageConfig, tableConfig, Option.empty(), Option.empty(),
+        (BaseSparkInternalRecordContext) SparkFileFormatInternalRecordContext$.MODULE$.apply(tableConfig));
+    context.setRecordMerger(Option.of(new DefaultSparkRecordMerger()));
+    FileGroupReaderSchemaHandler<InternalRow> handler = mock(FileGroupReaderSchemaHandler.class);
+    when(handler.getRequiredSchema()).thenReturn(READER_SCHEMA);
+    when(handler.getSchemaForUpdates()).thenReturn(READER_SCHEMA);
+    when(handler.getSchemaEvolutionTransformer(any(), any())).thenReturn(Option.empty());
+    when(handler.getDeleteContext()).thenReturn(new DeleteContext(props, READER_SCHEMA));
+    context.setSchemaHandler(handler);
+    return context;
+  }
+
+  private KeyBasedFileGroupRecordBuffer<InternalRow> createEventTimeBuffer(HoodieReaderContext<InternalRow> context, Option<PartialUpdateMode> updateMode) {
+    return new KeyBasedFileGroupRecordBuffer<>(
+        context, EVENT_TIME_ORDERING, updateMode, props, Collections.singletonList("precombine"),
+        UpdateProcessor.create(new HoodieReadStats(), context, false, Option.empty(), props));
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void testPartialUpdatesBeforeAndAfterReinsert(boolean partialFirst) throws IOException {
+    HoodieReaderContext<InternalRow> context = createBufferContext();
+    KeyBasedFileGroupRecordBuffer<InternalRow> buffer = createEventTimeBuffer(context, Option.empty());
+    try {
+      buffer.setBaseFileIterator(ClosableIterator.wrap(Arrays.asList(
+          createFullRecordForPartial(100, "1", "A", 20, "Paris", 100L),
+          createFullRecordForPartial(100, "2", "B", 30, "Rome", 100L),
+          createFullRecordForPartial(100, "3", "D", 50, "Berlin", 100L)).iterator()));
+      // Key 3 has a base row and key 4 exists only in the log. Neither gets a full reinsert.
+      buffer.processDataBlock(dataBlock(context, READER_SCHEMA, false,
+          createFullRecordForPartial(100, "4", "E", 60, "London", 100L)), Option.empty());
+      for (String key : Arrays.asList("1", "3", "4")) {
+        buffer.processNextDataRecord(BufferedRecords.createDelete(key, OrderingValues.getDefault()), key);
+      }
+
+      // The partial update at 95 can only apply if the full reinsert at 90 came first.
+      InternalRow reinsert = createFullRecordForPartial(90, "1", "C", 40, "Oslo", 90L);
+      HoodieDataBlock full = dataBlock(context, READER_SCHEMA, false, reinsert);
+      HoodieSchema projection = HoodieSchemaUtils.generateProjectionSchema(READER_SCHEMA, Arrays.asList("precombine", "id", "name"));
+      HoodieDataBlock partial = dataBlock(context, projection, true,
+          createPartialRecord(95, "1", "C2"), createPartialRecord(110, "2", "B2"),
+          createPartialRecord(110, "3", "D2"), createPartialRecord(110, "4", "E2"));
+      buffer.processDataBlock(partialFirst ? partial : full, Option.empty());
+      buffer.processDataBlock(partialFirst ? full : partial, Option.empty());
+
+      assertTrue(buffer.isPartialMergingEnabled());
+      List<InternalRow> rows = getActualRecords(buffer);
+      assertEquals(2, rows.size());
+      assertRowEqual(partialFirst ? reinsert : createFullRecordForPartial(95, "1", "C2", 40, "Oslo", 90L), rows.get(0), READER_SCHEMA);
+      assertRowEqual(createFullRecordForPartial(110, "2", "B2", 30, "Rome", 100L), rows.get(1), READER_SCHEMA);
+    } finally {
+      buffer.close();
+    }
+  }
+
+  private static HoodieDataBlock dataBlock(HoodieReaderContext<InternalRow> context, HoodieSchema schema,
+                                           boolean partial, InternalRow... rows) throws IOException {
+    HoodieDataBlock block = mock(HoodieDataBlock.class);
+    when(block.getSchema()).thenReturn(schema);
+    when(block.containsPartialUpdates()).thenReturn(partial);
+    when(block.getEngineRecordIterator(context)).thenReturn(ClosableIterator.wrap(Arrays.asList(rows).iterator()));
+    return block;
   }
 
   private void runPartialFinalMerge(RecordMergeMode mergeMode) throws IOException {

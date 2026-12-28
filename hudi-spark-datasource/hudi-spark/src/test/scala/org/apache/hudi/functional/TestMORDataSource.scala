@@ -1040,50 +1040,71 @@ class TestMORDataSource extends HoodieSparkClientTestBase with SparkDatasetMixin
     checkAnswer((1, "a0", 12, 101, false), readOpts)
   }
 
-  /**
-   * A delete operation carries no ordering value, so it removes the row whatever the row's ordering
-   * value. A later upsert of the same key writes a new row, even with a lower ordering value than
-   * the deleted one, as on a copy-on-write table. Merge on read must not bring the deleted row back
-   * from the base file, before or after compaction.
-   */
   @ParameterizedTest
   @CsvSource(Array("COPY_ON_WRITE,AVRO", "MERGE_ON_READ,AVRO", "MERGE_ON_READ,SPARK"))
-  def testUpsertAfterDeleteWithLowerOrderingValue(tableType: String, recordType: HoodieRecordType): Unit = {
+  def testUpsertAfterDeleteWithLowerOrderingValue(tableType: HoodieTableType, recordType: HoodieRecordType): Unit = {
     val (writeOpts, readOpts) = getWriterReaderOpts(recordType)
     val opts = writeOpts ++ Map(
-      DataSourceWriteOptions.TABLE_TYPE.key -> tableType,
+      TABLE_TYPE.key -> tableType.name(),
       RECORDKEY_FIELD.key -> "id",
       PARTITIONPATH_FIELD.key -> "",
       HoodieTableConfig.ORDERING_FIELDS.key -> "version",
-      HoodieWriteConfig.RECORD_MERGE_MODE.key -> RecordMergeMode.EVENT_TIME_ORDERING.name)
-    val _spark = spark
-    import _spark.implicits._
+      HoodieWriteConfig.RECORD_MERGE_MODE.key -> RecordMergeMode.EVENT_TIME_ORDERING.name(),
+      HoodieCompactionConfig.INLINE_COMPACT.key -> "false")
+    val localSpark = spark
+    import localSpark.implicits._
 
-    def write(rows: Seq[(Int, String, Int)], operation: String, extraOpts: Map[String, String] = Map.empty): Unit = {
-      rows.toDF("id", "name", "version").write.format("hudi")
-        .options(opts ++ extraOpts)
-        .option(OPERATION.key, operation)
-        .mode(SaveMode.Append)
-        .save(basePath)
-    }
+    def rows(values: Seq[(Int, String, Int)]) = values.toDF("id", "name", "version").coalesce(1)
 
-    def read(): Seq[(Int, String, Int)] = spark.read.format("hudi").options(readOpts).load(basePath)
-      .select("id", "name", "version").collect()
-      .map(r => (r.getInt(0), r.getString(1), r.getInt(2))).toSeq.sorted
+    def read(queryType: String = DataSourceReadOptions.QUERY_TYPE_SNAPSHOT_OPT_VAL): Seq[(Int, String, Int)] =
+      spark.read.format("hudi").options(readOpts).option(DataSourceReadOptions.QUERY_TYPE.key, queryType)
+        .load(basePath).select("id", "name", "version").as[(Int, String, Int)].collect().toSeq.sorted
 
-    write(Seq((1, "a", 100), (2, "b", 100)), INSERT_OPERATION_OPT_VAL)
-    write(Seq((1, "a", 100)), DELETE_OPERATION_OPT_VAL)
+    val original = Seq((1, "a", 100), (2, "b", 100))
+    writeToHudi(opts, rows(original))
+    writeToHudi(opts, rows(original.take(1)), DELETE_OPERATION_OPT_VAL)
     assertEquals(Seq((2, "b", 100)), read())
 
-    // key 1 comes back with a lower ordering value than the deleted row
-    write(Seq((1, "c", 90)), UPSERT_OPERATION_OPT_VAL)
-    assertEquals(Seq((1, "c", 90), (2, "b", 100)), read())
+    // The delete has no ordering value, so the old version 100 cannot defeat the reinsert at 90.
+    val expected = Seq((1, "c", 90), (2, "b", 100))
+    writeToHudi(opts, rows(expected.take(1)), UPSERT_OPERATION_OPT_VAL)
+    assertEquals(expected, read())
 
-    if (tableType == HoodieTableType.MERGE_ON_READ.name) {
-      write(Seq((2, "b", 100)), UPSERT_OPERATION_OPT_VAL, Map(
+    if (tableType == HoodieTableType.MERGE_ON_READ) {
+      // Verify the base file still holds the original row, then verify compaction rewrites it.
+      assertEquals(original, read(DataSourceReadOptions.QUERY_TYPE_READ_OPTIMIZED_OPT_VAL))
+      writeToHudi(opts ++ Map(
         HoodieCompactionConfig.INLINE_COMPACT.key -> "true",
-        HoodieCompactionConfig.INLINE_COMPACT_NUM_DELTA_COMMITS.key -> "1"))
-      assertEquals(Seq((1, "c", 90), (2, "b", 100)), read())
+        HoodieCompactionConfig.INLINE_COMPACT_NUM_DELTA_COMMITS.key -> "1"), rows(original.tail), UPSERT_OPERATION_OPT_VAL)
+      assertEquals(expected, read(DataSourceReadOptions.QUERY_TYPE_READ_OPTIMIZED_OPT_VAL))
+      assertEquals(expected, read())
+    }
+  }
+
+  @Test
+  def testPartialUpdateDoesNotReinsertDeletedKey(): Unit = {
+    spark.conf.set(ENABLE_MERGE_INTO_PARTIAL_UPDATES.key, "true")
+    spark.conf.set(HoodieWriteConfig.MERGE_SMALL_FILE_GROUP_CANDIDATES_LIMIT.key, "0")
+    spark.conf.set(HoodieIndexConfig.INDEX_TYPE.key, IndexType.SIMPLE.name())
+    spark.sql(
+      s"""create table $tableName (id int, name string, price double, _ts int) using hudi
+         |tblproperties (type='mor', primaryKey='id', preCombineField='_ts', recordMergeMode='EVENT_TIME_ORDERING')
+         |location '$basePath'""".stripMargin)
+    try {
+      spark.sql(s"insert into $tableName values (1, 'a', 10, 100), (2, 'b', 20, 100)")
+      spark.sql(s"delete from $tableName where id = 1")
+      def rows = spark.sql(s"select id, name, price, _ts from $tableName").collect().toSeq
+      val expected = Seq(Row(2, "b", 20.0, 100))
+      assertEquals(expected, rows)
+
+      // SIMPLE still finds the key in the base file. The partial update omits both id and name.
+      spark.sql(
+        s"""merge into $tableName t using (select 1 as id, 12.0 as price, 90 as ts) s
+           |on t.id = s.id
+           |when matched then update set price = s.price, _ts = s.ts""".stripMargin)
+      assertEquals(expected, rows)
+    } finally {
+      spark.sql(s"drop table if exists $tableName")
     }
   }
 

@@ -212,11 +212,8 @@ public class BufferedRecordMergerFactory {
 
     @Override
     public Option<BufferedRecord<T>> deltaMerge(BufferedRecord<T> newRecord, BufferedRecord<T> existingRecord) {
-      if (existingRecord == null) {
+      if (existingRecord == null || shouldKeepNewerRecord(existingRecord, newRecord)) {
         return Option.of(newRecord);
-      }
-      if (shouldKeepNewerRecord(existingRecord, newRecord)) {
-        return Option.of(carryCommitTimeOrderingDelete(existingRecord, newRecord));
       }
       return Option.empty();
     }
@@ -229,7 +226,7 @@ public class BufferedRecordMergerFactory {
 
     @Override
     public BufferedRecord<T> finalMerge(BufferedRecord<T> olderRecord, BufferedRecord<T> newerRecord) {
-      if (newerRecord.isAfterCommitTimeOrderingDelete() || shouldKeepNewerRecord(olderRecord, newerRecord)) {
+      if (shouldKeepNewerRecord(olderRecord, newerRecord)) {
         return newerRecord;
       }
       return olderRecord;
@@ -261,23 +258,23 @@ public class BufferedRecordMergerFactory {
         return Option.of(newRecord);
       } else if (shouldKeepNewerRecord(existingRecord, newRecord)) {
         HoodieSchema newSchema = recordContext.getSchemaFromBufferRecord(newRecord);
-        BufferedRecord<T> mergedRecord = partialUpdateHandler.partialMerge(
+        newRecord = partialUpdateHandler.partialMerge(
             newRecord,
             existingRecord,
             newSchema,
             recordContext.getSchemaFromBufferRecord(existingRecord),
             newSchema);
-        return Option.of(carryCommitTimeOrderingDelete(existingRecord, mergedRecord));
+        return Option.of(newRecord);
       } else {
         // Use existing record as the base record since existing record has higher ordering value.
         HoodieSchema newSchema = recordContext.getSchemaFromBufferRecord(newRecord);
-        BufferedRecord<T> mergedRecord = partialUpdateHandler.partialMerge(
+        existingRecord = partialUpdateHandler.partialMerge(
             existingRecord,
             newRecord,
             recordContext.getSchemaFromBufferRecord(existingRecord),
             newSchema,
             newSchema);
-        return Option.of(carryCommitTimeOrderingDelete(existingRecord, mergedRecord));
+        return Option.of(existingRecord);
       }
     }
 
@@ -286,7 +283,7 @@ public class BufferedRecordMergerFactory {
       if (newerRecord.isDelete()) {
         return super.finalMerge(olderRecord, newerRecord);
       }
-      if (newerRecord.isAfterCommitTimeOrderingDelete()) {
+      if (newerRecord.isCommitTimeOrderingDelete()) {
         return newerRecord;
       }
 
@@ -545,21 +542,6 @@ public class BufferedRecordMergerFactory {
       return Option.empty();
     }
     return Option.of(deleteRecord);
-  }
-
-  /**
-   * A delete with no ordering value, as the delete operation writes it, removes every older version of the
-   * record. A record that comes after such a delete in the log files must then replace the base file record
-   * too, whatever the ordering values, so this marks the record kept by a delta merge when the existing
-   * record is such a delete or comes after one.
-   */
-  private static <T> BufferedRecord<T> carryCommitTimeOrderingDelete(BufferedRecord<T> existingRecord, BufferedRecord<T> keptRecord) {
-    if (keptRecord != existingRecord
-        && !keptRecord.isCommitTimeOrderingDelete()
-        && (existingRecord.isCommitTimeOrderingDelete() || existingRecord.isAfterCommitTimeOrderingDelete())) {
-      keptRecord.markAfterCommitTimeOrderingDelete();
-    }
-    return keptRecord;
   }
 
   private static <T> boolean shouldKeepNewerRecord(BufferedRecord<T> oldRecord, BufferedRecord<T> newRecord) {

@@ -28,9 +28,12 @@ import org.apache.hudi.common.util.collection.ClosableIterator;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -99,11 +102,14 @@ class TestBatchMatcher {
 
   @Test
   void testPositionBasedSkipsBatchesWithoutPositionsAndKeepsLeftovers() {
-    BufferedRecord<String> at3 = record("k3");
-    BufferedRecord<String> at9 = record("k9");
+    // Identical records at distinct positions need independent delete histories.
+    BufferedRecord<String> at3 = record("k");
+    BufferedRecord<String> at9 = record("k");
     BufferedRecord<String> past = record("k100");
+    Set<BufferedRecord<String>> replacements = Collections.newSetFromMap(new IdentityHashMap<>());
+    replacements.add(at9);
     @SuppressWarnings("unchecked")
-    BatchMatcher<String> matcher = new BatchMatcher.PositionBased<>(new long[] {3, 9, 100}, new BufferedRecord[] {at3, at9, past});
+    BatchMatcher<String> matcher = new BatchMatcher.PositionBased<>(new long[] {3, 9, 100}, new BufferedRecord[] {at3, at9, past}, replacements);
 
     // Rows 0..4 hold position 3; rows 5..7 hold none; rows 8..11 have a gap (a pruned row group) before position 9
     Object[] first = {0L, 1L, 2L, 3L, 4L};
@@ -114,12 +120,14 @@ class TestBatchMatcher {
     }
     assertNull(taken.get(2));
     assertSame(at3, taken.get(3));
+    assertFalse(matcher.followsDelete(at3));
     assertNull(taken.get(4));
     assertTrue(matcher.untouched(BATCHES, new Object[] {5L, 6L, 7L}, 0, 3));
     Object[] third = {8L, 9L, 10L, 11L};
     assertFalse(matcher.untouched(BATCHES, third, 0, third.length));
     assertNull(matcher.take(BATCHES, third, 0, 0));
     assertSame(at9, matcher.take(BATCHES, third, 0, 1));
+    assertTrue(matcher.followsDelete(at9));
     assertNull(matcher.take(BATCHES, third, 0, 1), "A taken record is not returned twice");
 
     List<BufferedRecord<String>> leftovers = new ArrayList<>();
@@ -135,7 +143,7 @@ class TestBatchMatcher {
     BufferedRecord<String> b = record("b");
     byKey.put(BATCHES.toEngineKey("a"), a);
     byKey.put(BATCHES.toEngineKey("b"), b);
-    BatchMatcher<String> matcher = new BatchMatcher.KeyBased<>(byKey);
+    BatchMatcher<String> matcher = new BatchMatcher.KeyBased<>(byKey, Collections.emptySet());
 
     Object[] batch = {"x", "a", null, "a"};
     assertFalse(matcher.untouched(BATCHES, batch, 0, batch.length));
@@ -155,7 +163,7 @@ class TestBatchMatcher {
     Map<Object, BufferedRecord<String>> byKey = new HashMap<>();
     BufferedRecord<String> delete = new BufferedRecord<>("d", 0, null, null, HoodieOperation.DELETE);
     byKey.put(BATCHES.toEngineKey("d"), delete);
-    BatchMatcher<String> matcher = new BatchMatcher.KeyBased<>(byKey);
+    BatchMatcher<String> matcher = new BatchMatcher.KeyBased<>(byKey, Collections.emptySet());
 
     // A base file can hold the same key twice
     Object[] batch = {"d", "x", "d"};

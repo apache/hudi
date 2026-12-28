@@ -61,8 +61,8 @@ class BatchFileGroupMerger<T, B> implements ClosableIterator<B> {
   private final UnaryOperator<T> logToOutput;
   private final HoodieSchema outputSchema;
   private final HoodieReadStats readStats;
-  // The deletes a base row took, which the key-based matcher still returns among the leftovers
-  private final Set<BufferedRecord<T>> takenDeletes = Collections.newSetFromMap(new IdentityHashMap<>());
+  // Deletes and their replacements stay in the key-based matcher for duplicate base rows.
+  private final Set<BufferedRecord<T>> takenRecords = Collections.newSetFromMap(new IdentityHashMap<>());
   private final ArrayDeque<B> ready = new ArrayDeque<>();
   private final List<T> pendingRows = new ArrayList<>();
   // The log records no base row took, read one output batch at a time once the base batches are done
@@ -131,10 +131,11 @@ class BatchFileGroupMerger<T, B> implements ClosableIterator<B> {
   }
 
   private void addLogRow(BufferedRecord<T> record) {
+    if (!takenRecords.isEmpty() && takenRecords.contains(record)) {
+      return;
+    }
     if (record.isDelete()) {
-      if (!takenDeletes.contains(record)) {
-        readStats.incrementNumDeletes();
-      }
+      readStats.incrementNumDeletes();
       return;
     }
     readStats.incrementNumInserts();
@@ -165,9 +166,6 @@ class BatchFileGroupMerger<T, B> implements ClosableIterator<B> {
     int kept = 0;
     for (int row = 0; row < numRows; row++) {
       BufferedRecord<T> logRecord = matcher.take(batchSupport, batch, matchColumn, row);
-      if (logRecord != null && logRecord.isDelete()) {
-        takenDeletes.add(logRecord);
-      }
       if (logRecord == null || keepsBaseRow(batch, row, logRecord)) {
         if (keep != null) {
           keep[kept] = row;
@@ -194,9 +192,16 @@ class BatchFileGroupMerger<T, B> implements ClosableIterator<B> {
    * it is a delete.
    */
   private boolean keepsBaseRow(B batch, int row, BufferedRecord<T> logRecord) {
+    boolean followsDelete = matcher.followsDelete(logRecord);
+    if (logRecord.isDelete() || followsDelete) {
+      // Emit a replacement once. Its preceding delete also removes every subsequent base row with that key.
+      if (!takenRecords.add(logRecord) && followsDelete) {
+        readStats.incrementNumDeletes();
+        return false;
+      }
+    }
     BufferedRecord<T> result;
-    if (commitTimeOrdering) {
-      // A log record always supersedes the base row
+    if (commitTimeOrdering || followsDelete) {
       result = logRecord;
     } else {
       T baseRow = batchSupport.getRow(batch, row);
@@ -229,7 +234,7 @@ class BatchFileGroupMerger<T, B> implements ClosableIterator<B> {
     matcher = null;
     leftovers = null;
     leftoversDone = true;
-    takenDeletes.clear();
+    takenRecords.clear();
     ready.clear();
     pendingRows.clear();
   }

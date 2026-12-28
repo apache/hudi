@@ -45,9 +45,12 @@ import org.apache.hudi.io.util.FileIOUtils;
 
 import java.io.IOException;
 import java.io.Serializable;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.apache.hudi.common.config.HoodieMemoryConfig.MAX_MEMORY_FOR_MERGE;
 import static org.apache.hudi.common.config.HoodieMemoryConfig.SPILLABLE_MAP_BASE_PATH;
@@ -63,9 +66,8 @@ public class KeyBasedFileGroupRecordBuffer<T> extends FileGroupRecordBuffer<T> {
   private static final long APPLIED_DELETES_MEMORY_DIVISOR = 10;
 
   /**
-   * The deletes already merged with a base record, by record key, without their rows. A base file can hold
-   * more than one record with the same key (an insert does not enforce key uniqueness), and a delete of the
-   * key applies to each of them. Null until the first one.
+   * Deletes that still apply to base rows after a later log record replaced the delete or a base row
+   * consumed it. A key-based delete applies to every base row with the key, including duplicates.
    */
   private ExternalSpillableMap<Serializable, BufferedRecord<T>> appliedDeletes;
 
@@ -101,20 +103,7 @@ public class KeyBasedFileGroupRecordBuffer<T> extends FileGroupRecordBuffer<T> {
   public void processDataBlock(HoodieDataBlock dataBlock, Option<KeySpec> keySpecOpt) throws IOException {
     Pair<ClosableIterator<T>, HoodieSchema> recordsIteratorSchemaPair =
         getRecordsIterator(dataBlock, keySpecOpt);
-    if (dataBlock.containsPartialUpdates() && !enablePartialMerging) {
-      // When a data block contains partial updates, subsequent record merging must always use
-      // partial merging.
-      enablePartialMerging = true;
-      bufferedRecordMerger = BufferedRecordMergerFactory.create(
-          readerContext,
-          recordMergeMode,
-          true,
-          recordMerger,
-          readerSchema,
-          payloadClasses,
-          props,
-          partialUpdateModeOpt);
-    }
+    boolean partial = prepareDataBlock(dataBlock);
 
     HoodieSchema schema = HoodieSchemaCache.intern(recordsIteratorSchemaPair.getRight());
 
@@ -124,9 +113,20 @@ public class KeyBasedFileGroupRecordBuffer<T> extends FileGroupRecordBuffer<T> {
         T nextRecord = recordIterator.next();
         boolean isDelete = recordContext.isDeleteRecord(nextRecord, deleteContext);
         BufferedRecord<T> bufferedRecord = BufferedRecords.fromEngineRecord(nextRecord, schema, readerContext.getRecordContext(), orderingFieldNames, isDelete);
-        processNextDataRecord(bufferedRecord, bufferedRecord.getRecordKey());
+        processNextDataRecord(bufferedRecord, bufferedRecord.getRecordKey(), partial);
       }
     }
+  }
+
+  // The merger stays in partial mode, but only rows in the current partial block require an existing row.
+  protected final boolean prepareDataBlock(HoodieDataBlock dataBlock) {
+    boolean partial = dataBlock.containsPartialUpdates();
+    if (partial && !enablePartialMerging) {
+      enablePartialMerging = true;
+      bufferedRecordMerger = BufferedRecordMergerFactory.create(
+          readerContext, recordMergeMode, true, recordMerger, readerSchema, payloadClasses, props, partialUpdateModeOpt);
+    }
+    return partial;
   }
 
   /**
@@ -142,10 +142,43 @@ public class KeyBasedFileGroupRecordBuffer<T> extends FileGroupRecordBuffer<T> {
    */
   @Override
   public final void processNextDataRecord(BufferedRecord<T> record, Serializable recordKey) throws IOException {
+    processNextDataRecord(record, recordKey, false);
+  }
+
+  protected final void processNextDataRecord(BufferedRecord<T> record, Serializable recordKey, boolean partial) throws IOException {
     BufferedRecord<T> existingRecord = records.get(recordKey);
     totalLogRecords++;
+    if (existingRecord != null && existingRecord.isDelete()) {
+      boolean replacesDelete = replacesUnconditionalDelete(existingRecord, record);
+      // A partial update requires a live row. Keep the delete until a full record arrives.
+      if (partial && !record.isDelete() && (replacesDelete || recordMergeMode == RecordMergeMode.COMMIT_TIME_ORDERING || hasPriorDelete(recordKey))) {
+        return;
+      }
+      if (replacesDelete) {
+        // A reinsert starts a new event-time comparison. The delete still applies to the base file.
+        if (!hasPriorDelete(recordKey)) {
+          getOrCreateAppliedDeletes().put(recordKey, existingRecord);
+        }
+        existingRecord = null;
+      }
+    }
     bufferedRecordMerger.deltaMerge(record, existingRecord).ifPresent(bufferedRecord ->
         records.put(recordKey, bufferedRecord.toBinary(readerContext.getRecordContext())));
+  }
+
+  protected final boolean replacesUnconditionalDelete(BufferedRecord<T> previous, BufferedRecord<T> incoming) {
+    return recordMergeMode == RecordMergeMode.EVENT_TIME_ORDERING && previous.isCommitTimeOrderingDelete() && !incoming.isCommitTimeOrderingDelete();
+  }
+
+  // While a log record is still buffered, only a superseded unconditional delete can be present for it.
+  protected final boolean hasPriorDelete(Serializable key) {
+    return appliedDeletes != null && appliedDeletes.containsKey(key);
+  }
+
+  protected final void rekeyBaseDelete(Serializable position, String key) {
+    if (hasPriorDelete(position)) {
+      appliedDeletes.put(key, appliedDeletes.remove(position));
+    }
   }
 
   @Override
@@ -172,10 +205,11 @@ public class KeyBasedFileGroupRecordBuffer<T> extends FileGroupRecordBuffer<T> {
    */
   protected final boolean mergeBaseRecord(String recordKey, T baseRecord, BufferedRecord<T> logRecordInfo) throws IOException {
     if (logRecordInfo != null) {
-      if (logRecordInfo.isDelete()) {
+      boolean baseDeleted = hasPriorDelete(recordKey);
+      if (!baseDeleted && logRecordInfo.isDelete()) {
         putAppliedDelete(recordKey, copy(logRecordInfo));
       }
-      return hasNextBaseRecord(baseRecord, logRecordInfo);
+      return hasNextBaseRecord(baseRecord, logRecordInfo, baseDeleted);
     }
     BufferedRecord<T> appliedDelete = getAppliedDelete(recordKey);
     if (appliedDelete != null) {
@@ -185,35 +219,34 @@ public class KeyBasedFileGroupRecordBuffer<T> extends FileGroupRecordBuffer<T> {
         return false;
       }
     }
-    return hasNextBaseRecord(baseRecord, null);
+    return hasNextBaseRecord(baseRecord, null, false);
   }
 
   protected void putAppliedDelete(String recordKey, BufferedRecord<T> delete) {
-    if (appliedDeletes == null) {
-      appliedDeletes = createAppliedDeletesMap();
-    }
-    appliedDeletes.put(recordKey, delete);
+    getOrCreateAppliedDeletes().put(recordKey, delete);
   }
 
   protected BufferedRecord<T> getAppliedDelete(String recordKey) {
     return appliedDeletes == null ? null : appliedDeletes.get(recordKey);
   }
 
-  private ExternalSpillableMap<Serializable, BufferedRecord<T>> createAppliedDeletesMap() {
-    try {
-      return createSpillableMap(props.getString(SPILLABLE_MAP_BASE_PATH.key(), FileIOUtils.getDefaultSpillableMapBasePath()),
-          props.getLong(MAX_MEMORY_FOR_MERGE.key(), MAX_MEMORY_FOR_MERGE.defaultValue()) / APPLIED_DELETES_MEMORY_DIVISOR);
-    } catch (IOException e) {
-      throw new HoodieIOException("Failed to create the map of applied deletes", e);
+  private ExternalSpillableMap<Serializable, BufferedRecord<T>> getOrCreateAppliedDeletes() {
+    if (appliedDeletes == null) {
+      try {
+        appliedDeletes = createSpillableMap(props.getString(SPILLABLE_MAP_BASE_PATH.key(), FileIOUtils.getDefaultSpillableMapBasePath()),
+            props.getLong(MAX_MEMORY_FOR_MERGE.key(), MAX_MEMORY_FOR_MERGE.defaultValue()) / APPLIED_DELETES_MEMORY_DIVISOR);
+      } catch (IOException e) {
+        throw new HoodieIOException("Failed to create the map of applied deletes", e);
+      }
     }
+    return appliedDeletes;
   }
 
   /**
    * A copy of the delete, with its row if it has one, as the merge can modify the record it is given.
    */
   protected static <T> BufferedRecord<T> copy(BufferedRecord<T> delete) {
-    return new BufferedRecord<>(delete.getRecordKey(), delete.getOrderingValue(), delete.getRecord(), delete.getSchemaId(), delete.getHoodieOperation(),
-        delete.isAfterCommitTimeOrderingDelete());
+    return new BufferedRecord<>(delete.getRecordKey(), delete.getOrderingValue(), delete.getRecord(), delete.getSchemaId(), delete.getHoodieOperation());
   }
 
   @Override
@@ -251,18 +284,27 @@ public class KeyBasedFileGroupRecordBuffer<T> extends FileGroupRecordBuffer<T> {
     return enablePartialMerging;
   }
 
+  // The matcher outlives the buffer. Retain the exact records it sees, even if two positions have equal rows.
+  protected final Set<BufferedRecord<T>> newBatchReplacementSet() {
+    return appliedDeletes == null ? Collections.emptySet() : Collections.newSetFromMap(new IdentityHashMap<>(appliedDeletes.size()));
+  }
+
   @Override
   public Option<BatchMatcher<T>> batchMatcher(BatchSupport<T, ?> batchSupport) {
     if (enablePartialMerging || records.getDiskBasedMapNumEntries() > 0) {
       return Option.empty();
     }
     Map<Object, BufferedRecord<T>> byKey = new HashMap<>(Math.max(16, records.size() * 2));
+    Set<BufferedRecord<T>> replacements = newBatchReplacementSet();
     for (Map.Entry<Serializable, BufferedRecord<T>> entry : records.entrySet()) {
       if (!(entry.getKey() instanceof String)) {
         return Option.empty();
       }
       byKey.put(batchSupport.toEngineKey((String) entry.getKey()), entry.getValue());
+      if (hasPriorDelete(entry.getKey())) {
+        replacements.add(entry.getValue());
+      }
     }
-    return Option.of(new BatchMatcher.KeyBased<>(byKey));
+    return Option.of(new BatchMatcher.KeyBased<>(byKey, replacements));
   }
 }

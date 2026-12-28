@@ -20,6 +20,7 @@
 package org.apache.hudi.common.table.read.buffer;
 
 import org.apache.hudi.common.avro.HoodieAvroReaderContext;
+import org.apache.hudi.common.config.HoodieCommonConfig;
 import org.apache.hudi.common.config.HoodieMemoryConfig;
 import org.apache.hudi.common.config.HoodieReaderConfig;
 import org.apache.hudi.common.config.RecordMergeMode;
@@ -33,12 +34,14 @@ import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.schema.HoodieSchemaField;
 import org.apache.hudi.common.schema.HoodieSchemaType;
 import org.apache.hudi.common.schema.internal.InternalSchema;
+import org.apache.hudi.common.serialization.CustomSerializer;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.log.block.HoodieDataBlock;
 import org.apache.hudi.common.table.log.block.HoodieDeleteBlock;
 import org.apache.hudi.common.table.log.block.HoodieLogBlock;
 import org.apache.hudi.common.table.read.BaseFileUpdateCallback;
+import org.apache.hudi.common.table.read.BatchSupport;
 import org.apache.hudi.common.table.read.BufferedRecord;
 import org.apache.hudi.common.table.read.BufferedRecords;
 import org.apache.hudi.common.table.read.DeleteContext;
@@ -48,6 +51,7 @@ import org.apache.hudi.common.table.read.HoodieReadStats;
 import org.apache.hudi.common.table.read.TableState;
 import org.apache.hudi.common.table.read.UpdateProcessor;
 import org.apache.hudi.common.util.Option;
+import org.apache.hudi.common.util.OrderingValues;
 import org.apache.hudi.common.util.collection.ClosableIterator;
 import org.apache.hudi.common.util.collection.ExternalSpillableMap;
 import org.apache.hudi.common.util.collection.Pair;
@@ -197,6 +201,96 @@ class TestPositionBasedFileGroupRecordBuffer {
       verify(recordMap, never()).get(position);
       verify(recordMap, never()).containsKey(position);
     }
+  }
+
+  @ParameterizedTest
+  @CsvSource({"COMMIT_TIME_ORDERING,false", "EVENT_TIME_ORDERING,false", "EVENT_TIME_ORDERING,true"})
+  void testPartialUpdateAfterDeleteByPosition(RecordMergeMode mode, boolean fallback) throws IOException {
+    PositionBasedFileGroupRecordBuffer<IndexedRecord> buffer = createBuffer(mode, props(false, false), false, Option.empty());
+    buffer.processNextDataRecord(BufferedRecords.createDelete("k0", OrderingValues.getDefault()), 0L);
+    buffer.processNextDataRecord(BufferedRecords.createDelete("k1", OrderingValues.getDefault()), 1L);
+    // An intervening ordered delete cannot make the base row eligible for the partial update again.
+    buffer.processNextDataRecord(BufferedRecords.createDelete("k1", 95L), 1L);
+    HoodieDataBlock partial = dataBlock(fallback ? null : Arrays.asList(0L, 1L), record("k0", 110), record("k1", 110));
+    when(partial.containsPartialUpdates()).thenReturn(true);
+    buffer.processDataBlock(partial, Option.empty());
+    assertEquals(Collections.emptyList(), mergeWithBase(buffer, record("k0", 100), record("k1", 100)));
+  }
+
+  @ParameterizedTest
+  @CsvSource({"BITCASK,false", "BITCASK,true", "ROCKS_DB,false", "ROCKS_DB,true"})
+  void testRepeatedReinsertsSpillOneDelete(String diskMapType, boolean byPosition) throws IOException {
+    TypedProperties props = props(false, false);
+    props.setProperty(HoodieCommonConfig.SPILLABLE_DISK_MAP_TYPE.key(), diskMapType);
+    // The main buffer fits one entry. The smaller delete map spills immediately.
+    props.setProperty(HoodieMemoryConfig.MAX_MEMORY_FOR_MERGE.key(), "2");
+    HoodieReaderContext<IndexedRecord> context = spy(readerContext(tableConfig(RecordMergeMode.EVENT_TIME_ORDERING)));
+    context.setShouldMergeUseRecordPosition(byPosition);
+    CustomSerializer<BufferedRecord<IndexedRecord>> serializer = spy(context.getRecordSerializer());
+    doReturn(serializer).when(context).getRecordSerializer();
+    PositionBasedFileGroupRecordBuffer<IndexedRecord> buffer = new PositionBasedFileGroupRecordBuffer<>(
+        context, RecordMergeMode.EVENT_TIME_ORDERING, Option.empty(), "001", props, Collections.singletonList("ts"),
+        UpdateProcessor.create(new HoodieReadStats(), context, false, Option.empty(), props));
+    try {
+      Serializable key = byPosition ? 0L : "k";
+      for (long version : new long[] {90L, 80L, 70L}) {
+        buffer.processNextDataRecord(BufferedRecords.createDelete("k", OrderingValues.getDefault()), key);
+        buffer.processDataBlock(dataBlock(Collections.singletonList(0L), record("k", version)), Option.empty());
+      }
+      assertEquals(0, buffer.records.getDiskBasedMapNumEntries());
+      BufferedRecord<IndexedRecord> replacement = buffer.records.get(key);
+      assertEquals(70L, replacement.getOrderingValue());
+      Option<BatchMatcher<IndexedRecord>> matcher = buffer.batchMatcher(mock(BatchSupport.class));
+      assertTrue(matcher.get().followsDelete(replacement));
+      verify(serializer).serialize(any());
+      verify(serializer, never()).deserialize(any());
+    } finally {
+      buffer.close();
+    }
+  }
+
+  @ParameterizedTest
+  @CsvSource({"BITCASK", "ROCKS_DB"})
+  void testReinsertsAcrossSpillAndPositionFallback(String diskMapType) throws IOException {
+    TypedProperties props = props(false, false);
+    props.setProperty(HoodieCommonConfig.SPILLABLE_DISK_MAP_TYPE.key(), diskMapType);
+    // Keep the first log record in memory and spill the next one.
+    props.setProperty(HoodieMemoryConfig.MAX_MEMORY_FOR_MERGE.key(), "2");
+    PositionBasedFileGroupRecordBuffer<IndexedRecord> buffer = createBuffer(RecordMergeMode.EVENT_TIME_ORDERING, props, false, Option.empty());
+    buffer.processNextDataRecord(BufferedRecords.createDelete("k0", OrderingValues.getDefault()), 0L);
+    buffer.processDataBlock(dataBlock(Collections.singletonList(0L), record("k0", 90)), Option.empty());
+    // The smaller appliedDeletes map has spilled, but the replacement is still available to the batch reader.
+    Option<BatchMatcher<IndexedRecord>> matcher = buffer.batchMatcher(mock(BatchSupport.class));
+    assertTrue(matcher.get().followsDelete(buffer.records.get(0L)));
+
+    buffer.processNextDataRecord(BufferedRecords.createDelete("k1", OrderingValues.getDefault()), 1L);
+    buffer.processDataBlock(dataBlock(Collections.singletonList(1L), record("k1", 90)), Option.empty());
+    assertEquals(1, buffer.records.getInMemoryMapNumEntries());
+    assertEquals(1, buffer.records.getDiskBasedMapNumEntries());
+    buffer.processDataBlock(dataBlock(null, record("k2", 90)), Option.empty());
+    assertEquals(Arrays.asList("k0:90", "k1:90", "k2:100"),
+        mergeWithBase(buffer, record("k0", 100), record("k1", 100), record("k2", 100), record("k1", 101)));
+  }
+
+  @ParameterizedTest
+  @CsvSource({"false,false", "false,true", "true,false", "true,true"})
+  void testReinsertAfterUnconditionalDeleteByPosition(boolean fallback, boolean spill) throws IOException {
+    PositionBasedFileGroupRecordBuffer<IndexedRecord> buffer = createBuffer(RecordMergeMode.EVENT_TIME_ORDERING, props(false, spill), false, Option.empty());
+    buffer.processNextDataRecord(BufferedRecords.createDelete("k1", OrderingValues.getDefault()), 1L);
+    if (!spill) {
+      assertTrue(buffer.batchMatcher(mock(BatchSupport.class)).isPresent());
+    }
+    buffer.processDataBlock(dataBlock(Arrays.asList(0L, 1L), record("k0", 90), record("k1", 90)), Option.empty());
+    if (fallback) {
+      buffer.processDataBlock(dataBlock(null, record("k1", 85)), Option.empty());
+    }
+    Option<BatchMatcher<IndexedRecord>> matcher = buffer.batchMatcher(mock(BatchSupport.class));
+    assertEquals(spill, matcher.isEmpty());
+    if (!spill) {
+      assertTrue(matcher.get().followsDelete(buffer.getLogRecords().get(fallback ? "k1" : 1L)));
+      assertFalse(matcher.get().followsDelete(buffer.getLogRecords().get(fallback ? "k0" : 0L)));
+    }
+    assertEquals(Arrays.asList("k0:100", "k1:90"), mergeWithBase(buffer, record("k0", 100), record("k1", 100)));
   }
 
   /**
