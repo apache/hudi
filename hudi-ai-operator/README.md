@@ -41,6 +41,9 @@ configured the way its owner thinks it is.
 The tools live in `hudi-utilities`; each has its own `.md` runbook beside the class. The Skills are
 the interpretation layer on top: they choose the flags, read the JSON, and explain the verdict.
 
+The [operation safety tools](skills/operate/scripts/) check evidence, preview changes and print
+a runbook without executing it. Run each script with `--help` for the JSON plan fields.
+
 ## How the pieces fit
 
 The split is by question, and the questions do not overlap much:
