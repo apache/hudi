@@ -83,7 +83,8 @@ A tool prints exactly one JSON object on stdout and exits `0` for a result or `1
   exception raised by `hudi-rs` or by a bug is not shown, only its type, unless
   `LAKEHOUSE_TOOLS_DEBUG=1` is set.
 - Table properties are what the table stores: `lt.table_options()` drops the base path, the
-  options the tool opened the table with, and `$HUDI_CONF_DIR/hudi-defaults.conf`.
+  options the tool opened the table with, and `$HUDI_CONF_DIR/hudi-defaults.conf`, which the
+  tools do not read at all.
 - `--help` and `--version` are results too, with one column, `usage`. Anything a tool or a
   library prints while working goes to stderr, so stdout holds the one JSON object only.
 - A Spark `Row` in a result becomes a JSON object, as an Arrow struct does.

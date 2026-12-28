@@ -38,6 +38,7 @@ directory with no scripts to check fails too, so that a wrong path cannot pass.
 Usage: check_tool_headers.py [skills directory]; prints the problems and exits 1 if any.
 """
 
+import ast
 import hashlib
 import os
 import re
@@ -54,7 +55,27 @@ HELPER = "lakehouse_tool.py"
 # A script that can be run: a main block in either order, a top-level sys.exit, or a shebang.
 ENTRY_POINT = re.compile(r"__name__\s*==\s*['\"]__main__['\"]|['\"]__main__['\"]\s*==\s*__name__"
                          r"|^\s*sys\.exit\(|\A\ufeff?#!", re.MULTILINE)
-IMPORTS_HELPER = re.compile(r"^\s*(?:import|from)\s+lakehouse_tool\b", re.MULTILINE)
+MODULE = HELPER[:-3]
+
+
+def imports_helper(text):
+    """Whether a script imports the shared helper, in any form, or names it as a string (as
+    importlib.import_module does). A file that does not parse is judged by its text."""
+    try:
+        tree = ast.parse(text.lstrip("\ufeff"))
+    except (SyntaxError, ValueError):
+        return re.search(r"\b" + MODULE + r"\b", text) is not None
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import) and any(
+                a.name.split(".")[0] == MODULE for a in node.names):
+            return True
+        if isinstance(node, ast.ImportFrom) and (
+                (node.module or "").split(".")[0] == MODULE
+                or any(a.name == MODULE for a in node.names)):
+            return True
+        if isinstance(node, ast.Constant) and node.value == MODULE:
+            return True
+    return False
 
 
 def leading_comments(text):
@@ -142,7 +163,8 @@ def problems(skills_dir):
         if path.suffix == ".py":
             text = path.read_bytes().decode("utf-8", "replace")
             found += ["%s: %s" % (path, p) for p in header_problems(text)]
-            if IMPORTS_HELPER.search(text) and not (path.parent / HELPER).is_file():
+            beside = (path.parent / HELPER).is_file()
+            if path.name != HELPER and not beside and imports_helper(text):
                 found.append("%s: imports %s but no copy of it sits beside it" % (path, HELPER))
         elif os.access(path, os.X_OK) or path.read_bytes()[:2] == b"#!":
             found.append("%s: a runnable file under scripts/ is a .py tool with a header" % path)

@@ -114,6 +114,23 @@ class _Usage(Exception):
         self.text = text
 
 
+def _secret_values(argv):
+    """The values given to options whose name looks secret, so that an error does not echo
+    them: --password X, --password=X."""
+    values = []
+    for at, token in enumerate(argv):
+        if not (isinstance(token, str) and token.startswith("-")):
+            continue
+        name, eq, value = token.partition("=")
+        if not is_secret_key(name.lstrip("-")):
+            continue
+        if eq:
+            values.append(value)
+        elif at + 1 < len(argv) and isinstance(argv[at + 1], str):
+            values.append(argv[at + 1])
+    return [v for v in values if v]
+
+
 class Parser(argparse.ArgumentParser):
     """argparse whose errors are ``INVALID_ARGUMENT`` and whose ``--help`` (or any other text
     argparse would print, such as ``--version``) is a ``usage`` result."""
@@ -122,7 +139,14 @@ class Parser(argparse.ArgumentParser):
         kwargs.setdefault("allow_abbrev", False)
         super().__init__(**kwargs)
 
+    def parse_known_args(self, args=None, namespace=None):
+        argv = list(sys.argv[1:] if args is None else args)
+        self._secret_values = _secret_values(argv)
+        return super().parse_known_args(argv, namespace)
+
     def error(self, message):
+        for value in sorted(getattr(self, "_secret_values", ()), key=len, reverse=True):
+            message = message.replace(value, MASK)
         raise ToolError("INVALID_ARGUMENT", message, "Run %s --help for usage." % self.prog)
 
     def _print_message(self, message, file=None):
@@ -234,8 +258,9 @@ def result(columns, rows, table=None, warnings=None, gaps=None, limit=None, tota
     if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 1):
         raise ValueError("limit must be a positive integer")
     columns = [redact(c) for c in columns]
+    rows = list(rows)
     for row in rows:
-        if isinstance(row, (dict, str, bytes)) or not hasattr(row, "__iter__"):
+        if not isinstance(row, (list, tuple)):
             raise TypeError("a row is a sequence of values in column order, not %s"
                             % type(row).__name__)
     rows = [json_value(list(row)) for row in rows]
@@ -400,23 +425,26 @@ def run(command, parser, execute, argv=None, engine="python"):
 
 _SECRET_WORDS = (r"secret|password|passwd|passphrase|token|credential|access[_.\-]?key"
                  r"|session[_.\-]?key|account[_.\-]?key|api[_.\-]?key|private[_.\-]?key"
-                 r"|signature|authorization|encryption[_.\-]?key|(?<![a-z])sas\.")
+                 r"|signature|authorization|encryption[_.\-]?key|sse[_.\-]?key|(?<![a-z])sas\.")
 # Short names (a SAS signature, a password) count only as a whole key.
-_SECRET_KEY = (r"(?:[\w.\-]*(?:" + _SECRET_WORDS + r")[\w.\-]*"
+_SECRET_KEY = (r"(?:[\w.\-]{0,128}?(?:" + _SECRET_WORDS + r")[\w.\-]{0,128}"
                r"|(?<![\w.\-])(?:sig|sas|pwd)(?![\w.\-]))")
 _SECRET_KEY_RE = re.compile(_SECRET_KEY, re.IGNORECASE)
 _QUOTED = r"\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'"
 _URI_REDACTIONS = [
     # user:password@ in a URI, up to the last '@' before the path; a password may hold an
     # unescaped '/', as an AWS secret key does, but host:port/path@x is not one
-    (re.compile(r"(?i)\b([a-z][a-z0-9+.\-]*://)[^/@\s:]+:(?![0-9]+(?:[/?#\s]|$))"
-                r"\S*?@(?![^/\s]*@)"), r"\1***@"),
+    # (bounded, so that a long cell cannot make the scan quadratic)
+    (re.compile(r"(?i)\b([a-z][a-z0-9+.\-]*://)[^/@\s:]{1,256}:(?![0-9]+(?:[/?#\s]|$))"
+                r"(?:(?!://)\S){0,256}?@(?![^/@\s]*@)"), r"\1***@"),
     # a token as the user of an http(s) URI
     (re.compile(r"(?i)\b(https?://)[^/@\s:]+@"), r"\1***@"),
     # a query or fragment parameter whose name looks secret, such as sig= or X-Amz-Signature=
-    (re.compile(r"(?i)((?:^|[?&#;])(?:" + _SECRET_KEY + r")=)[^&#;\s'\"]*"), r"\1***"),
+    (re.compile(r"(?i)([?&#;](?:" + _SECRET_KEY + r")=)[^&#;\s'\"]*"), r"\1***"),
 ]
 _TEXT_REDACTIONS = _URI_REDACTIONS + [
+    # the same at the start of the text, as a pasted SAS token starts: sig=...&sv=...
+    (re.compile(r"(?i)^((?:" + _SECRET_KEY + r")=)[^&#;\s'\"]*"), r"\1***"),
     (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(-----END [A-Z ]*PRIVATE KEY-----|$)",
                 re.DOTALL), MASK),
     # an authorization value: a bearer token with a digit or punctuation, never a plain word,

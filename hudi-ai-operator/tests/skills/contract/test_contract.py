@@ -26,6 +26,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import uuid
 from pathlib import Path
@@ -380,7 +381,7 @@ class HelperTest(unittest.TestCase):
         self.assertEqual(out["rows"][0][0], struct)
 
     def test_rows_must_be_sequences(self):
-        for rows in ([{"id": 1}], ["ab"], [1]):
+        for rows in ([{"id": 1}], ["ab"], [1], [b"ab"], [{1}]):
             with self.subTest(rows=rows):
                 out, code = run_tool(lambda a, rows=rows: lt.result(["id"], rows))
                 assert_contract(out, code)
@@ -393,6 +394,33 @@ class HelperTest(unittest.TestCase):
             lt.gap("c", "apache/hudi#\u0661\u0662", "d")
         with self.assertRaises(lt.argparse.ArgumentTypeError):
             lt.instant_time("\uff12" * 14)
+
+    def test_secret_option_values_are_not_echoed_in_any_error(self):
+        parser = lt.Parser(prog="sample_tool.py")
+        parser.add_argument("--token", type=int)
+        parser.add_argument("--password", choices=["a"])
+        for argv in (["--token", "sk-live-SEKRET"], ["--password", "SEKRET"],
+                     ["--token=sk SEKRET"]):
+            with self.subTest(argv=argv):
+                out, code = run_tool(lambda a: lt.result(["x"], []), argv, parser)
+                assert_contract(out, code)
+                self.assertEqual(out["error"]["code"], "INVALID_ARGUMENT")
+                self.assertNotIn("SEKRET", json.dumps(out))
+
+    def test_rows_may_be_a_generator_and_long_cells_are_fast(self):
+        out, code = run_tool(lambda a: lt.result(["a"], ([i] for i in range(2))))
+        assert_contract(out, code)
+        self.assertEqual(out["rows"], [[0], [1]])
+        started = time.monotonic()
+        lt.result(["a"], [["s://u:" * 30000], ["s://u:" + "@a" * 30000]])
+        lt.redact("a." * 4000)
+        self.assertLess(time.monotonic() - started, 2)
+
+    def test_data_starting_like_a_secret_key_is_kept(self):
+        values = ["token_count=5", "secret_santa=yes", "signature=John Smith"]
+        out, code = run_tool(lambda a: lt.result(["x"], [[v] for v in values]))
+        assert_contract(out, code)
+        self.assertEqual([r[0] for r in out["rows"]], values)
 
     def test_secret_arguments_are_not_echoed(self):
         parser = lt.Parser(prog="sample_tool.py")
@@ -572,6 +600,15 @@ class HeaderTest(unittest.TestCase):
             self.assertIn("no copy of it", found[0])
             (scripts / headers.HELPER).write_text(self.HELPER_HEAD)
             self.assertEqual(headers.problems(root), [])
+
+    def test_helper_imports_in_any_form_are_found(self):
+        for text in ("import os, lakehouse_tool\n", "from . import lakehouse_tool\n",
+                     "try:\n    import lakehouse_tool as lt\nexcept ImportError:\n    pass\n",
+                     "importlib.import_module('lakehouse_tool')\n"):
+            with self.subTest(text=text):
+                self.assertTrue(headers.imports_helper(text))
+        self.assertFalse(headers.imports_helper('"""Unlike from lakehouse_tool import x."""\n'
+                                                "import os\n"))
 
     def test_nothing_to_check_fails(self):
         with tempfile.TemporaryDirectory() as root, contextlib.redirect_stdout(io.StringIO()):
