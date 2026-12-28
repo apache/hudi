@@ -90,11 +90,12 @@ A tool prints exactly one JSON object on stdout and exits `0` for a result or `1
 
 ## Tool header
 
-Every `.py` file under `skills/<skill>/scripts/` declares what it is in its leading comment
-block, the comment and blank lines before the first line of code or docstring. A tool declares
-its header; a module the tools import declares `# Tool helper: <what it is for>` instead. A file
-with neither, a malformed header, or a runnable file under `scripts/` that is not `.py` fails
-the build (`check_tool_headers.py`, run in CI).
+Every `.py` file under `skills/<skill>/scripts/` that can be run (it has a main block, a
+top-level `sys.exit` or a shebang) is a tool and declares one header line in its leading comment
+block, the comment and blank lines before the first line of code or docstring. A module the
+tools import may declare `# Tool helper: <what it is for>` instead, and needs no line when it
+cannot be run. A tool without a header, a malformed header, or a runnable file under `scripts/`
+that is not `.py` fails the build (`check_tool_headers.py`, run in CI).
 
 ```python
 # Tool: metadata | Formats: Hudi | Backends: python | Benefits from Spark: no

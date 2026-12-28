@@ -18,9 +18,11 @@
 
 """Fails when a tool has no header, or a wrong one, or a copy of the shared helper differs.
 
-Every ``.py`` file anywhere under ``skills/<skill>/scripts/`` declares what it is in its leading
-comment block (the comment and blank lines before the first line of code or docstring),
-with exactly one of:
+Every ``.py`` file under ``skills/<skill>/scripts/`` that can be run (it has a main block, a
+top-level ``sys.exit`` or a shebang) is a tool and declares its header in its leading comment
+block (the comment and blank lines before the first line of code or docstring). A module the
+tools import may declare itself as a helper instead, and needs no line when it cannot be run.
+The two lines:
 
     # Tool: <class> | Formats: <formats> | Backends: <back ends> | Benefits from Spark: <yes|no>
     # Tool helper: <what it is for>
@@ -49,6 +51,9 @@ HEADER = re.compile(
     r" \| Benefits from Spark: (?P<spark>yes|no)")
 HELPER_MARK = re.compile(r"# Tool helper: \S.*")
 HELPER = "lakehouse_tool.py"
+# A script that can be run: a main block in either order, a top-level sys.exit, or a shebang.
+ENTRY_POINT = re.compile(r"__name__\s*==\s*['\"]__main__['\"]|['\"]__main__['\"]\s*==\s*__name__"
+                         r"|^\s*sys\.exit\(|\A\ufeff?#!", re.MULTILINE)
 IMPORTS_HELPER = re.compile(r"^\s*(?:import|from)\s+lakehouse_tool\b", re.MULTILINE)
 
 
@@ -86,6 +91,8 @@ def parse_header(text):
 def header_problems(text):
     header = parse_header(text)
     if header is None:
+        if not ENTRY_POINT.search(text):
+            return []                       # a module the tools import
         return ["no '# Tool:' header and no '# Tool helper:' line before the first code line"]
     if "malformed" in header:
         return ["malformed header: %r" % header["malformed"]]
@@ -123,6 +130,8 @@ def tools(skills_dir):
         if path.suffix == ".py":
             text = path.read_bytes().decode("utf-8", "replace")
             header = parse_header(text)
+            if header is None and not ENTRY_POINT.search(text):
+                continue
             if not (header and header.get("helper")):
                 yield path, text
 

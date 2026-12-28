@@ -501,19 +501,23 @@ class HeaderTest(unittest.TestCase):
             self.HEAD: [],
             h("data", "Hudi, Iceberg", "python, spark", "yes"): [],
             h("data-action", "Iceberg", "spark", "yes"): [],
-            "": ["no '# Tool:' header"],
+            "": [],
+            self.MAIN: ["no '# Tool:' header"],
             "#!/usr/bin/env python3\n# Licensed\n\n" + self.HEAD: [],
             self.HELPER_HEAD: [],
             "# Tool helper:\n": ["malformed"],
             self.HEAD + self.HELPER_HEAD: ["2 header lines"],
-            "x = 1\n" + self.HEAD: ["no '# Tool:' header"],
+            "x = 1\n" + self.HEAD + self.MAIN: ["no '# Tool:' header"],
+            "x = 1\n": [],
+            "#!/usr/bin/env python3\nx = 1\n": ["no '# Tool:' header"],
+            "import sys\nsys.exit(main())\n": ["no '# Tool:' header"],
             h("data-action", "Hudi", "spark", "no"): ["benefits from Spark"],
             "# Tool: metadata | Formats: Hudi | Backends: python\n": ["malformed"],
             h("metadata", "Hudi", "python, spark", "no"): ["python only"],
             h("data", "Hudi", "python", "no"): ["benefits from Spark"],
             h("data-action", "Hudi", "python", "yes"): ["spark back end"],
             self.HEAD + self.HEAD: ["2 header lines"],
-            '"""Doc."""\n' + self.HEAD: ["no '# Tool:' header"],
+            '"""Doc."""\n' + self.HEAD + self.MAIN: ["no '# Tool:' header"],
         }
         for text, expected in cases.items():
             with self.subTest(text=text):
@@ -532,14 +536,14 @@ class HeaderTest(unittest.TestCase):
             Path(root, "b", "scripts", headers.HELPER).write_text(self.HELPER_HEAD + "two = 2\n")
             Path(root, "a", "scripts", "run.sh").write_text("#!/bin/sh\n")
             Path(root, "a", "scripts", "notes.txt").write_text("text\n")
-            Path(root, "a", "scripts", "bad.py").write_bytes(b"\xff\xfe x = 1\n")
+            Path(root, "a", "scripts", "bad.py").write_bytes(
+                b"\xff\xfe x = 1\nif __name__ == '__main__':\n    pass\n")
             found = headers.problems(root)
-        self.assertEqual(len(found), 5, found)
+        self.assertEqual(len(found), 4, found)
         self.assertIn("a/scripts/bad.py: no '# Tool:' header", found[0])
         self.assertIn("a/scripts/run.sh: a runnable file", found[1])
         self.assertIn("b/scripts/tool.py: no '# Tool:' header", found[2])
-        self.assertIn("c/scripts/tool.py: no '# Tool:' header", found[3])
-        self.assertIn("differ", found[4])
+        self.assertIn("differ", found[3])
 
     def test_tools_are_found_however_they_start(self):
         bodies = ["if __name__=='__main__':\n    pass\n",
