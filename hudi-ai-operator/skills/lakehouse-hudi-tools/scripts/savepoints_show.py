@@ -55,12 +55,15 @@ def execute(args):
         if entry.pending:
             pending += 1
             continue
-        meta = si.metadata(timeline, entry.instant) or {}
-        partitions = meta.get("partitionMetadata") or {}
-        files = sum(si.count((p or {}).get("savepointDataFile")) for p in partitions.values())
+        meta = si.metadata(timeline, entry.instant)
+        partitions = (meta or {}).get("partitionMetadata") or {}
+        files = None if meta is None else sum(
+            si.count((p or {}).get("savepointDataFile")) for p in partitions.values())
+        partition_count = si.count_in(meta, "partitionMetadata")
+        meta = meta or {}
         rows.append([entry.time, entry.completion_time, meta.get("savepointedAt"),
                      meta.get("savepointedBy") or None, meta.get("comments") or None,
-                     len(partitions), files])
+                     partition_count, files])
     warnings = ["%d savepoint(s) still inflight were left out." % pending] if pending else None
     return lt.result(COLUMNS, rows, table=lt.table_identity(table), warnings=warnings,
                      limit=args.limit)

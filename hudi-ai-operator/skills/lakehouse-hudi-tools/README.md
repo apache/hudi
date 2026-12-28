@@ -32,12 +32,17 @@ folder holds the Hudi tools and the shared pieces every tool uses, wherever it l
 
 ## Table service and recovery tools
 
-Each takes `--path` and prints the output contract below. They need `hudi>=0.8.0`, the first
-`hudi-rs` release with the timeline API they call. The list form (all but `savepoints_show.py`,
-which takes `--limit` only) takes `--state`
-(`pending`, `completed` or `all`), `--start` and `--end` (instant times; one given in seconds
-covers that whole second), `--include-archived` and `--limit`. `--instant` switches to the
-detail of one instant and cannot be combined with the list filters.
+Each takes `--path` and `--limit` and prints the output contract below. They need
+`hudi>=0.8.0`, the first `hudi-rs` release with the timeline API they call.
+
+- The five listing tools (`compaction_show.py`, `clean_show.py`, `clustering_plan_show.py`,
+  `rollbacks_show.py`, `restores_show.py`) also take `--state` (`pending`, `completed` or
+  `all`), `--start` and `--end` (instant times; one given in seconds covers that whole second)
+  and `--include-archived`. `--instant` switches to the detail of one instant and cannot be
+  combined with those filters.
+- `compaction_validate.py` takes `--instant` (required) and, like `compaction_show.py
+  --instant`, an optional `--partition`.
+- `savepoints_show.py` takes nothing more.
 
 | Script | Returns | hudi-cli command it replaces |
 |---|---|---|
@@ -50,7 +55,9 @@ detail of one instant and cannot be combined with the list filters.
 | `savepoints_show.py` | Completed savepoints. | `savepoints show` |
 
 `service_instants.py` is the module they share. A plan that `hudi-rs` cannot return, such as
-the plan of a completed compaction or of an archived instant, is reported in `gaps`.
+the plan of a completed compaction or of an archived instant, leaves its columns null with a
+`gaps` entry in a list; asked for with `--instant`, it is `CAPABILITY_NOT_AVAILABLE` naming
+the issue that tracks it.
 
 ## Output contract
 

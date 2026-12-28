@@ -151,6 +151,7 @@ class HudiTable:
 fake = types.ModuleType("hudi")
 fake.HudiTable, fake.HudiCoreError = HudiTable, HudiCoreError
 fake.HudiTableNotFoundError = HudiTableNotFoundError
+fake.HudiTimeline = Timeline
 fake.__version__ = "0.8.0"
 sys.modules["hudi"] = fake
 
@@ -671,6 +672,76 @@ class EdgeCasesTest(unittest.TestCase):
             (Instant(T1, "clean", "unknown"), None)])
         _, out = run(clean_show, "--path", path, "--include-archived")
         self.assertEqual([(r["instant"], r["state"]) for r in rows(out)], [(T1, "completed")])
+
+
+class EmptyFilesTest(unittest.TestCase):
+    def test_empty_completed_files_give_null_counts(self):
+        path = table("/t/empty", type="COPY_ON_WRITE", active=[
+            (Instant(T1, "clean", "", T1), None),
+            (Instant(T2, "rollback", "", T2), None),
+            (Instant(T3, "savepoint", "", T3), None)])
+        _, out = run(clean_show, "--path", path)
+        self.assertEqual((rows(out)[0]["partitions"], rows(out)[0]["files_deleted"]),
+                         (None, None))
+        _, out = run(rollbacks_show, "--path", path)
+        self.assertEqual((rows(out)[0]["partitions"], rows(out)[0]["files_deleted"]),
+                         (None, None))
+        _, out = run(savepoints_show, "--path", path)
+        self.assertEqual((rows(out)[0]["partitions"], rows(out)[0]["files"]), (None, None))
+
+    def test_hudi_rs_not_installed(self):
+        saved = sys.modules.pop("hudi")
+        sys.modules["hudi"] = None          # import hudi raises ImportError
+        try:
+            _, out = run(clean_show, "--path", MOR)
+        finally:
+            sys.modules["hudi"] = saved
+        self.assertEqual(out["error"]["code"], "CAPABILITY_NOT_AVAILABLE")
+        self.assertIn("hudi>=0.8.0", out["error"]["remedy"])
+
+    def test_older_hudi_rs_is_refused_before_opening(self):
+        opened = []
+        original = HudiTable.__init__
+
+        def spy(self, base_uri, options=None):
+            opened.append(base_uri)
+            original(self, base_uri, options)
+
+        saved = Timeline.get_archived_instants
+        del Timeline.get_archived_instants
+        HudiTable.__init__ = spy
+        try:
+            _, out = run(clean_show, "--path", MOR)
+        finally:
+            Timeline.get_archived_instants = saved
+            HudiTable.__init__ = original
+        self.assertEqual((out["error"]["code"], opened), ("CAPABILITY_NOT_AVAILABLE", []))
+
+
+class SelectionTest(unittest.TestCase):
+    def test_validate_uses_the_slice_just_before_the_compaction(self):
+        # an older slice kept by a savepoint comes first and must not be compared
+        group = Group("p=a", "f1", [Slice("20231231000000000", "f1_old.parquet", [".old.log.1"]),
+                                    Slice(T1, "f1_0-1-1_%s.parquet" % T1,
+                                          [".f1_%s.log.1" % T2]), Slice(T5)], T5)
+        path = validate_table("/t/three_slices", [group], compaction_plan(PLAN_OPS[0]))
+        _, out = run(compaction_validate, "--path", path, "--instant", T5)
+        self.assertEqual([(r["valid"], r["error"]) for r in rows(out)], [(True, None)])
+
+    def test_an_instant_on_both_timelines_comes_from_the_active_one(self):
+        path = table("/t/both", active=[(Instant(T2, "clean", "", T2), {"totalFilesDeleted": 2})],
+                     archived=[(Instant(T2, "clean", "", T2), {"totalFilesDeleted": 9})])
+        _, out = run(clean_show, "--path", path, "--include-archived")
+        self.assertEqual([(r["timeline"], r["files_deleted"]) for r in rows(out)],
+                         [("active", 2)])
+
+    def test_restore_without_instant_info(self):
+        # older restore metadata names the instants removed in instantsToRollback only
+        path = table("/t/old_restore", active=[(Instant(T4, "restore", "", T4), {
+            "instantsToRollback": [T3], "timeTakenInMillis": 7})])
+        _, out = run(restores_show, "--path", path)
+        self.assertEqual([(r["instant_removed"], r["action_removed"]) for r in rows(out)],
+                         [(T3, None)])
 
 
 if __name__ == "__main__":

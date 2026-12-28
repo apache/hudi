@@ -167,7 +167,22 @@ def open_table(path):
     return open_with(path, {ARCHIVED_OPTION: "true"})
 
 
+def check_hudi_rs():
+    """CAPABILITY_NOT_AVAILABLE, naming the release these tools need, when hudi-rs is missing
+    or older than that release. Checked on the classes, before a table is opened, so that an
+    older hudi-rs never sees options it does not know."""
+    try:
+        hudi = lt.hudi_module()
+    except lt.ToolError as exc:
+        raise lt.ToolError(exc.code, exc.message,
+                           "Run the tool with 'uv run', which installs it, or: pip install '%s'"
+                           % HUDI_RS_FOR_SERVICES) from None
+    for kind, names in REQUIRED_API.items():
+        require_api(getattr(hudi, kind, None), kind, names)
+
+
 def open_with(path, options):
+    check_hudi_rs()
     table = lt.open_hudi_table(path, options)
     require_api(table, "HudiTable", REQUIRED_API["HudiTable"])
     timeline = lt.hudi_call("reading the timeline", table.get_timeline)
@@ -262,6 +277,12 @@ def metadata(timeline, instant):
 def count(value):
     """Length of a list or map from the metadata; 0 when absent."""
     return len(value) if isinstance(value, (list, dict)) else 0
+
+
+def count_in(meta, key):
+    """count() of ``meta[key]``, or None when the instant's file was empty (``meta`` None): an
+    unknown count is null, never zero."""
+    return None if meta is None else count(meta.get(key))
 
 
 def is_mor(table):

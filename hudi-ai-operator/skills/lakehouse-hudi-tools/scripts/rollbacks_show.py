@@ -78,11 +78,13 @@ def list_rows(timeline, args):
             rows.append([entry.time, entry.state, None, entry.timeline, _planned_instant(plan),
                          None, None, None])
             continue
-        meta = si.metadata(timeline, entry.instant) or {}
+        meta = si.metadata(timeline, entry.instant)
+        partitions = si.count_in(meta, "partitionMetadata")
+        meta = meta or {}
         for rolled_back in meta.get("commitsRollback") or [None]:
             rows.append([entry.time, entry.state, entry.completion_time, entry.timeline,
                          rolled_back, meta.get("totalFilesDeleted"),
-                         meta.get("timeTakenInMillis"), si.count(meta.get("partitionMetadata"))])
+                         meta.get("timeTakenInMillis"), partitions])
     return rows, list(gaps.values())
 
 

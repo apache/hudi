@@ -89,11 +89,12 @@ def list_rows(timeline, args):
                          plan.get("lastCompletedCommitTimestamp"), len(files), None,
                          sum(files.values()), None])
             continue
+        partitions = si.count_in(meta, "partitionMetadata")
         meta = meta or {}
         rows.append([entry.time, entry.state, entry.completion_time, entry.timeline,
                      meta.get("earliestCommitToRetain") or None,
                      meta.get("lastCompletedCommitTimestamp") or None,
-                     si.count(meta.get("partitionMetadata")), meta.get("totalFilesDeleted"),
+                     partitions, meta.get("totalFilesDeleted"),
                      None, meta.get("timeTakenInMillis")])
     return rows, list(gaps.values())
 
