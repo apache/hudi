@@ -27,6 +27,7 @@ import java.math.{BigDecimal => JBigDecimal}
 import java.sql.{Date, Timestamp}
 
 import scala.collection.JavaConverters._
+import scala.util.{Failure, Success, Try}
 
 /**
  * Direct unit tests for [[HoodieProcedureFilterUtils]] which evaluates SQL filter
@@ -188,29 +189,75 @@ class TestHoodieProcedureFilterUtils extends HoodieSparkProcedureTestBase {
     }
   }
 
+  private def hasArithmeticCause(t: Throwable): Boolean =
+    Iterator.iterate(t)(_.getCause).takeWhile(_ != null).exists(_.isInstanceOf[ArithmeticException])
+
+  private def assertMatchesSpark(rows: Seq[Row], filter: String, schema: StructType): Unit = {
+    assertResult(Right(()))(validate(filter, schema))
+    val df = spark.createDataFrame(rows.asJava, schema)
+    val sparkResult = Try(df.filter(filter).collect().toSeq)
+    val hudiResult = Try(keep(rows, filter, schema))
+    (sparkResult, hudiResult) match {
+      case (Success(expected), Success(actual)) =>
+        assertResult(expected)(actual)
+      case (Failure(se), Failure(he)) =>
+        assert(hasArithmeticCause(se) && he.isInstanceOf[ArithmeticException],
+          s"Expected matching ArithmeticException, got Spark=$se, Hudi=$he")
+      case (s, h) =>
+        fail(s"Spark and Hudi diverged: Spark=$s, Hudi=$h")
+    }
+  }
+
   test("evaluateFilter follows ANSI mode when a decimal widening overflows") {
     val schema = schemaOf("big" -> DecimalType(38, 0), "frac" -> DecimalType(38, 18))
-    val rows = Seq(Row(new JBigDecimal("1" + "0" * 30), new JBigDecimal("1.5")))
-    // On Spark 3 the widening picks DECIMAL(38,18), and the precision-38 clamp leaves it 20
-    // integral digits, too few for this 31-digit value, so the cast overflows and the ANSI mode
-    // decides what happens. Spark 4 casts the fractional operand down instead, planning the same
-    // filter as `big > cast(frac as decimal(38,0))`, so nothing overflows and the row survives in
-    // either mode.
+    val overflowRows = Seq(Row(new JBigDecimal("1" + "0" * 30), new JBigDecimal("1.5")))
+    val roundingRows = Seq(Row(new JBigDecimal("2"), new JBigDecimal("1.5")))
+    // On Spark 3 the widening picks DECIMAL(38,18), leaving 20 integral digits, so the 31-digit
+    // value overflows and the ANSI mode decides what happens. On Spark 4 the default
+    // retainFractionDigitsOnTruncate=false casts frac down to DECIMAL(38,0) instead (no overflow,
+    // and 1.5 rounds to 2), while retainFractionDigitsOnTruncate=true restores the DECIMAL(38,18)
+    // widening and its overflow/no-rounding behavior.
     if (!HoodieSparkUtils.gteqSpark4_0) {
       withSQLConf("spark.sql.ansi.enabled" -> "false") {
         // The cast yields null and the row drops.
-        assertResult(Seq.empty)(keep(rows, "big > frac", schema))
+        assertResult(Seq.empty)(keep(overflowRows, "big > frac", schema))
+        assertMatchesSpark(overflowRows, "big > frac", schema)
+        assertResult(Seq.empty)(keep(roundingRows, "big = frac", schema))
+        assertMatchesSpark(roundingRows, "big = frac", schema)
       }
       withSQLConf("spark.sql.ansi.enabled" -> "true") {
         intercept[ArithmeticException] {
-          keep(rows, "big > frac", schema)
+          keep(overflowRows, "big > frac", schema)
         }
+        assertMatchesSpark(overflowRows, "big > frac", schema)
+        assertResult(Seq.empty)(keep(roundingRows, "big = frac", schema))
+        assertMatchesSpark(roundingRows, "big = frac", schema)
       }
     } else {
       for (ansi <- Seq("false", "true")) {
-        withSQLConf("spark.sql.ansi.enabled" -> ansi) {
-          assertResult(rows)(keep(rows, "big > frac", schema))
-          assertResult(Right(()))(validate("big > frac", schema))
+        withSQLConf("spark.sql.ansi.enabled" -> ansi,
+          "spark.sql.legacy.decimal.retainFractionDigitsOnTruncate" -> "false") {
+          withClue(s"ansi=$ansi, retainFraction=false: ") {
+            assertResult(overflowRows)(keep(overflowRows, "big > frac", schema))
+            assertMatchesSpark(overflowRows, "big > frac", schema)
+            assertResult(roundingRows)(keep(roundingRows, "big = frac", schema))
+            assertMatchesSpark(roundingRows, "big = frac", schema)
+          }
+        }
+        withSQLConf("spark.sql.ansi.enabled" -> ansi,
+          "spark.sql.legacy.decimal.retainFractionDigitsOnTruncate" -> "true") {
+          withClue(s"ansi=$ansi, retainFraction=true: ") {
+            if (ansi == "false") {
+              assertResult(Seq.empty)(keep(overflowRows, "big > frac", schema))
+            } else {
+              intercept[ArithmeticException] {
+                keep(overflowRows, "big > frac", schema)
+              }
+            }
+            assertMatchesSpark(overflowRows, "big > frac", schema)
+            assertResult(Seq.empty)(keep(roundingRows, "big = frac", schema))
+            assertMatchesSpark(roundingRows, "big = frac", schema)
+          }
         }
       }
     }
@@ -289,23 +336,77 @@ class TestHoodieProcedureFilterUtils extends HoodieSparkProcedureTestBase {
       Row(new JBigDecimal("0.0000001"), 1, 0.5f),
       Row(new JBigDecimal("-2.5"), 2, 0.25f))
     val filters = Seq(
-      "dec + 1 > 0", "1 + dec > 0", "dec * 1 > 0", "1L * dec > 0",
+      "dec + 1 > 0", "1 + dec > 0", "dec - 1 > 0", "1 - dec > 0",
+      "dec * 1 > 0", "1L * dec > 0",
       "dec + i > 0", "i * dec > 0", "dec / 2 > 0", "2 / dec > 0",
+      "dec % 2 > 0", "dec div 2 >= 0", "2 div dec > 0",
       "dec + 0.5f > 0", "0.5f + dec > 0", "dec * f > 0", "f / dec > 0",
       "dec + 0.5d > 0", "0.5d / dec > 0",
       "dec / null > 0", "null / dec > 0", "dec + null > 0", "null * dec > 0",
-      // DECIMAL(38,18) * DECIMAL(2,1) gives a scale-16 product that still holds 0.0000001, which
-      // widening both operands to DECIMAL(38,18) first would round away to zero.
+      // DECIMAL(38,18) * DECIMAL(2,1) gives a scale-16 product when allowPrecisionLoss=true
+      // (still holding 0.0000001, which widening both operands to DECIMAL(38,18) first would round
+      // away to zero) and scale-19 when allowPrecisionLoss=false.
       "dec * 1.0 > 0.0")
-    for (ansi <- Seq("false", "true"); minimumPrecision <- Seq("false", "true")) {
+    for (ansi <- Seq("false", "true"); minimumPrecision <- Seq("false", "true");
+         allowPrecisionLoss <- Seq("false", "true")) {
       withSQLConf("spark.sql.ansi.enabled" -> ansi,
-        "spark.sql.legacy.literal.pickMinimumPrecision" -> minimumPrecision) {
+        "spark.sql.legacy.literal.pickMinimumPrecision" -> minimumPrecision,
+        "spark.sql.decimalOperations.allowPrecisionLoss" -> allowPrecisionLoss) {
         val df = spark.createDataFrame(rows.asJava, schema)
         filters.foreach { filter =>
-          withClue(s"filter=$filter, ansi=$ansi, minimumPrecision=$minimumPrecision: ") {
+          withClue(s"filter=$filter, ansi=$ansi, minimumPrecision=$minimumPrecision, allowPrecisionLoss=$allowPrecisionLoss: ") {
             assertResult(Right(()))(validate(filter, schema))
             assertResult(df.filter(filter).collect().toSeq)(keep(rows, filter, schema))
           }
+        }
+      }
+    }
+  }
+
+  test("evaluateFilter follows allowPrecisionLoss on decimal precision and overflow") {
+    val schema = schemaOf("dec" -> DecimalType(38, 18), "i" -> IntegerType)
+    // With allowPrecisionLoss=false, retaining fractional digits keeps 1e-17 under
+    // DECIMAL(38,18) * DECIMAL(2,1) -> DECIMAL(38,19), while allowPrecisionLoss=true rounds it to
+    // zero at DECIMAL(38,16).
+    val tinyRows = Seq(Row(new JBigDecimal("0.00000000000000001"), 2))
+    for (ansi <- Seq("false", "true")) {
+      withSQLConf("spark.sql.ansi.enabled" -> ansi,
+        "spark.sql.decimalOperations.allowPrecisionLoss" -> "true") {
+        assertResult(Seq.empty)(keep(tinyRows, "dec * 1.0 > 0.0", schema))
+        assertMatchesSpark(tinyRows, "dec * 1.0 > 0.0", schema)
+      }
+      withSQLConf("spark.sql.ansi.enabled" -> ansi,
+        "spark.sql.decimalOperations.allowPrecisionLoss" -> "false") {
+        assertResult(tinyRows)(keep(tinyRows, "dec * 1.0 > 0.0", schema))
+        assertMatchesSpark(tinyRows, "dec * 1.0 > 0.0", schema)
+      }
+    }
+
+    // Conversely, keeping fractional scale shrinks integral digits when allowPrecisionLoss=false,
+    // so values that fit under allowPrecisionLoss=true overflow and follow ANSI mode.
+    val overflowCases = Seq(
+      ("dec * 1.0 > 0.0", Seq(Row(new JBigDecimal("10000000000000000000"), 2))),
+      ("dec / i > 0", Seq(Row(new JBigDecimal("10000000000000000000"), 2))),
+      ("dec + 1 > 0", Seq(Row(new JBigDecimal("99999999999999999999"), 2))))
+    for ((filter, rows) <- overflowCases; ansi <- Seq("false", "true")) {
+      withSQLConf("spark.sql.ansi.enabled" -> ansi,
+        "spark.sql.decimalOperations.allowPrecisionLoss" -> "true") {
+        withClue(s"filter=$filter, ansi=$ansi, allowPrecisionLoss=true: ") {
+          assertResult(rows)(keep(rows, filter, schema))
+          assertMatchesSpark(rows, filter, schema)
+        }
+      }
+      withSQLConf("spark.sql.ansi.enabled" -> ansi,
+        "spark.sql.decimalOperations.allowPrecisionLoss" -> "false") {
+        withClue(s"filter=$filter, ansi=$ansi, allowPrecisionLoss=false: ") {
+          if (ansi == "false") {
+            assertResult(Seq.empty)(keep(rows, filter, schema))
+          } else {
+            intercept[ArithmeticException] {
+              keep(rows, filter, schema)
+            }
+          }
+          assertMatchesSpark(rows, filter, schema)
         }
       }
     }
