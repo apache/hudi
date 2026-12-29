@@ -469,8 +469,9 @@ Off by default. Fires only when user asks or when workload signals strongly sugg
 ```
 hoodie.clustering.async.enabled=true
 hoodie.clustering.async.max.commits=5
-hoodie.clustering.plan.strategy.small.file.limit=300MB
-hoodie.clustering.plan.strategy.target.file.max.bytes=1GB
+# Sizes are in bytes: 300 MB and 1 GB
+hoodie.clustering.plan.strategy.small.file.limit=314572800
+hoodie.clustering.plan.strategy.target.file.max.bytes=1073741824
 hoodie.table.services.incremental.enabled=true  # 1.2.0 win
 ```
 
