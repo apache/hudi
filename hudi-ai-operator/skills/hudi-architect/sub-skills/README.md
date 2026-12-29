@@ -26,6 +26,8 @@ new-table design, run them in the order below.
 | 1 | What must the table do? | [requirements-intake](requirements-intake.md) |
 | 2 | What identifies a record, and which version wins? | [key-design](key-design.md) |
 | 3 | How should the table be partitioned? | [partition-design](partition-design.md) |
+| 4 | Who writes to it, and does it need a lock? | [concurrency-design](concurrency-design.md) |
+| 5 | Which catalog lists it, and under which names? | [catalog-design](catalog-design.md) |
 
 ## Scope
 
@@ -38,9 +40,17 @@ These cover **new Hudi tables written with Spark**, including Hudi Streamer.
 
 ## Run the tools
 
-Set `$architect_dir` and `$optimizer_dir` to the absolute paths of the installed
-`hudi-architect` and `hudi-optimizer` skills. Keep the caller's working directory and pass each
-input as one argument. Match each value in a row to `columns` by position and report `notes`.
+Set these to the absolute paths of the installed skills:
+
+| Variable | Skill |
+| --- | --- |
+| `$architect_dir` | `hudi-architect` |
+| `$optimizer_dir` | `hudi-optimizer` |
+| `$config_dir` | `hudi-config-consultant` |
+| `$hudi_tools_dir` | `lakehouse-hudi-tools` |
+
+Keep the caller's working directory and pass each input as one argument. Match each value in a row
+to `columns` by position and report `notes` and `warnings`.
 
 If a tool is missing or returns an `error`, give its `code` and `remedy`. Leave the decision that
 depends on it open. Do not estimate a result the tool did not return.

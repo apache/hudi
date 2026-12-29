@@ -30,6 +30,8 @@ SKILLS = Path(__file__).resolve().parents[3] / "skills"
 INSTRUCTIONS = SKILLS / "hudi-architect" / "sub-skills"
 TOOLS = Path(os.environ.get("HUDI_TEST_SKILLS", SKILLS)).resolve()
 SCHEMA = TOOLS / "hudi-architect" / "references" / "requirements.schema.json"
+# Sub-skills that end with an example of what they add to design.json.
+FRAGMENTS = ("key-design.md", "concurrency-design.md", "catalog-design.md")
 MIB = 1024**2
 TIB = 1024**4
 
@@ -62,7 +64,7 @@ class TestDocuments(unittest.TestCase):
         self.assertCountEqual(listed, [p.stem for p in INSTRUCTIONS.glob("*.md") if p.name != "README.md"])
 
     def test_json_examples_parse(self):
-        for name in ("README.md", "requirements-intake.md", "key-design.md"):
+        for name in ("README.md", "requirements-intake.md", *FRAGMENTS):
             with self.subTest(source=name):
                 self.assertTrue(json_blocks(name))
 
@@ -74,7 +76,10 @@ class TestTools(unittest.TestCase):
         self.caller = Path(directory.name)
 
     def execute(self, args):
-        done = subprocess.run([sys.executable, "-B", *map(str, args)], cwd=self.caller,
+        # Keep the user's catalog and cloud configuration out of the lookups.
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("AWS_", "HIVE_", "HADOOP_"))}
+        env.update(HOME=str(self.caller), AWS_EC2_METADATA_DISABLED="true")
+        done = subprocess.run([sys.executable, "-B", *map(str, args)], cwd=self.caller, env=env,
                               capture_output=True, text=True, check=False)
         data = json.loads(done.stdout)
         self.assertEqual(done.returncode, 0, data)
@@ -86,8 +91,9 @@ class TestTools(unittest.TestCase):
         (line,) = [s for s in lines if s.startswith("python3 ") and f"/{tool}.py" in s
                    and set(re.findall(r"--[\w-]+", s)) == set(options)]
         for name in inputs:
-            self.assertIn(f'"${name}"', line)
-        paths = {"architect_dir": TOOLS / "hudi-architect", "optimizer_dir": TOOLS / "hudi-optimizer"}
+            self.assertRegex(line, rf'"[^" ]*\${name}\b[^" ]*"')
+        paths = {"architect_dir": TOOLS / "hudi-architect", "optimizer_dir": TOOLS / "hudi-optimizer",
+                 "config_dir": TOOLS / "hudi-config-consultant", "hudi_tools_dir": TOOLS / "lakehouse-hudi-tools"}
         return self.execute([Template(word).substitute(paths, **inputs) for word in shlex.split(line)[1:]])
 
     @staticmethod
@@ -101,8 +107,11 @@ class TestTools(unittest.TestCase):
         (facts,) = json_blocks("requirements-intake.md")
         (self.caller / "requirements.json").write_text(json.dumps(facts), encoding="utf-8")
         (skeleton,) = json_blocks("README.md")
-        (keys,) = json_blocks("key-design.md")
-        for design in (skeleton, {"decisions": ["Key by order_id."], **keys}):
+        fragments = [json_blocks(name)[0] for name in FRAGMENTS]
+        # A complete design merges the fragments, so they must not contradict each other.
+        merged = {"writer": {k: v for part in fragments for k, v in part["bundle"]["writer"].items()}}
+        self.assertEqual(len(merged["writer"]), sum(len(part["bundle"]["writer"]) for part in fragments))
+        for design in (skeleton, {"decisions": ["Key by order_id."], "bundle": merged}):
             with self.subTest(design=design):
                 (self.caller / "design.json").write_text(json.dumps(design), encoding="utf-8")
                 row = self.row(self.execute([TOOLS / "hudi-architect/scripts/design_render.py",
@@ -154,6 +163,25 @@ class TestTools(unittest.TestCase):
                 row = self.row(self.invoke("partition-design", "partition_estimate", options,
                                            cardinality=cardinality, buckets=buckets, bytes=size))
                 self.assertEqual((row["partitionCount"], row["overPartitioned"]), (count, too_fine))
+
+    @requires("hudi-config-consultant", "scripts/config_lookup.py", "config-catalog.json")
+    def test_documented_settings_exist(self):
+        """Look up every key the two sub-skills put in a bundle or tell the agent to set."""
+        keys = set()
+        for name in FRAGMENTS[1:]:
+            keys.update(re.findall(r"\bhoodie(?:\.[a-z0-9_]+)+", (INSTRUCTIONS / name).read_text(encoding="utf-8")))
+        for key in sorted(keys):
+            with self.subTest(key=key):
+                row = self.row(self.invoke("concurrency-design", "config_lookup", ["--engine", "--key"], key=key))
+                self.assertEqual(row["key"], key)
+
+    @requires("lakehouse-hudi-tools", "scripts/catalog_lookup.py")
+    def test_catalog_lookup_without_a_catalog(self):
+        """With no catalog configured the name must stay unknown, not look free."""
+        data = self.invoke("catalog-design", "catalog_lookup", ["--table"], database="sales", table="orders")
+        found = {row[data["columns"].index("status")] for row in data["rows"]}
+        self.assertTrue(found)
+        self.assertLessEqual(found, {"not_configured", "client_missing", "unreachable"})
 
 
 if __name__ == "__main__":
