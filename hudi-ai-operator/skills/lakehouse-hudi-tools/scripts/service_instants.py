@@ -280,9 +280,10 @@ def completed_metadata(timeline, entry, what):
     meta = metadata(timeline, entry.instant)
     if meta is None:
         raise lt.ToolError("TABLE_NOT_READABLE",
-                           "Completed %s %s has no metadata on the %s timeline: its file is "
-                           "empty." % (what, entry.time, entry.timeline),
-                           "Check the instant's timeline file; hudi-cli reads the same file.")
+                           "Completed %s %s has no readable metadata on the %s timeline."
+                           % (what, entry.time, entry.timeline),
+                           "Its record is empty or not a JSON object, so its detail is unknown; "
+                           "hudi-cli reads the same record.")
     return meta
 
 

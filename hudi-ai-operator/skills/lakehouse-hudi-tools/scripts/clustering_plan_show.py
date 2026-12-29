@@ -126,6 +126,9 @@ def plan_rows(timeline, args):
 
     entry = si.find(timeline, ACTIONS, args.instant, accept, what="clustering")
     plan, _, missing = found[entry.time]
+    if plan is None and missing is None:
+        # a completed replace commit without metadata: clustering or insert overwrite
+        si.completed_metadata(timeline, entry, entry.action)
     if plan is None:
         raise lt.ToolError(
             "CAPABILITY_NOT_AVAILABLE",

@@ -27,7 +27,6 @@ import json
 import sys
 import types
 import unittest
-from unittest import mock
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -156,16 +155,21 @@ fake.HudiTimeline = Timeline
 fake.__version__ = "0.8.0"
 
 # The fake stands in for hudi-rs only while this module's tests run, so that other test modules
-# in the same run see the real package (the tools import hudi when they open a table).
-_HUDI = mock.patch.dict(sys.modules, {"hudi": fake})
+# in the same run see the real package (the tools import hudi when they open a table). Only the
+# hudi entry of sys.modules is swapped and put back.
+_SAVED = {}
 
 
 def setUpModule():
-    _HUDI.start()
+    _SAVED["hudi"] = sys.modules.get("hudi")
+    sys.modules["hudi"] = fake
 
 
 def tearDownModule():
-    _HUDI.stop()
+    if _SAVED.get("hudi") is None:
+        sys.modules.pop("hudi", None)
+    else:
+        sys.modules["hudi"] = _SAVED["hudi"]
 
 
 import clean_show  # noqa: E402
@@ -749,6 +753,17 @@ class EmptyFilesTest(unittest.TestCase):
         _, out = run(clustering_plan_show, "--path", path)
         self.assertEqual(out["rows"], [])
         self.assertIn("1 replace commit", out["warnings"][0])
+        # asked for directly, they are unknown, not absent
+        for tool, instant in ((clustering_plan_show, T1), (compaction_show, T3)):
+            code, out = run(tool, "--path", path, "--instant", instant)
+            self.assertEqual((code, out["error"]["code"]), (1, "TABLE_NOT_READABLE"),
+                             tool.COMMAND)
+        _, out = run(compaction_show, "--path", path, "--instant", T4)
+        self.assertEqual(out["error"]["code"], "INSTANT_NOT_FOUND")
+        archived = table("/t/empty_archived", archived=[
+            (Instant(T1, "replacecommit", "", T1), None)])
+        _, out = run(clustering_plan_show, "--path", archived, "--instant", T1)
+        self.assertEqual(out["error"]["code"], "TABLE_NOT_READABLE")
 
 
 class SelectionTest(unittest.TestCase):

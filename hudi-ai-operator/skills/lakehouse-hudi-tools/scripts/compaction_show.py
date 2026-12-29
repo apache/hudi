@@ -89,14 +89,20 @@ def list_rows(table, timeline, args):
         rows.append([entry.time, entry.state, entry.completion_time, entry.timeline,
                      si.count(plan.get("operations")) if plan else None,
                      (plan.get("extraMetadata") or None) if plan else None])
-    warnings = ["%d completed commit(s) with an empty timeline file were left out: they may be "
+    warnings = ["%d completed commit(s) without readable metadata were left out: they may be "
                 "compactions." % unknown] if unknown else None
     return rows, list(gaps.values()), warnings
 
 
 def plan_rows(timeline, args):
-    entry = si.find(timeline, ACTIONS, args.instant, lambda e: is_compaction(timeline, e),
-                    what="compaction")
+    def accept(entry):
+        # a completed commit without metadata may be a compaction: unknown, not absent
+        return is_compaction(timeline, entry) or (
+            not entry.pending and si.metadata(timeline, entry.instant) is None)
+
+    entry = si.find(timeline, ACTIONS, args.instant, accept, what="compaction")
+    if not is_compaction(timeline, entry):
+        si.completed_metadata(timeline, entry, entry.action)
     plan, missing = plan_of(timeline, entry)
     if plan is None:
         raise lt.ToolError(
