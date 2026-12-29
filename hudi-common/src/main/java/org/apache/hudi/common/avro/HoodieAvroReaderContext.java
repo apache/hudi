@@ -59,8 +59,10 @@ import org.apache.avro.Schema;
 import org.apache.avro.generic.GenericData;
 import org.apache.avro.generic.GenericRecord;
 import org.apache.avro.generic.IndexedRecord;
+import org.apache.parquet.hadoop.ParquetInputFormat;
 
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -74,6 +76,8 @@ import static org.apache.hudi.common.util.ValidationUtils.checkState;
  * This implementation does not rely on a specific engine and can be used in any JVM environment as a result.
  */
 public class HoodieAvroReaderContext extends HoodieReaderContext<IndexedRecord> {
+  private static final List<String> PARQUET_FILTER_KEYS = Arrays.asList(ParquetInputFormat.FILTER_PREDICATE, ParquetInputFormat.UNBOUND_RECORD_FILTER);
+
   private final Map<StoragePath, HoodieAvroFileReader> reusableFileReaders;
   private final boolean isMultiFormat;
 
@@ -205,6 +209,12 @@ public class HoodieAvroReaderContext extends HoodieReaderContext<IndexedRecord> 
     });
 
     return getFileRecordIterator(reader, filePath, isLogFile, dataSchema, requiredSchema);
+  }
+
+  @Override
+  public boolean returnsAllRowsInFileOrder() {
+    // The Parquet reader applies a filter set in the configuration
+    return keyFilterOpt.isEmpty() && PARQUET_FILTER_KEYS.stream().noneMatch(key -> getStorageConfiguration().getString(key).isPresent());
   }
 
   @Override

@@ -72,6 +72,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.UnaryOperator;
 import java.util.stream.Stream;
 
@@ -267,12 +268,14 @@ public final class HoodieFileGroupReader<T> implements HoodieRecordReader<T> {
     }
     if (filtersDeletedRows) {
       ValidationUtils.checkArgument(deletionVectorSupport != null, "Reading a deletion vector needs the deletion vector support of the table format");
-      // A reader without a row index can skip row groups by their statistics, so it cannot tell the position of a row
-      ValidationUtils.checkArgument(readerContext.getRecordContext().supportsParquetRowIndex() && inputSplit.isParquetBaseFile(),
-          "The rows a deletion vector deletes are skipped by their Parquet row index, which this reader or base file does not have");
+      // A reader without a row index tells the position of a row only if it skips no row, such as by row group statistics
+      ValidationUtils.checkArgument(inputSplit.isParquetBaseFile() && (readerContext.getRecordContext().supportsParquetRowIndex()
+              || (readerContext.returnsAllRowsInFileOrder() && inputSplit.getStart() == 0)),
+          () -> "The rows a deletion vector deletes are skipped by their Parquet row index, or by their order if the reader returns every row of"
+              + " the whole Parquet base file, and this reader does neither for " + inputSplit.getBaseFileOption().get().getPath());
     }
     this.deletionVectorSupport = deletionVectorSupport;
-    readerContext.setFiltersDeletedRowsByRowIndex(filtersDeletedRows);
+    readerContext.setFiltersDeletedRowsByRowIndex(filtersDeletedRows && readerContext.getRecordContext().supportsParquetRowIndex());
     readerContext.setSchemaHandler(readerContext.getRecordContext().supportsParquetRowIndex()
         ? new ParquetRowIndexBasedSchemaHandler<>(readerContext, dataSchema, requestedSchema, internalSchemaOpt, props, tableState)
         : new FileGroupReaderSchemaHandler<>(readerContext, dataSchema, requestedSchema, internalSchemaOpt, props, tableState));
@@ -388,14 +391,28 @@ public final class HoodieFileGroupReader<T> implements HoodieRecordReader<T> {
   }
 
   /**
-   * Skips the records of the base file whose Parquet row index the deletion vector of the base file deletes. The rows
-   * are skipped before the base file records merge with the log records, so a log record of a deleted row reads as an
+   * Skips the records of the base file whose position the deletion vector of the base file deletes: their Parquet row
+   * index, or their ordinal for a reader without one, which then returns every row of the file in order. The rows are
+   * skipped before the base file records merge with the log records, so a log record of a deleted row reads as an
    * insert: the deletion vector deletes the row as the base file wrote it, before any update in the log files.
    */
   private ClosableIterator<T> skipDeletedRows(ClosableIterator<T> baseFileRecords, DeletedPositions deletedPositions) {
     HoodieSchema requiredSchema = readerContext.getSchemaHandler().getRequiredSchema();
-    return new CloseableFilterIterator<>(baseFileRecords, record -> !deletedPositions.isDeleted(readerContext.getRecordContext()
-        .extractRecordPosition(record, requiredSchema, PositionBasedFileGroupRecordBuffer.ROW_INDEX_TEMPORARY_COLUMN_NAME, -1L)));
+    boolean hasRowIndex = readerContext.isFiltersDeletedRowsByRowIndex();
+    AtomicLong ordinal = new AtomicLong();
+    return new CloseableFilterIterator<>(baseFileRecords, record -> {
+      long position = hasRowIndex ? readerContext.getRecordContext()
+          .extractRecordPosition(record, requiredSchema, PositionBasedFileGroupRecordBuffer.ROW_INDEX_TEMPORARY_COLUMN_NAME, -1L)
+          : ordinal.getAndIncrement();
+      boolean deleted = deletedPositions.isDeleted(position);
+      if (deleted) {
+        if (recordBuffer != null) {
+          recordBuffer.onSkippedBaseRecord();
+        }
+        fileGroupUpdateCallback.ifPresent(BaseFileUpdateCallback::onDeletedByDeletionVector);
+      }
+      return !deleted;
+    });
   }
 
   private ClosableIterator<T> makeBootstrapBaseFileIterator(HoodieBaseFile baseFile) throws IOException {

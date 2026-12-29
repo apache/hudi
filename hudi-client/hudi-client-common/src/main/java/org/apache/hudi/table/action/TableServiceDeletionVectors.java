@@ -42,9 +42,10 @@ import java.util.Map;
 import java.util.function.BooleanSupplier;
 
 /**
- * Resolves the deletion vectors of the base files a table service rewrites, or a metadata table index is initialized
- * from, as of the completed instant that completed last, so the rows they delete are not written to the new base files
- * or the index, and validates the commit of a table service with the table format before it completes.
+ * Resolves the deletion vectors of the base files a table service rewrites, a metadata table index is initialized from,
+ * or a write reads the existing records of, as of the completed instant that completed last. The rows they delete are
+ * then not written to the new base files or the index, nor taken for existing records. Also validates the commit of a
+ * table service with the table format before it completes.
  */
 public final class TableServiceDeletionVectors {
 

@@ -324,6 +324,11 @@ public class PositionBasedFileGroupRecordBuffer<T> extends KeyBasedFileGroupReco
     return bufferedPositions;
   }
 
+  @Override
+  public void onSkippedBaseRecord() {
+    nextRecordPosition++;
+  }
+
   private boolean doHasNextFallbackBaseRecord(T baseRecord) throws IOException {
     if (needToDoHybridStrategy) {
       //see if there is a delete block with record positions

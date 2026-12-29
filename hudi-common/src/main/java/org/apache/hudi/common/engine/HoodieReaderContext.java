@@ -311,6 +311,15 @@ public abstract class HoodieReaderContext<T> {
   }
 
   /**
+   * Returns whether {@link #getFileRecordIterator} returns every row of a Parquet base file read from its start, in the
+   * order of the file, so that the ordinal of a row is its position. False for a reader that can skip rows, as by
+   * pushing a filter down to the file.
+   */
+  public boolean returnsAllRowsInFileOrder() {
+    return false;
+  }
+
+  /**
    * Get the {@link InstantRange} filter.
    */
   public Option<InstantRange> getInstantRange() {

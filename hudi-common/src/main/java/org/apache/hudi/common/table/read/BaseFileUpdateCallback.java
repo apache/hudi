@@ -57,6 +57,13 @@ public interface BaseFileUpdateCallback<T> {
   }
 
   /**
+   * Callback method to count a record of the base file that its deletion vector deletes. The record is skipped before
+   * the merge with the log files, so it is neither returned nor reported through {@link #onDelete}.
+   */
+  default void onDeletedByDeletionVector() {
+  }
+
+  /**
    * Used for write failure retraction.
    */
   void onFailure(String recordKey);
