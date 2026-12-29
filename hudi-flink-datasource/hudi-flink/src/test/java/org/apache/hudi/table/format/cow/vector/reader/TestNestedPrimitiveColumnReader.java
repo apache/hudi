@@ -103,6 +103,11 @@ class TestNestedPrimitiveColumnReader {
     // This batch spans two pages and leaves a null leaf as the next lookahead.
     assertBatch(reader, type, 3, new int[4], new int[] {2, 1, 2, 1}, high - 1, null, low + 1);
     assertBatch(reader, type, 2, new int[2], new int[] {1, 2}, null, high);
+
+    // With four rows per batch, the first batch switches from dictionary to plain at row four.
+    NestedPrimitiveColumnReader mixedReader = reader(type, false, dictionary, first, second, third);
+    assertBatch(mixedReader, type, 4, new int[5], new int[] {2, 0, 2, 2, 1}, high, null, low, high - 1);
+    assertBatch(mixedReader, type, 4, new int[4], new int[] {1, 2, 1, 2}, null, low + 1, null, high);
   }
 
   @ParameterizedTest
