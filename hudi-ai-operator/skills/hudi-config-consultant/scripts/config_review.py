@@ -275,37 +275,49 @@ def check_key_generator(settings):
         yield ["CONTRADICTION", "writer", WRITER_KEYGEN, related, "Key generator classes differ."]
 
 
+def check_meta_fields(settings):
+    """BaseHoodieWriteClient.validateAgainstTableProperties compares resolved modes."""
+    def resolve(props):
+        mode = props.get(META_FIELDS_MODE, "")
+        if mode != "":
+            return META_FIELDS_MODE, None if mode is None else str(mode).strip().upper()
+        populate = props.get(POPULATE_META_FIELDS, "true")
+        if populate is None:  # Conflicting aliases.
+            return POPULATE_META_FIELDS, None
+        return POPULATE_META_FIELDS, "ALL" if str(populate).lower() == "true" else "NONE"
+
+    key, requested = resolve(settings.writer)
+    if key not in settings.writer or requested is None:
+        return
+    related, stored = resolve(settings.table)
+    # Spark can inherit the stored mode before the client sees a legacy flag.
+    # Without an engine, require an explicit legacy flag on both sides in this case.
+    if settings.engine is None and key == POPULATE_META_FIELDS and (related != key or key not in settings.table):
+        return
+    if stored is not None and requested != stored:
+        yield ["CONTRADICTION", "writer", key, related,
+               "Requested meta field mode differs from the existing table's mode."]
+
+
 def check_missing_table_property(settings, key, persisted, value):
     """Spark checks some options even when the table has no matching property."""
     if not value:
         return
     if key == META_FIELDS_MODE:
-        # MetaFieldsMode.resolve falls back to the legacy flag on older tables.
-        populate = settings.table.get(POPULATE_META_FIELDS, "true")
-        if populate is None:
-            return
-        mode = "ALL" if str(populate).lower() == "true" else "NONE"
-        if value.strip().upper() != mode:
-            yield ["CONTRADICTION", "writer", key, POPULATE_META_FIELDS,
-                   "Requested meta field mode differs from the existing table's mode."]
+        yield from check_meta_fields(settings)
     elif key == "hoodie.datasource.write.recordkey.field" and settings.version and settings.version > 1:
         yield ["CONTRADICTION", "writer", key, persisted, "The table has no explicit record key."]
     elif key == "hoodie.write.record.merge.strategy.id" and persisted != key:
         yield ["CONTRADICTION", "writer", key, persisted, "The table has no merge strategy ID."]
 
 
-def table_values_match(settings, key, persisted, value, stored):
+def spark_values_match(settings, key, value, stored):
     if key == PARTITION_PATH:
-        if not settings.spark:
-            return partition_names(value) == partition_names(stored)
         writer_type = (settings.writer.get("hoodie.datasource.write.keygenerator.type") or "").upper()
         generator = settings.table_keygen or settings.writer_keygen or KEYGEN_CLASSES.get(writer_type)
         return spark_partition_path(value, generator) == ",".join(partition_names(stored))
-    if settings.spark:
-        if not settings.case_sensitive and key not in STRICT_SPARK_KEYS:
-            return value.lower() == stored.lower()
-    elif persisted in (TABLE_TYPE, "hoodie.record.merge.mode"):
-        return value.upper() == stored.upper()
+    if not settings.case_sensitive and key not in STRICT_SPARK_KEYS:
+        return value.lower() == stored.lower()
     return value == stored
 
 
@@ -313,20 +325,23 @@ def check_table(settings):
     """Compare normalized settings for an existing table, outside overwrite mode."""
     if not settings.table:
         return
-    if settings.spark:
-        yield from check_key_generator(settings)
+    if not settings.spark:
+        # Only Spark's HoodieWriterUtils compares arbitrary options with table properties.
+        yield from check_meta_fields(settings)
+        return
+
+    yield from check_key_generator(settings)
     for key, value in settings.writer.items():
         if value is None:  # Conflicting aliases were already reported.
             continue
-        persisted = spark_table_key(settings, key) if settings.spark else TABLE_KEYS.get(key, key)
+        persisted = spark_table_key(settings, key)
         if persisted is None:
             continue
         if persisted not in settings.table:
-            if settings.spark:
-                yield from check_missing_table_property(settings, key, persisted, value)
+            yield from check_missing_table_property(settings, key, persisted, value)
             continue
         stored = settings.table[persisted]
-        if stored is not None and not table_values_match(settings, key, persisted, value, stored):
+        if stored is not None and not spark_values_match(settings, key, value, stored):
             yield ["CONTRADICTION", "writer", key, persisted, "Writer and table settings differ."]
 
 
@@ -494,6 +509,9 @@ def review(catalog, writer_props, table_config, engine):
         table[TABLE_VERSION] = None
     if writer:
         settings = ConfigSettings(catalog, writer, table, engine, writer_props)
+        if table and engine is None:
+            warnings.append("No writer engine supplied. Only shared writer/table checks apply. "
+                            "Specify --engine to include engine-specific checks.")
         findings.extend(check_table(settings))
         findings.extend(metadata_gates(settings))
         findings.extend(concurrency_conflicts(settings))

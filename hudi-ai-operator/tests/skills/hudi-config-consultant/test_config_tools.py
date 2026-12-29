@@ -329,6 +329,16 @@ class ExampleConfig {
         self.assertEqual({r["code"] for r in data["rows"]},
                          {"UNKNOWN_KEY", "DEPRECATED", "NO_CONSUMER_FOUND", "OUT_OF_SCOPE", "AMBIGUOUS_ALIAS"})
 
+    def test_review_without_engine(self):
+        name, fmt = "hoodie.table.name", "hoodie.table.base.file.format"
+        writer = self.write("writer.json", {name: "ORDERS", fmt: "ORC", "hoodie.compact.inline": True,
+                                            "hoodie.compact.schedule.inline": True})
+        table = self.write("table.json", {name: "orders", fmt: "PARQUET", VERSION: 10})
+        data = self.invoke(REVIEW, "--writer-props", writer, "--table-config", table)
+        self.assertIsNone(data["writer_engine"])
+        self.assertEqual([(r["code"], r["key"]) for r in data["rows"]], [("CONTRADICTION", "hoodie.compact.inline")])
+        self.assertIn("--engine", data["warnings"][0])
+
     def test_warnings_preserve_independent_findings(self):
         table = self.write("table.json", {VERSION: 99})
         props = {RETAIN: 45, MAX: 40, "hoodie.compact.inline": True, "hoodie.compact.schedule.inline": True}
@@ -535,9 +545,6 @@ class TestReview(unittest.TestCase):
     def test_spark_resolver_and_overrides(self):
         db = "hoodie.database.name"
         self.assertIn(("CONTRADICTION", db), findings({db: "prod"}, {db: "other"}))
-        name = "hoodie.table.name"
-        self.assertEqual(findings({name: "ORDERS"}, {name: "orders"}), set())
-        self.assertIn(("CONTRADICTION", name), findings({name: "ORDERS"}, {name: "orders"}, "java"))
         for stored in ("ts", "created", "TS"):
             rows = findings({ORDERING: "ts"}, {"hoodie.table.precombine.field": stored})
             self.assertEqual(("CONTRADICTION", ORDERING) in rows, stored != "ts")
@@ -550,7 +557,17 @@ class TestReview(unittest.TestCase):
         table["hoodie.record.merge.mode"] = "CUSTOM"
         self.assertIn(("CONTRADICTION", payload), findings({payload: "custom"}, table))
 
-    def test_spark_meta_fields_mode(self):
+    def test_table_conflicts_by_engine(self):
+        name, fmt = "hoodie.table.name", "hoodie.table.base.file.format"
+        table = {name: "orders", fmt: "PARQUET", "hoodie.table.recordkey.fields": "id", VERSION: "10"}
+        writer = {name: "ORDERS", fmt: "ORC", RECORD: "other"}
+        for engine in (None, "flink", "java"):
+            self.assertEqual(findings(writer, table, engine), set())
+        self.assertEqual(findings(writer, table), {("CONTRADICTION", RECORD)})
+        self.assertEqual(findings({**writer, "spark.sql.caseSensitive": "true"}, table),
+                         {("CONTRADICTION", name), ("CONTRADICTION", RECORD)})
+
+    def test_meta_fields_mode(self):
         mode, populate = "hoodie.meta.fields.mode", "hoodie.populate.meta.fields"
         for stored, value, conflict in [
                 ({}, "NONE", True), ({}, "ALL", False), ({populate: "true"}, " all ", False),
@@ -560,7 +577,13 @@ class TestReview(unittest.TestCase):
             with self.subTest(stored=stored, value=value):
                 rows = findings({mode: value}, {VERSION: "10", **stored})
                 self.assertEqual(("CONTRADICTION", mode) in rows, conflict)
-        self.assertNotIn(("CONTRADICTION", mode), findings({mode: "ALL"}, {populate: "false"}, "flink"))
+        for engine in (None, "flink", "java"):
+            self.assertIn(("CONTRADICTION", mode), findings({mode: "ALL"}, {populate: "false"}, engine))
+            self.assertEqual(findings({mode: " all "}, {mode: "ALL"}, engine), set())
+            self.assertIn(("CONTRADICTION", mode), findings({mode: "ALL"}, {mode: "NONE"}, engine))
+            self.assertIn(("CONTRADICTION", populate), findings({populate: "false"}, {populate: "true"}, engine))
+        # Spark can inherit the stored mode before resolving a legacy writer flag.
+        self.assertNotIn(("CONTRADICTION", populate), findings({populate: "false"}, {mode: "ALL"}, None))
         self.assertNotIn(("CONTRADICTION", mode), findings({mode: "NONE"}))
 
     def test_generator_class_takes_precedence(self):

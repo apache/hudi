@@ -67,10 +67,10 @@ first sentence, that it is outside this catalog, and is pointed at `FlinkOptions
 Flink configuration page rather than given a guess. Say this plainly; do not map an unprefixed
 Flink key onto the nearest `hoodie.*` key as if they were the same setting.
 
-Use the [fixed query commands](references/catalog-schema.md#query-recipes) from this skill's
-directory. Run `scripts/config_lookup.py` for keys and search terms, `scripts/config_review.py`
-for settings bundles and `scripts/config_catalog_diff.py` to compare releases. Never load
-the full catalog into the agent.
+Use the [fixed query commands](references/catalog-schema.md#query-recipes) from the caller's
+working directory. Set `$skill_dir` to this skill's absolute path. Under `$skill_dir/scripts/`,
+use `config_lookup.py` for keys and search terms, `config_review.py` for settings bundles
+and `config_catalog_diff.py` to compare releases. Never load the full catalog into the agent.
 
 ## Step 0 — always say which version this is
 

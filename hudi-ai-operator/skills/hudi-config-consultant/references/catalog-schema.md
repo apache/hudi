@@ -144,10 +144,13 @@ When `readSites` has exactly 20 entries the list was capped — there may be mor
 
 ## Query recipes
 
-Run the fixed Python tools from the skill directory. They work offline with the standard
-library. Load the rows relevant to the question into the agent. The CLI and columns below
-are provisional until the shared tool contract in [#21205](https://github.com/apache/hudi/issues/21205)
-lands. The scripts in this directory consume the Hudi v2 or v3 catalog schema described above.
+Set `$skill_dir` to the absolute path of the installed `hudi-config-consultant` skill.
+Keep the caller's working directory so relative input paths resolve there. If a file is
+missing, ask for its path. Never substitute a file of the same name from the skill directory.
+The tools work offline with the Python standard library. Load only the relevant rows.
+The CLI and columns below are provisional until the shared tool contract in
+[#21205](https://github.com/apache/hudi/issues/21205) lands. The scripts consume the
+Hudi v2 or v3 catalog schema described above.
 
 Each successful call writes one JSON object to stdout. Pair each row with `columns` by position.
 `row_count` counts returned rows, `total_rows` counts all matches, and `truncated` signals omitted
@@ -164,9 +167,9 @@ duplicate JSON keys and non-finite numbers, including values that overflow on co
 ### Lookup, effect analysis and recommendations
 
 ```sh
-python3 scripts/config_lookup.py --key hoodie.metadata.index.column.stats.enable --engine spark
-python3 scripts/config_lookup.py --search 'small file' --limit 5
-python3 scripts/config_lookup.py --compare hoodie.compact.inline.max.delta.commits hoodie.compact.inline.trigger.strategy
+python3 "$skill_dir/scripts/config_lookup.py" --key hoodie.metadata.index.column.stats.enable --engine spark
+python3 "$skill_dir/scripts/config_lookup.py" --search 'small file' --limit 5
+python3 "$skill_dir/scripts/config_lookup.py" --compare hoodie.compact.inline.max.delta.commits hoodie.compact.inline.trigger.strategy
 ```
 
 - Choose one mode. A search ranks exact names and aliases first, then case-insensitive substrings
@@ -191,7 +194,7 @@ python3 scripts/config_lookup.py --compare hoodie.compact.inline.max.delta.commi
 ### Review a configuration bundle
 
 ```sh
-python3 scripts/config_review.py --engine spark --writer-props writer.json --table-config table.json
+python3 "$skill_dir/scripts/config_review.py" --engine spark --writer-props writer.json --table-config table.json
 ```
 
 Supply either or both normalized JSON objects. Use `-` once to read stdin. Each object
@@ -206,14 +209,18 @@ An unsupported or malformed version produces a warning and skips those checks.
 Other checks still run. The review never infers a missing table version from
 `hoodie.write.table.version` or a catalog default.
 
-Pass `--engine spark` for Spark's existing-table checks outside overwrite mode. Supply
-the complete persisted configuration when checking record identity. On supported tables,
-Spark treats a missing stored record key as automatic key generation. Merge mode and
-strategy ID checks use the persisted equivalents on table versions 9 and 10.
-When a writer requests `hoodie.meta.fields.mode`, the stored mode takes precedence.
-If it is absent, Spark uses `NONE` when `hoodie.populate.meta.fields=false`
-and `ALL` when the flag is true or absent. Supply the full table configuration for this check.
-Spark permits a base file format override and a database name when the stored name is empty.
+Pass `--engine` when the writer is known. With both inputs and no engine, the tool warns
+that only shared writer/table checks apply. All writers must agree with the table's
+resolved meta field mode. Supply the full table configuration for this check.
+`hoodie.meta.fields.mode` takes precedence over `hoodie.populate.meta.fields`.
+When the mode is absent, a false flag means `NONE` and a true or absent flag means `ALL`.
+
+Only `--engine spark` applies `HoodieWriterUtils` comparisons for existing tables outside
+overwrite mode. Supply the complete persisted configuration when checking record identity.
+On supported tables, Spark treats a missing stored record key as automatic key generation.
+Merge mode and strategy ID checks use the persisted equivalents on table versions 9 and 10.
+Spark ignores the base file format during validation. It skips the database name check
+when the stored name is empty.
 For a Spark session with case-sensitive resolution, include `"spark.sql.caseSensitive": true`
 in the writer JSON as session context. The default is false. Record keys, ordering fields,
 partition fields, extractors and key generator classes always use strict comparisons.
@@ -266,7 +273,7 @@ resolved writer settings before reporting a conflict that depends on a native op
 ### Compare releases
 
 ```sh
-python3 scripts/config_catalog_diff.py --from "$old_catalog" --to "$new_catalog"
+python3 "$skill_dir/scripts/config_catalog_diff.py" --from "$old_catalog" --to "$new_catalog"
 ```
 
 Each argument is a generated JSON path or a release number resolving to

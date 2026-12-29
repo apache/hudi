@@ -323,8 +323,13 @@ may not, and you will flag which is which rather than pretending the distinction
 - `references/test-corpus.md` — public-issue regression cases for the catalog.
 - The config catalog (`hudi-config-consultant`) resolves exact `hoodie.*` keys, defaults, read sites,
   and gating conditions when a ladder step names a config you need to verify.
-  For supplied configurations, run `python3 scripts/config_review.py --writer-props writer.json
-  --table-config table.json` from that skill's directory with sanitized flat JSON files.
+  Keep the caller's working directory. Set `$skill_dir` to the absolute path of the installed
+  `hudi-config-consultant` skill. Set `$writer` and `$table` to the supplied paths to sanitized
+  flat JSON files. Run
+  `python3 "$skill_dir/scripts/config_review.py" --engine "$engine" --writer-props "$writer" --table-config "$table"`.
+  Omit the flag and path for an input the user did not supply. If a supplied path is missing,
+  ask for the correct path. Use the writer engine (`spark`, `flink` or `java`)
+  when known. Otherwise omit `--engine "$engine"` and report the limits in `warnings`.
   Check `UNKNOWN_KEY` against the returned release. A missing key can indicate a catalog gap.
 
 ## Output shape — two stages
