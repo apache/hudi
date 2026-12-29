@@ -41,6 +41,11 @@ configured the way its owner thinks it is.
 The tools live in `hudi-utilities`; each has its own `.md` runbook beside the class. The Skills are
 the interpretation layer on top: they choose the flags, read the JSON, and explain the verdict.
 
+[`lakehouse-hudi-tools`](skills/lakehouse-hudi-tools/README.md) holds the Python tools over
+`hudi-rs` that the lakehouse sub-skills call, and the output contract every such tool follows.
+[`references/tools.md`](skills/lakehouse-hudi-tools/references/tools.md) says which sub-skill
+calls each tool and how to read its result.
+
 ## How the pieces fit
 
 The split is by question, and the questions do not overlap much:
