@@ -20,14 +20,14 @@ package org.apache.hudi.functional
 
 import org.apache.hudi.common.config.HoodieMetadataConfig
 import org.apache.hudi.common.data.HoodieListData
-import org.apache.hudi.common.model.HoodieBaseFile
+import org.apache.hudi.common.model.{HoodieBaseFile, HoodieDeltaWriteStat, HoodieWriteStat}
 import org.apache.hudi.common.table.TableSchemaResolver
-import org.apache.hudi.common.table.timeline.HoodieInstant
+import org.apache.hudi.common.table.timeline.{HoodieInstant, HoodieTimeline}
 import org.apache.hudi.common.testutils.HoodieTestUtils
 import org.apache.hudi.common.util.{HoodieDataUtils, Option => HOption}
 import org.apache.hudi.config.{HoodieClusteringConfig, HoodieCompactionConfig, HoodieLockConfig, HoodieWriteConfig}
 import org.apache.hudi.core.transaction.lock.InProcessLockProvider
-import org.apache.hudi.metadata.{HoodieBackedTableMetadata, MetadataPartitionType, SparkHoodieBackedTableMetadataWriter}
+import org.apache.hudi.metadata.{HoodieBackedTableMetadata, HoodieTableMetadata, MetadataPartitionType, SparkHoodieBackedTableMetadataWriter}
 import org.apache.hudi.metadata.HoodieMetadataPayload.SECONDARY_INDEX_RECORD_KEY_SEPARATOR
 import org.apache.hudi.tableformat.DeletionVectorTestTableFormat
 import org.apache.hudi.testutils.SparkClientFunctionalTestHarness
@@ -158,6 +158,53 @@ class TestDeletionVectorMetadataIndexes extends SparkClientFunctionalTestHarness
     assertEquals(expectedSecondaryKeys, secondaryIndexKeys())
     assertExpressionIndexOfLatestBaseFiles()
   }
+
+  /**
+   * A delta commit that only deletes rows through a deletion vector adds no file, so its write stat has no path. The
+   * commit completes and leaves the files, column stats, partition stats and expression indexes as they are.
+   */
+  @Test
+  def testCommitWithoutNewFileKeepsFileIndexes(): Unit = {
+    val fileIndexes = Map(
+      HoodieMetadataConfig.ENABLE.key -> "true",
+      HoodieMetadataConfig.ENABLE_METADATA_INDEX_COLUMN_STATS.key -> "true",
+      HoodieMetadataConfig.ENABLE_METADATA_INDEX_PARTITION_STATS.key -> "true")
+    val commit = write("MERGE_ON_READ", rows(0 until 20), "insert", fileIndexes)
+    createTable()
+    spark.sql(s"create index idx_upper_name on $tableName using column_stats(name) options(expr='upper')")
+    spark.sql(s"create index idx_lower_name on $tableName using bloom_filters(name) options(expr='lower')")
+    val metadataPartitions = HoodieTestUtils.createMetaClient(storageConf(), basePath).getTableConfig.getMetadataPartitions.asScala.toSet
+    assertEquals(Set("files", "column_stats", "partition_stats", "expr_index_idx_upper_name", "expr_index_idx_lower_name"), metadataPartitions)
+    val indexRecords = metadataRecords()
+
+    val metaClient = HoodieTestUtils.createMetaClient(storageConf(), basePath)
+    val schema = new TableSchemaResolver(metaClient).getTableSchema(false)
+    val client = writeClient(fileIndexes ++ Map(HoodieWriteConfig.AVRO_SCHEMA_STRING.key -> schema.toString))
+    val deltaCommit = try {
+      val instant = client.startCommit(HoodieTimeline.DELTA_COMMIT_ACTION)
+      metaClient.reloadActiveTimeline().transitionRequestedToInflight(HoodieTimeline.DELTA_COMMIT_ACTION, instant)
+      val stat = new HoodieDeltaWriteStat()
+      stat.setPartitionPath("a")
+      stat.setFileId(baseFile("a").getFileId)
+      stat.setPrevCommit(commit.requestedTime)
+      stat.setNumDeletes(2)
+      assertTrue(client.commitStats(instant, Seq[HoodieWriteStat](stat).asJava, HOption.empty(), HoodieTimeline.DELTA_COMMIT_ACTION))
+      instant
+    } finally {
+      client.close()
+    }
+
+    assertEquals(deltaCommit, registerCommits().lastInstant().get().requestedTime)
+    assertEquals(deltaCommit, HoodieTestUtils.createMetaClient(storageConf(), HoodieTableMetadata.getMetadataTableBasePath(basePath))
+      .getActiveTimeline.getDeltaCommitTimeline.filterCompletedInstants().lastInstant().get().requestedTime)
+    assertEquals(indexRecords, metadataRecords())
+    assertEquals(rows(0 until 20), readRows(spark.read.format("hudi").options(fileIndexes).load(basePath)))
+  }
+
+  /** The records of the metadata table, without the fields that name the commit and file that wrote them. */
+  private def metadataRecords(): Seq[String] =
+    spark.sql(s"select to_json(struct(key, type, filesystemMetadata, ColumnStatsMetadata, BloomFilterMetadata)) from hudi_metadata('$basePath')")
+      .collect().map(_.getString(0)).toSeq.sorted
 
   /** Registers the table in the catalog, for the index statements. */
   private def createTable(): Unit = {

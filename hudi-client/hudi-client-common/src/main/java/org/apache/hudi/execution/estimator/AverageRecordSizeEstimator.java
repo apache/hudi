@@ -81,7 +81,7 @@ public class AverageRecordSizeEstimator extends RecordSizeEstimator {
             if (instant.getAction().equals(DELTA_COMMIT_ACTION)) {
               // Only use base files for estimate
               commitMetadata.getWriteStats().stream()
-                  .filter(hoodieWriteStat -> FSUtils.isBaseFile(new StoragePath(hoodieWriteStat.getPath())))
+                  .filter(hoodieWriteStat -> hoodieWriteStat.getPath() != null && FSUtils.isBaseFile(new StoragePath(hoodieWriteStat.getPath())))
                   .forEach(hoodieWriteStat -> {
                     totalBytesWritten.add(hoodieWriteStat.getTotalWriteBytes() - metadataSizeEstimate);
                     totalRecordsWritten.add(hoodieWriteStat.getNumWrites());

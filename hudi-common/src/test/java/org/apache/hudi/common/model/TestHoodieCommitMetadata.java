@@ -471,6 +471,19 @@ public class TestHoodieCommitMetadata {
     assertEquals(global.getRight(), Option.of(maxAcrossPartitions));
   }
 
+  @Test
+  void testFullPathsLeaveOutWriteStatWithoutPath() {
+    HoodieWriteStat noFileAdded = new HoodieWriteStat();
+    noFileAdded.setPartitionPath("partition1");
+    noFileAdded.setFileId("f1");
+    HoodieCommitMetadata commitMetadata = new HoodieCommitMetadata();
+    commitMetadata.addWriteStat("partition1", noFileAdded);
+    commitMetadata.addWriteStat("partition1", createWriteStatWithEventTime("partition1", "f2", 100L, 200L));
+
+    assertEquals(Collections.singletonList("/table/partition1/f2.parquet"),
+        commitMetadata.getFullPathsByPartitionPath("/table", "partition1"));
+  }
+
   private HoodieWriteStat createWriteStatWithEventTime(String partitionPath, String fileId, Long minEventTime, Long maxEventTime) {
     HoodieWriteStat writeStat = new HoodieWriteStat();
     writeStat.setPartitionPath(partitionPath);

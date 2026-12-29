@@ -415,6 +415,8 @@ public class SparkMetadataWriterUtils {
       // Step 2: Compute expression index records for the modified partitions
       log.debug("Indexing following columns for partition stats index: {}", validColumnsToIndex);
       List<List<HoodieWriteStat>> partitionedWriteStats = new ArrayList<>(commitMetadata.getWriteStats().stream()
+          // A write that added no file, such as one that only deleted rows through a deletion vector, has no path
+          .filter(writeStat -> writeStat.getPath() != null)
           .collect(Collectors.groupingBy(HoodieWriteStat::getPartitionPath))
           .values());
 

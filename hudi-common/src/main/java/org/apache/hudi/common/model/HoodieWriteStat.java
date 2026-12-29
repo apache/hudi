@@ -56,7 +56,8 @@ public class HoodieWriteStat extends HoodieReadStats {
   private String fileId;
 
   /**
-   * Relative path to the file from the base path.
+   * Relative path to the file from the base path. Null for a write that added no file to the file group, such as one that
+   * only deleted rows of its base file through a deletion vector.
    */
   @EqualsAndHashCode.Include
   private String path;

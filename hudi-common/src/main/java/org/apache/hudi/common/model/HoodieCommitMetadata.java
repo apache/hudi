@@ -151,7 +151,7 @@ public class HoodieCommitMetadata implements Serializable {
     HashSet<String> fullPaths = new HashSet<>();
     if (getPartitionToWriteStats().get(partitionPath) != null) {
       for (HoodieWriteStat stat : getPartitionToWriteStats().get(partitionPath)) {
-        if ((stat.getFileId() != null)) {
+        if (stat.getFileId() != null && stat.getPath() != null) {
           String fullPath = FSUtils.constructAbsolutePath(basePath, stat.getPath()).toString();
           fullPaths.add(fullPath);
         }

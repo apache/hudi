@@ -19,6 +19,7 @@
 package org.apache.hudi.client;
 
 import org.apache.hudi.common.data.HoodieData;
+import org.apache.hudi.common.model.HoodieWriteStat;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.ValidationUtils;
 import org.apache.hudi.data.HoodieJavaRDD;
@@ -59,9 +60,16 @@ public class SparkStreamingMetadataWriteHandler extends StreamingMetadataWriteHa
     // In fact, data table writes should have triggered in previous stage before coalesce (partition by below forces the writes
     // to data table is triggered in previous stage and with the coalesced stage)
     coalescedDataWriteStatuses = HoodieJavaRDD.of(HoodieJavaRDD.getJavaRDD(dataTableWriteStatuses)
-            .mapToPair((PairFunction<WriteStatus, String, WriteStatus>) writeStatus -> new Tuple2(writeStatus.getStat().getPath(), writeStatus))
+            .mapToPair((PairFunction<WriteStatus, String, WriteStatus>) writeStatus -> new Tuple2(getPartitioningKey(writeStatus.getStat()), writeStatus))
             .partitionBy(new CoalescingPartitioner(coalesceParallelism))
             .map((Function<Tuple2<String, WriteStatus>, WriteStatus>) entry -> entry._2));
     return coalescedDataWriteStatuses.union(mdtWriteStatuses);
+  }
+
+  /**
+   * Returns the path of the file written, or the file ID for a write that added no file and so has no path.
+   */
+  private static String getPartitioningKey(HoodieWriteStat writeStat) {
+    return writeStat.getPath() != null ? writeStat.getPath() : writeStat.getFileId();
   }
 }
