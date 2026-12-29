@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.hudi.ddl
 
-import org.apache.hudi.HoodieCLIUtils
+import org.apache.hudi.{HoodieCLIUtils, HoodieSchemaConversionUtils, HoodieSparkUtils}
 import org.apache.hudi.common.model.{HoodieCommitMetadata, HoodieRecord, WriteOperationType}
 import org.apache.hudi.common.table.{HoodieTableMetaClient, TableSchemaResolver}
 import org.apache.hudi.common.table.timeline.HoodieInstant.State
@@ -29,6 +29,7 @@ import org.apache.spark.api.java.JavaSparkContext
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.hudi.HoodieSqlCommonUtils
 import org.apache.spark.sql.hudi.common.HoodieSparkSqlTestBase
+import org.apache.spark.sql.types.StructType
 import org.junit.jupiter.api.Assertions.{assertFalse, assertTrue}
 
 import scala.collection.JavaConverters._
@@ -73,6 +74,17 @@ class TestAlterTable extends HoodieSparkSqlTestBase {
         assertResult("name column") (
           catalogTable.schema(catalogTable.schema.fieldIndex("name")).getComment().get
         )
+        if (HoodieSparkUtils.gteqSpark4_3) {
+          spark.sql(s"comment on column $tableName.name is null")
+          spark.sessionState.catalog.refreshTable(new TableIdentifier(tableName))
+          catalogTable = spark.sessionState.catalog.getTableMetadata(new TableIdentifier(tableName))
+          assertResult(None) (
+            catalogTable.schema(catalogTable.schema.fieldIndex("name")).getComment()
+          )
+          assertResult("primary id") (
+            catalogTable.schema(catalogTable.schema.fieldIndex("id")).getComment().get
+          )
+        }
         validateTableSchema(tablePath)
 
         // alter table name.
@@ -304,6 +316,157 @@ class TestAlterTable extends HoodieSparkSqlTestBase {
     val schema = new TableSchemaResolver(metaClient).getTableSchema(false)
     assertFalse(schema.getFields.asScala.exists(f => HoodieRecord.HOODIE_META_COLUMNS.contains(f.name())),
       "Metadata fields should be excluded from the table schema")
+  }
+
+  test("Test Comment On Multiple And Nested Columns") {
+    // Spark 4.3 adds these statements
+    if (HoodieSparkUtils.gteqSpark4_3) {
+      withTempDir { tmp =>
+        Seq("cow", "mor").foreach { tableType =>
+          Seq(true, false).foreach { schemaOnRead =>
+            withSQLConf("hoodie.schema.on.read.enable" -> schemaOnRead.toString) {
+              val tableName = generateTableName
+              val tablePath = s"${tmp.getCanonicalPath}/$tableName"
+              spark.sql(
+                s"""
+                   |create table $tableName (
+                   |  id int,
+                   |  name string comment 'old name',
+                   |  point struct<x: int, y: int>,
+                   |  items array<struct<sku: string>>,
+                   |  ts long,
+                   |  dt string
+                   |) using hudi
+                   | partitioned by (dt)
+                   | location '$tablePath'
+                   | tblproperties (
+                   |  type = '$tableType',
+                   |  primaryKey = 'id',
+                   |  orderingFields = 'ts'
+                   | )
+                 """.stripMargin)
+              spark.sql(s"insert into $tableName values " +
+                "(1, 'a1', named_struct('x', 1, 'y', 2), array(named_struct('sku', 's1')), 1000, '2026-01-01')")
+
+              spark.sql(s"comment on table $tableName column (" +
+                "id is 'primary id', name is null, point.x is 'x axis', items.element.sku is 'item sku')")
+              val expected = Map(
+                "id" -> Some("primary id"), "name" -> None, "point" -> None,
+                "point.x" -> Some("x axis"), "point.y" -> None, "items.element.sku" -> Some("item sku"))
+              validateColumnComments(tableName, tablePath, expected)
+
+              spark.sql(s"comment on table $tableName column (point.y is 'y axis')")
+              validateColumnComments(tableName, tablePath, expected + ("point.y" -> Some("y axis")))
+
+              // the comments stay after another DDL refreshes the schema in the catalog
+              spark.sql(s"comment on table $tableName column (point.x is null)")
+              spark.sql(s"alter table $tableName add columns(ext0 string)")
+              validateColumnComments(tableName, tablePath,
+                expected + ("point.x" -> None) + ("point.y" -> Some("y axis")))
+              validateTableSchema(tablePath)
+
+              spark.sql(s"insert into $tableName values " +
+                "(2, 'a2', named_struct('x', 3, 'y', 4), array(named_struct('sku', 's2')), 1000, 'e2', '2026-01-01')")
+              checkAnswer(s"select id, name, point.x, point.y, items[0].sku, ext0, dt from $tableName order by id")(
+                Seq(1, "a1", 1, 2, "s1", null, "2026-01-01"),
+                Seq(2, "a2", 3, 4, "s2", "e2", "2026-01-01"))
+            }
+          }
+
+          // a partition column is rejected, and the statement leaves no commit behind
+          val tableName = generateTableName
+          val tablePath = s"${tmp.getCanonicalPath}/$tableName"
+          spark.sql(
+            s"""
+               |create table $tableName (id int, ts long, dt string) using hudi
+               | partitioned by (dt)
+               | location '$tablePath'
+               | tblproperties (type = '$tableType', primaryKey = 'id', orderingFields = 'ts')
+             """.stripMargin)
+          checkExceptionContain(s"comment on table $tableName column (id is 'primary id', dt is 'date')")("CANNOT_ALTER_PARTITION_COLUMN")
+          assertResult(0)(createMetaClient(spark, tablePath).getActiveTimeline.countInstants())
+          validateColumnComments(tableName, tablePath, Map("id" -> None, "dt" -> None))
+        }
+      }
+    }
+  }
+
+  test("Test Column Comments Of Mixed Case And Renamed Tables") {
+    withTempDir { tmp =>
+      Seq("cow", "mor").foreach { tableType =>
+        val tableName = s"MixedCase_$generateTableName"
+        val tablePath = s"${tmp.getCanonicalPath}/$tableName"
+        spark.sql(
+          s"""
+             |create table $tableName (id int, point struct<x: int, y: int>, ts long) using hudi
+             | location '$tablePath'
+             | tblproperties (type = '$tableType', primaryKey = 'id', orderingFields = 'ts')
+           """.stripMargin)
+        spark.sql(s"alter table $tableName alter column id comment 'primary id'")
+        validateColumnComments(tableName, tablePath, Map("id" -> Some("primary id"), "ts" -> None))
+
+        val newTableName = s"${tableName}_renamed"
+        spark.sql(s"alter table $tableName rename to $newTableName")
+        spark.sql(s"alter table $newTableName alter column ts comment 'event time'")
+        val expected = Map("id" -> Some("primary id"), "ts" -> Some("event time"))
+        validateColumnComments(newTableName, tablePath, expected)
+
+        if (HoodieSparkUtils.gteqSpark4_3) {
+          spark.sql(s"comment on table $newTableName column (point.x is 'x axis', ts is null)")
+          validateColumnComments(newTableName, tablePath, expected + ("point.x" -> Some("x axis")) + ("ts" -> None))
+        }
+      }
+    }
+  }
+
+  test("Test Column Comments After Update And Merge Into") {
+    if (HoodieSparkUtils.gteqSpark4_3) {
+      withTempDir { tmp =>
+        Seq("cow", "mor").foreach { tableType =>
+          val tableName = generateTableName
+          val tablePath = s"${tmp.getCanonicalPath}/$tableName"
+          spark.sql(
+            s"""
+               |create table $tableName (id int, name string comment 'old name', point struct<x: int, y: int>, ts long) using hudi
+               | location '$tablePath'
+               | tblproperties (type = '$tableType', primaryKey = 'id', orderingFields = 'ts')
+             """.stripMargin)
+          spark.sql(s"insert into $tableName values (1, 'a1', named_struct('x', 1, 'y', 2), 1000)")
+          // read the table once, so that its schema before the comments is known to the session
+          checkAnswer(s"select id, point.x from $tableName")(Seq(1, 1))
+          spark.sql(s"comment on table $tableName column (name is null, point.x is 'x axis')")
+          val expected = Map("name" -> None, "point.x" -> Some("x axis"))
+
+          spark.sql(s"update $tableName set ts = 1001 where id = 1")
+          validateColumnComments(tableName, tablePath, expected)
+          spark.sql(
+            s"""
+               |merge into $tableName t using (select 1 as id, 1002L as ts) s on t.id = s.id
+               | when matched then update set ts = s.ts
+             """.stripMargin)
+          validateColumnComments(tableName, tablePath, expected)
+          spark.sql(s"alter table $tableName add columns(ext0 string)")
+          validateColumnComments(tableName, tablePath, expected)
+          checkAnswer(s"select id, name, point.x, point.y, ts, ext0 from $tableName")(Seq(1, "a1", 1, 2, 1002L, null))
+        }
+      }
+    }
+  }
+
+  /**
+   * Checks the comments, by field path, in the schema of the catalog and in the schema that Hudi stores.
+   */
+  private def validateColumnComments(tableName: String, tablePath: String, expected: Map[String, Option[String]]): Unit = {
+    spark.sessionState.catalog.refreshTable(new TableIdentifier(tableName))
+    val catalogSchema = spark.sessionState.catalog.getTableMetadata(new TableIdentifier(tableName)).schema
+    val hudiSchema = HoodieSchemaConversionUtils.convertHoodieSchemaToDataType(
+      new TableSchemaResolver(createMetaClient(spark, tablePath)).getTableSchema(false)).asInstanceOf[StructType]
+    Seq(catalogSchema, hudiSchema).foreach { schema =>
+      expected.foreach { case (path, comment) =>
+        val field = schema.findNestedField(path.split('.').toSeq, includeCollections = true)
+        assertResult(comment, s"comment of $path in $schema")(field.get._2.getComment())
+      }
+    }
   }
 
   test("Test Alter Rename Table") {

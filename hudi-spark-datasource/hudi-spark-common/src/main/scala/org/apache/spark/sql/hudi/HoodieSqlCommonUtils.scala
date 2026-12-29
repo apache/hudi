@@ -75,7 +75,8 @@ object HoodieSqlCommonUtils extends SparkAdapterSupport {
     catch {
       case _: Throwable => None
     }
-    schema.map(HoodieSchemaConversionUtils.convertHoodieSchemaToStructType)
+    // The cache behind convertHoodieSchemaToStructType ignores field docs, so it can return outdated comments
+    schema.map(HoodieSchemaConversionUtils.convertHoodieSchemaToDataType(_).asInstanceOf[StructType])
   }
 
   def getAllPartitionPaths(spark: SparkSession, table: CatalogTable, metaClient: HoodieTableMetaClient): Seq[String] = {
