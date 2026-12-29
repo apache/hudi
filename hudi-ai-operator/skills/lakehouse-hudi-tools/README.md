@@ -112,19 +112,21 @@ A tool prints exactly one JSON object on stdout and exits `0` for a result or `1
   exception raised by `hudi-rs` or by a bug is not shown, only its type, unless
   `LAKEHOUSE_TOOLS_DEBUG=1` is set.
 - Table properties are what the table stores: `lt.table_options()` drops the base path, the
-  options the tool opened the table with, and `$HUDI_CONF_DIR/hudi-defaults.conf`.
+  options the tool opened the table with, and `$HUDI_CONF_DIR/hudi-defaults.conf`, which the
+  tools do not read at all.
 - `--help` and `--version` are results too, with one column, `usage`. Anything a tool or a
   library prints while working goes to stderr, so stdout holds the one JSON object only.
 - A Spark `Row` in a result becomes a JSON object, as an Arrow struct does.
 
 ## Tool header
 
-Every `.py` file under `skills/<skill>/scripts/` that can be run (it has a main block, a
-top-level `sys.exit` or a shebang) is a tool and declares one header line in its leading comment
-block, the comment and blank lines before the first line of code or docstring. A module the
-tools import may declare `# Tool helper: <what it is for>` instead, and needs no line when it
-cannot be run. A tool without a header, a malformed header, or a runnable file under `scripts/`
-that is not `.py` fails the build (`check_tool_headers.py`, run in CI).
+Every `.py` file under `skills/<skill>/scripts/` that can be run (a shebang, a main block, or
+any top-level statement beyond imports, definitions and assignments) is a tool and declares one
+header line in its leading comment block, the comment and blank lines before the first line of
+code or docstring. A module the tools import may declare `# Tool helper: <what it is for>`
+instead, and needs no line when it cannot be run. A tool without a header, a malformed header,
+or a runnable file under `scripts/` that is not `.py` fails the build
+(`check_tool_headers.py`, run in CI).
 
 ```python
 # Tool: metadata | Formats: Hudi | Backends: python | Benefits from Spark: no

@@ -114,6 +114,50 @@ class _Usage(Exception):
         self.text = text
 
 
+def _secret_values(argv, actions=()):
+    """The values given to secret options, so that an error does not echo them. An option is
+    secret when one of its names or its destination looks secret; an unknown option when its
+    name does. Covers --password X, --password=X, -p X, -pX and options that take several
+    values."""
+    secret = {}                                 # option string -> how many values it takes
+    for action in actions:
+        names = [s.lstrip("-") for s in action.option_strings]
+        if action.option_strings and (any(is_secret_key(n) for n in names)
+                                      or is_secret_key(action.dest)):
+            count = action.nargs if isinstance(action.nargs, int) else (
+                0 if action.nargs == 0 else 1 if action.nargs in (None, "?") else -1)
+            for option in action.option_strings:
+                secret[option] = count
+    values = []
+    at = 0
+    while at < len(argv):
+        token = argv[at]
+        at += 1
+        if not (isinstance(token, str) and token.startswith("-")):
+            continue
+        name, eq, attached = token.partition("=")
+        count = secret.get(name)
+        if count is None and not eq and len(token) > 2 and token[1] != "-":
+            count = secret.get(token[:2])       # -pVALUE
+            if count is not None:
+                values.append(token[2:])
+                continue
+        if count is None:
+            count = 1 if is_secret_key(name.lstrip("-")) else None
+        if count is None:
+            continue
+        if eq:
+            values.append(attached)
+            continue
+        taken = 0
+        while at < len(argv) and (count < 0 or taken < count) and isinstance(argv[at], str) \
+                and not (count < 0 and argv[at].startswith("-")):
+            values.append(argv[at])
+            at += 1
+            taken += 1
+    return [v for v in values if v]
+
+
 class Parser(argparse.ArgumentParser):
     """argparse whose errors are ``INVALID_ARGUMENT`` and whose ``--help`` (or any other text
     argparse would print, such as ``--version``) is a ``usage`` result."""
@@ -122,7 +166,17 @@ class Parser(argparse.ArgumentParser):
         kwargs.setdefault("allow_abbrev", False)
         super().__init__(**kwargs)
 
+    def parse_known_args(self, args=None, namespace=None):
+        argv = list(sys.argv[1:] if args is None else args)
+        self._secret_values = _secret_values(argv, self._actions)
+        return super().parse_known_args(argv, namespace)
+
     def error(self, message):
+        for value in sorted(getattr(self, "_secret_values", ()), key=len, reverse=True):
+            # argparse quotes some values with repr, which escapes them.
+            for form in (value, repr(value)[1:-1]):
+                if form:
+                    message = message.replace(form, MASK)
         raise ToolError("INVALID_ARGUMENT", message, "Run %s --help for usage." % self.prog)
 
     def _print_message(self, message, file=None):
@@ -234,8 +288,9 @@ def result(columns, rows, table=None, warnings=None, gaps=None, limit=None, tota
     if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 1):
         raise ValueError("limit must be a positive integer")
     columns = [redact(c) for c in columns]
+    rows = list(rows)
     for row in rows:
-        if isinstance(row, (dict, str, bytes)) or not hasattr(row, "__iter__"):
+        if not isinstance(row, (list, tuple)):
             raise TypeError("a row is a sequence of values in column order, not %s"
                             % type(row).__name__)
     rows = [json_value(list(row)) for row in rows]
@@ -398,25 +453,44 @@ def run(command, parser, execute, argv=None, engine="python"):
     return code
 
 
-_SECRET_WORDS = (r"secret|password|passwd|passphrase|token|credential|access[_.\-]?key"
-                 r"|session[_.\-]?key|account[_.\-]?key|api[_.\-]?key|private[_.\-]?key"
-                 r"|signature|authorization|encryption[_.\-]?key|(?<![a-z])sas\.")
+_SECRET_WORDS = re.compile(
+    r"secret|password|passwd|passphrase|token|credential|access[_.\-]?key"
+    r"|session[_.\-]?key|account[_.\-]?key|api[_.\-]?key|private[_.\-]?key"
+    r"|signature|authorization|encryption[_.\-]?key|sse[_.\-]?key|customer[_.\-]?key"
+    r"|(?<![a-z])sas\.", re.IGNORECASE)
 # Short names (a SAS signature, a password) count only as a whole key.
-_SECRET_KEY = (r"(?:[\w.\-]*(?:" + _SECRET_WORDS + r")[\w.\-]*"
-               r"|(?<![\w.\-])(?:sig|sas|pwd)(?![\w.\-]))")
-_SECRET_KEY_RE = re.compile(_SECRET_KEY, re.IGNORECASE)
+_SHORT_SECRETS = ("sig", "sas", "pwd")
+_KEY_CHARS = re.compile(r"[\w.\-]+")
 _QUOTED = r"\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'"
+# Every pattern below that finds a key starts only where a run of key characters starts, and
+# decides in Python whether the key is secret, so that the scans stay linear and no length of
+# key escapes them.
+_KEY_START = r"(?<![\w.\-])"
+
+
+def _if_secret(key_group, keep_groups):
+    """A replacement that masks what follows the key when the key is secret."""
+    def replace(match):
+        if not is_secret_key(match.group(key_group)):
+            return match.group(0)
+        return "".join(match.group(g) or "" for g in keep_groups) + MASK
+    return replace
+
+
 _URI_REDACTIONS = [
     # user:password@ in a URI, up to the last '@' before the path; a password may hold an
-    # unescaped '/', as an AWS secret key does, but host:port/path@x is not one
-    (re.compile(r"(?i)\b([a-z][a-z0-9+.\-]*://)[^/@\s:]+:(?![0-9]+(?:[/?#\s]|$))"
-                r"\S*?@(?![^/\s]*@)"), r"\1***@"),
+    # unescaped '/', as an AWS secret key does, but host:port/path@x is not one. Bounded, so
+    # that a long cell cannot make the scan quadratic.
+    (re.compile(r"(?i)(?<![a-z0-9+.\-])([a-z][a-z0-9+.\-]{0,31}://)[^/@\s:]{1,256}:"
+                r"(?![0-9]+(?:[/?#\s]|$))(?:(?!://)\S){0,1024}?@(?![^/@\s]*@)"), r"\1***@"),
     # a token as the user of an http(s) URI
-    (re.compile(r"(?i)\b(https?://)[^/@\s:]+@"), r"\1***@"),
+    (re.compile(r"(?i)(?<![a-z0-9+.\-])(https?://)[^/@\s:]{1,1024}@"), r"\1***@"),
     # a query or fragment parameter whose name looks secret, such as sig= or X-Amz-Signature=
-    (re.compile(r"(?i)((?:^|[?&#;])(?:" + _SECRET_KEY + r")=)[^&#;\s'\"]*"), r"\1***"),
+    (re.compile(r"([?&#;])([\w.\-]+)(=)[^&#;\s'\"]*"), _if_secret(2, (1, 2, 3))),
 ]
 _TEXT_REDACTIONS = _URI_REDACTIONS + [
+    # the same at the start of the text, as a pasted SAS token starts: sig=...&sv=...
+    (re.compile(r"^([\w.\-]+)(=)[^&#;\s'\"]*"), _if_secret(1, (1, 2))),
     (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(-----END [A-Z ]*PRIVATE KEY-----|$)",
                 re.DOTALL), MASK),
     # an authorization value: a bearer token with a digit or punctuation, never a plain word,
@@ -426,10 +500,10 @@ _TEXT_REDACTIONS = _URI_REDACTIONS + [
     (re.compile(r"(?i)\b(basic)\s+([A-Za-z0-9+/]{4,}={0,2})(?![A-Za-z0-9+/=])"),
      lambda m: m.group(1) + " ***" if _is_basic_credential(m.group(2)) else m.group(0)),
     # a secret option given as its own argument: --password VALUE
-    (re.compile(r"(?i)(?<![\w.\-])(--?(?:" + _SECRET_KEY + r"))\s+(?!-)\S+"), r"\1 ***"),
+    (re.compile(_KEY_START + r"(--?)([\w.\-]+)(\s+)(?!-)\S+"), _if_secret(2, (1, 2, 3))),
     # key = value, key: value, key => value, 'key' = 'value', "key": "value"
-    (re.compile(r"(?i)([\"']?\b" + _SECRET_KEY + r"\b[\"']?\s*(?:=>|[=:])\s*)"
-                r"(" + _QUOTED + r"|[^\s,;&}\])>]+)"), r"\1***"),
+    (re.compile(_KEY_START + r"([\"']?)([\w.\-]+)([\"']?\s*(?:=>|[=:])\s*)"
+                r"(?:" + _QUOTED + r"|[^\s,;&}\])>]+)"), _if_secret(2, (1, 2, 3))),
     (re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16,}\b"), MASK),
 ]
 
@@ -463,7 +537,9 @@ def redact_uri(text):
 
 def is_secret_key(key):
     """Whether a configuration key names a secret, such as fs.s3a.secret.key."""
-    return _SECRET_KEY_RE.fullmatch(key) is not None
+    if not (isinstance(key, str) and _KEY_CHARS.fullmatch(key)):
+        return False
+    return key.lower() in _SHORT_SECRETS or _SECRET_WORDS.search(key) is not None
 
 
 def hudi_module():

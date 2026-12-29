@@ -18,11 +18,11 @@
 
 """Fails when a tool has no header, or a wrong one, or a copy of the shared helper differs.
 
-Every ``.py`` file under ``skills/<skill>/scripts/`` that can be run (it has a main block, a
-top-level ``sys.exit`` or a shebang) is a tool and declares its header in its leading comment
-block (the comment and blank lines before the first line of code or docstring). A module the
-tools import may declare itself as a helper instead, and needs no line when it cannot be run.
-The two lines:
+Every ``.py`` file under ``skills/<skill>/scripts/`` that can be run (a shebang, a main block,
+or any top-level statement beyond imports, definitions and assignments) is a tool and declares
+its header in its leading comment block (the comment and blank lines before the first line of
+code or docstring). A module the tools import may declare itself as a helper instead, and needs
+no line when it cannot be run. The two lines:
 
     # Tool: <class> | Formats: <formats> | Backends: <back ends> | Benefits from Spark: <yes|no>
     # Tool helper: <what it is for>
@@ -38,6 +38,7 @@ directory with no scripts to check fails too, so that a wrong path cannot pass.
 Usage: check_tool_headers.py [skills directory]; prints the problems and exits 1 if any.
 """
 
+import ast
 import hashlib
 import os
 import re
@@ -54,7 +55,67 @@ HELPER = "lakehouse_tool.py"
 # A script that can be run: a main block in either order, a top-level sys.exit, or a shebang.
 ENTRY_POINT = re.compile(r"__name__\s*==\s*['\"]__main__['\"]|['\"]__main__['\"]\s*==\s*__name__"
                          r"|^\s*sys\.exit\(|\A\ufeff?#!", re.MULTILINE)
-IMPORTS_HELPER = re.compile(r"^\s*(?:import|from)\s+lakehouse_tool\b", re.MULTILINE)
+MODULE = HELPER[:-3]
+
+
+def _is_main_test(node):
+    """``__name__ == "__main__"`` in either order, or ``__name__ in (...)``."""
+    names = [n for n in ast.walk(node) if isinstance(n, ast.Name) and n.id == "__name__"]
+    consts = [n for n in ast.walk(node) if isinstance(n, ast.Constant) and n.value == "__main__"]
+    return bool(names and consts)
+
+
+QUIET = (ast.Import, ast.ImportFrom, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef,
+         ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Pass)
+
+
+def _quiet(node):
+    """Whether a top-level statement only imports, defines or assigns: guarded imports and
+    definitions included, a docstring too."""
+    if isinstance(node, QUIET):
+        return True
+    if isinstance(node, ast.Expr):
+        return isinstance(node.value, ast.Constant)
+    if isinstance(node, ast.If):
+        return not _is_main_test(node.test) and all(map(_quiet, node.body + node.orelse))
+    if isinstance(node, ast.Try):
+        blocks = node.body + node.orelse + node.finalbody
+        blocks += [s for handler in node.handlers for s in handler.body]
+        return all(map(_quiet, blocks))
+    return False
+
+
+def runnable(text):
+    """Whether a script does something when run: a shebang, a main block, or any top-level
+    statement beyond imports, definitions, assignments and its docstring. A file that does not
+    parse is judged by its text."""
+    if text.lstrip("\ufeff").startswith("#!"):
+        return True
+    try:
+        tree = ast.parse(text.lstrip("\ufeff"))
+    except (SyntaxError, ValueError):
+        return ENTRY_POINT.search(text) is not None
+    return not all(map(_quiet, tree.body))
+
+
+def imports_helper(text):
+    """Whether a script imports the shared helper, in any form, or names it as a string (as
+    importlib.import_module does). A file that does not parse is judged by its text."""
+    try:
+        tree = ast.parse(text.lstrip("\ufeff"))
+    except (SyntaxError, ValueError):
+        return re.search(r"\b" + MODULE + r"\b", text) is not None
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import) and any(
+                MODULE in a.name.split(".") for a in node.names):
+            return True
+        if isinstance(node, ast.ImportFrom) and (
+                MODULE in (node.module or "").split(".")
+                or any(a.name == MODULE for a in node.names)):
+            return True
+        if isinstance(node, ast.Constant) and node.value == MODULE:
+            return True
+    return False
 
 
 def leading_comments(text):
@@ -91,7 +152,7 @@ def parse_header(text):
 def header_problems(text):
     header = parse_header(text)
     if header is None:
-        if not ENTRY_POINT.search(text):
+        if not runnable(text):
             return []                       # a module the tools import
         return ["no '# Tool:' header and no '# Tool helper:' line before the first code line"]
     if "malformed" in header:
@@ -130,7 +191,7 @@ def tools(skills_dir):
         if path.suffix == ".py":
             text = path.read_bytes().decode("utf-8", "replace")
             header = parse_header(text)
-            if header is None and not ENTRY_POINT.search(text):
+            if header is None and not runnable(text):
                 continue
             if not (header and header.get("helper")):
                 yield path, text
@@ -142,7 +203,8 @@ def problems(skills_dir):
         if path.suffix == ".py":
             text = path.read_bytes().decode("utf-8", "replace")
             found += ["%s: %s" % (path, p) for p in header_problems(text)]
-            if IMPORTS_HELPER.search(text) and not (path.parent / HELPER).is_file():
+            beside = (path.parent / HELPER).is_file()
+            if path.name != HELPER and not beside and imports_helper(text):
                 found.append("%s: imports %s but no copy of it sits beside it" % (path, HELPER))
         elif os.access(path, os.X_OK) or path.read_bytes()[:2] == b"#!":
             found.append("%s: a runnable file under scripts/ is a .py tool with a header" % path)

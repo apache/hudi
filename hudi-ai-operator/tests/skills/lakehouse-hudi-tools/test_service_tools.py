@@ -27,6 +27,7 @@ import json
 import sys
 import types
 import unittest
+from unittest import mock
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -153,7 +154,19 @@ fake.HudiTable, fake.HudiCoreError = HudiTable, HudiCoreError
 fake.HudiTableNotFoundError = HudiTableNotFoundError
 fake.HudiTimeline = Timeline
 fake.__version__ = "0.8.0"
-sys.modules["hudi"] = fake
+
+# The fake stands in for hudi-rs only while this module's tests run, so that other test modules
+# in the same run see the real package (the tools import hudi when they open a table).
+_HUDI = mock.patch.dict(sys.modules, {"hudi": fake})
+
+
+def setUpModule():
+    _HUDI.start()
+
+
+def tearDownModule():
+    _HUDI.stop()
+
 
 import clean_show  # noqa: E402
 import clustering_plan_show  # noqa: E402
