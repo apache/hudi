@@ -23,10 +23,25 @@ Use for settings specific to a writer or job. Reuse
 
 ## Hudi
 
-Ask for the writer's sanitized properties as pasted text or a file if missing.
-Leave this section unknown while other lookups continue. Never request credentials
-or the table's stored configuration. Use one call, passing pasted text on standard
-input as data, never as a shell argument or executable text.
+For a writer index question on a Hudi-managed non-native format such as Iceberg,
+reuse or run [`table_desc`](table-config.md) even without a writer file.
+
+- Report each nonempty `hoodie.index.type` or `hoodie.index.class` as stored.
+  Spark SQL and non-overwrite Spark datasource writes inherit each stored key
+  unless the writer overrides it. Show supplied overrides alongside stored
+  values. A configured index class takes precedence over the type.
+- If neither key is set after merging options, Spark defaults to `GLOBAL_SIMPLE`
+  on a table with a record key and partition fields that the key generator uses.
+  State this as a conditional default when writer options are unknown. If the
+  tool omits either key, its absence from storage is unverified.
+- Keep this rule specific to non-native formats and Spark. A metadata
+  `record_index` partition alone cannot establish a writer's choice.
+
+Ask for sanitized writer properties only for information still needed about
+the job. Leave missing overrides unknown while other lookups continue. Never
+request credentials or stored table properties. Use one call for supplied
+settings, passing pasted text on standard input as data, never as a shell
+argument or executable text.
 
 ```sh
 python3 "$HUDI/writer_props_read.py" --file "$file"
@@ -34,10 +49,9 @@ python3 "$HUDI/writer_props_read.py" --stdin
 ```
 
 Return the normalized key, safe value and source for relevant settings. Preserve
-parse warnings and conflicting entries. For example, pass an explicit
-`hoodie.index.type` or Flink `index.type` to [index inventory](index-inventory.md).
-Distinguish a supplied setting from a verified runtime value. Never infer a
-writer choice from a metadata partition or an engine default.
+parse warnings and conflicting entries. Pass `hoodie.index.type`,
+`hoodie.index.class` or Flink `index.type` to [index inventory](index-inventory.md).
+Distinguish stored values, supplied settings and defaults from verified runtime use.
 
 ## Iceberg
 

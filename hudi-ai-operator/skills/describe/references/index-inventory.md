@@ -21,7 +21,8 @@ limitations under the License.
 Use to inventory record lookup and data skipping. Reuse
 [format detection](table-format-detection.md). For a question only about the
 configured Hudi writer index, use [writer properties](writer-properties.md)
-alone. Metadata cannot establish which index the writer uses.
+and any table settings it calls for. A metadata partition cannot establish
+which index the writer uses.
 
 An inventory always has **Write side** and **Read side**. For each entry give
 the name, state, covered columns or expression, what it can speed up and the
@@ -37,14 +38,17 @@ python3 "$HUDI/index_defs_read.py" --path "$path"
 
 - **Write side.** Use [writer properties](writer-properties.md) for the
   configured lookup index and [table configuration](table-config.md) for its
-  record key. If the setting is unavailable, ask for it and mark the writer
-  choice unknown.
+  record key. On Hudi-managed non-native formats, include the stored index
+  type or class from `table_desc`, any Spark overrides and the conditional
+  `GLOBAL_SIMPLE` default when applicable. Mark unverified runtime choices
+  unknown.
 - **Read side.** Read metadata enablement and partition sizes from the first
   call. Match partitions and file group counts from the second with definitions,
   types and source fields from the third by index name. Keep the reported state.
   Distinguish a definition, a partition being built and an available index.
-  For `record_index` cite the completed metadata compaction instant with the
-  group count. A null count stays unknown even if the instant is present.
+  For `record_index` use the count from the latest slices. Report the metadata
+  compaction instant separately if present. A compaction can touch only some
+  groups. A null count stays unknown.
   File group counts prove neither column coverage nor query use.
 - Explain column statistics as file pruning, partition statistics as partition
   pruning, bloom filters as candidate file filtering, and record indexes as

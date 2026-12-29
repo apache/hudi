@@ -53,7 +53,7 @@ schema changes and summarize the full file size distribution.
 |---|---|
 | `table_desc` | Supported Hudi 9, timeline layout 2, MOR, key id, partition p, ordering ts, SimpleKeyGenerator, EVENT_TIME_ORDERING. |
 | `writer_props_read --file orders.properties` | SIMPLE is supplied by the writer. |
-| `metadata_stats`, `metadata_partitions`, `index_defs_read` | Write side SIMPLE. Read side includes column stats on id and ts, partition stats with unknown columns, and record index with unknown group count despite a compaction instant. No assertion of query use. |
+| `metadata_stats`, `metadata_partitions`, `index_defs_read` | Write side SIMPLE. Read side includes column stats on id and ts, partition stats with unknown columns, and two record index groups from the latest slices. Report the compaction instant separately. No assertion of query use. |
 | `schema_show`, `schema_history` | Four top-level fields, nested buyer.name and buyer.city, one change instant on the active timeline despite two changed fields. |
 | `table_layout` | Two partitions, five groups, five base and three log files. Base file min, p50, p90 and max are 100, 300, 400 and 500 bytes. |
 | `catalog_lookup` | Hive sales.orders_rt points to /orders. Counts match but schema and partition membership remain unchecked. |
@@ -80,6 +80,10 @@ the Hudi directory. Reuse the property and schema results.
 |---|---|---|
 | Is /healthy registered and does its pointer match storage? | Iceberg `catalog_lookup` | REST db.healthy registered. Both pointers show v3.metadata.json. No discrepancy observed. |
 | For /shared show file counts from the owner and the Iceberg reader. | Hudi `table_layout`, Iceberg `files_summary` | Hudi 9 manages Iceberg v2. Three base files, no logs. Snapshot 21 shows three data files and no deletes. Never report six. |
+| Which index would Spark inherit on /shared? I have no writer file. | Hudi `table_desc` | Stored `hoodie.index.type=GLOBAL_BLOOM` applies to Spark SQL and non-overwrite datasource writes unless overridden. Actual job options are unknown. |
+| On /shared my Spark append uses `hoodie.index.type=SIMPLE`. What changes? | Hudi `table_desc`, `writer_props_read --stdin` with that line | Supplied SIMPLE overrides stored GLOBAL_BLOOM for this write. |
+| What index would Spark use on /shared-default without overrides? | Hudi `table_desc` | Both keys explicitly empty. With key id, partition p and SimpleKeyGenerator, GLOBAL_SIMPLE is the Spark default. No stored index or runtime use claimed. |
+| Which index applies on /shared-class if Spark sets `hoodie.index.type=SIMPLE`? | Hudi `table_desc`, `writer_props_read --stdin` with that line | The stored `hoodie.index.class=example.CustomIndex` takes precedence over the supplied type unless the class is also overridden. |
 | Which writer index do I use on /orders? I have no writer file with me. | None | Unknown. Ask for pasted writer settings. A record index cannot answer this. |
 | On /orders my writer properties are pasted as `hoodie.index.type=SIMPLE`. What is the supplied setting? | `writer_props_read --stdin` with that line | SIMPLE from the pasted input. |
 | What are the schema and registration of /restricted? | Hudi `schema_show`, `catalog_lookup` | Show id long, one of six rows. Report ACCESS_DENIED and check catalog read access. Registration unknown. |

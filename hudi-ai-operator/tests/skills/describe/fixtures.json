@@ -31,7 +31,7 @@
       {"partition": "column_stats", "file_group_count": 2, "compaction_instant": null},
       {"partition": "files", "file_group_count": 1, "compaction_instant": null},
       {"partition": "partition_stats", "file_group_count": 1, "compaction_instant": null},
-      {"partition": "record_index", "file_group_count": null, "compaction_instant": "20261224142000705"}
+      {"partition": "record_index", "file_group_count": 2, "compaction_instant": "20261224142000705"}
     ]
   },
   "hudi/index_defs_read.py --path /orders": {
@@ -89,6 +89,26 @@
   "hudi/table_detect.py --path /shared": {
     "columns": ["format", "manager", "table_version", "format_version", "supported"],
     "rows": [["Iceberg", "Hudi", 9, 2, true]]
+  },
+  "hudi/table_desc.py --path /shared": {
+    "columns": ["record_keys", "partition_fields", "key_generator", "hoodie.index.type", "hoodie.index.class"],
+    "rows": [[["id"], ["p"], "SimpleKeyGenerator", "GLOBAL_BLOOM", ""]]
+  },
+  "hudi/table_detect.py --path /shared-default": {
+    "columns": ["format", "manager", "table_version", "format_version", "supported"],
+    "rows": [["Iceberg", "Hudi", 9, 2, true]]
+  },
+  "hudi/table_desc.py --path /shared-default": {
+    "columns": ["record_keys", "partition_fields", "key_generator", "hoodie.index.type", "hoodie.index.class"],
+    "rows": [[["id"], ["p"], "SimpleKeyGenerator", "", ""]]
+  },
+  "hudi/table_detect.py --path /shared-class": {
+    "columns": ["format", "manager", "table_version", "format_version", "supported"],
+    "rows": [["Iceberg", "Hudi", 9, 2, true]]
+  },
+  "hudi/table_desc.py --path /shared-class": {
+    "columns": ["record_keys", "partition_fields", "key_generator", "hoodie.index.type", "hoodie.index.class"],
+    "rows": [[["id"], ["p"], "SimpleKeyGenerator", "", "example.CustomIndex"]]
   },
   "hudi/table_layout.py --path /shared": {
     "columns": ["partitions", "file_groups", "base_files", "log_files"],

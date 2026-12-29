@@ -34,6 +34,12 @@ field order. An explicit empty partition list means unpartitioned. A missing
 ordering field alone establishes neither merge mode nor record order. Flag
 conflicts with detection before relying on either value.
 
+For a Hudi-managed table with a non-native format such as Iceberg, also report
+any stored `hoodie.index.type` and `hoodie.index.class` from `table_desc`.
+Distinguish explicitly unset keys from keys the tool does not expose. Use
+[writer properties](writer-properties.md) to explain Spark inheritance and
+overrides.
+
 ## Iceberg
 
 ```sh
