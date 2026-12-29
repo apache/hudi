@@ -162,10 +162,12 @@ class TestSortOperatorGen {
     computer.putKey(GenericRowData.of(StringData.fromString("abcdefhz")), other, 0);
 
     // Assuming three bytes per segment would read "ij" instead of "gh" or run past the last segment.
-    for (BinaryStringData value : Arrays.asList(
+    for (BinaryStringData input : Arrays.asList(
         BinaryStringData.fromAddress(segments, 0, 11),
         BinaryStringData.fromAddress(new MemorySegment[] {first, second}, 0, 8))) {
+      BinaryStringData value = spy(input);
       computer.putKey(GenericRowData.of(value), key, 0);
+      verify(value, never()).toBytes();
       assertArrayEquals(new byte[] {0, 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'}, key.getArray());
       assertTrue(computer.compareKey(key, 0, other, 0) < 0);
     }
@@ -191,10 +193,13 @@ class TestSortOperatorGen {
     NormalizedKeyComputer computer = generator.generateNormalizedKeyComputer("TestSortComputer").newInstance(loader);
     RecordComparator comparator = generator.generateRecordComparator("TestSortComparator").newInstance(loader);
 
-    // BIGINT and the two null markers leave six bytes, ending inside the two-byte UTF-8 character.
+    // The string starts in the second fixed-size page. BIGINT and the two null markers leave
+    // six bytes, ending inside the two-byte UTF-8 character on the third page.
     MemorySegment[] segments = {
-        MemorySegmentFactory.wrap("_____abc".getBytes(StandardCharsets.UTF_8)),
-        MemorySegmentFactory.wrap("deétail".getBytes(StandardCharsets.UTF_8))
+        MemorySegmentFactory.wrap("____".getBytes(StandardCharsets.UTF_8)),
+        MemorySegmentFactory.wrap("_abc".getBytes(StandardCharsets.UTF_8)),
+        MemorySegmentFactory.wrap("deé".getBytes(StandardCharsets.UTF_8)),
+        MemorySegmentFactory.wrap("tail".getBytes(StandardCharsets.UTF_8))
     };
     BinaryStringData value = spy(BinaryStringData.fromAddress(segments, 5, 11));
     GenericRowData row1 = GenericRowData.of(0L, value);
