@@ -129,7 +129,7 @@ class TestMetadata(unittest.TestCase):
         invoke("bootstrap_mapping_show", self.path, error="CAPABILITY_NOT_AVAILABLE")
         self.metadata.get_file_slices.assert_not_called()
 
-    def test_latest_compaction_only(self):
+    def test_latest_slices_and_compaction(self):
         self.metadata.get_file_slices.return_value = [
             Mock(
                 partition_path=p,
@@ -141,14 +141,14 @@ class TestMetadata(unittest.TestCase):
             for p in ("files", "record_index")
         ]
         self.timeline.get_completed_commits.return_value = [SimpleNamespace(timestamp=t) for t in ("4", "3", "1")]
-        stats = [{"fileId": key} for key in ("a", "a", "b")]
+        stats = [{"fileId": "live"}]
         self.timeline.get_instant_metadata_in_json.side_effect = [
             '{"operationType":"INSERT"}',
             json.dumps({"operationType": "COMPACT", "partitionToWriteStats": {"record_index": stats}}),
         ]
         result = invoke("metadata_partitions", self.path)["rows"]
         self.assertEqual(
-            result[-1], {"partition": "record_index", "file_group_count": 2, "compaction_instant": "3"}
+            result[-1], {"partition": "record_index", "file_group_count": 1, "compaction_instant": "3"}
         )
         self.timeline.get_completed_commits.assert_called_once_with(desc=True)
         self.assertEqual(result[1]["file_group_count"], 1)
@@ -156,6 +156,22 @@ class TestMetadata(unittest.TestCase):
         self.assertTrue(output["truncated"])
         self.assertEqual(output["rows"][1]["file_count"], 2)
         self.assertEqual(output["rows"][1]["total_size_bytes"], 100)
+
+    def test_record_index_includes_shards_untouched_by_compaction(self):
+        self.metadata.get_file_slices.return_value = [
+            Mock(partition_path="record_index", file_id=key) for key in ("a", "b", "b", "c")
+        ]
+        record = invoke("metadata_partitions", self.path)["rows"][-1]
+        self.assertEqual(record, {"partition": "record_index", "file_group_count": 3, "compaction_instant": None})
+        self.timeline.get_completed_commits.return_value = [SimpleNamespace(timestamp="2")]
+        for stats in ({"record_index": [{"fileId": "a"}]}, {}):
+            with self.subTest(stats=stats):
+                self.timeline.get_instant_metadata_in_json.return_value = json.dumps(
+                    {"operationType": "COMPACT", "partitionToWriteStats": stats}
+                )
+                record = invoke("metadata_partitions", self.path, "--require-compaction")["rows"][-1]
+                self.assertEqual(record["file_group_count"], 3)
+                self.assertEqual(record["compaction_instant"], "2")
 
     def test_compaction_unavailable(self):
         self.assertIsNone(invoke("metadata_partitions", self.path)["rows"][-1]["file_group_count"])

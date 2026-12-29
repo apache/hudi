@@ -55,8 +55,9 @@ readable through PyArrow's filesystem for the table URI.
 
 The direct reads use the table's registered partitions, the metadata table's latest file
 slices and completed commits, and the JSON index definitions at the table's configured path.
-This measures the current slices, excluding obsolete versions. The record index count can
-be unknown before compaction or when the latest compaction has no record index writes.
+The file group count uses distinct file IDs in the latest slices, including for the record
+index. A registered record index with no visible groups has a null count. The latest
+metadata compaction may touch only some shards, so its timestamp is reported separately.
 With `--require-compaction`, a registered record index with no visible completed compaction
 returns `INSTANT_NOT_FOUND`. On version 6 an early metadata compaction can leave older
 slices visible in the bindings. If the latest delta references files missing from those

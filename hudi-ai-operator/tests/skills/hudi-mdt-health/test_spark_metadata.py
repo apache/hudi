@@ -100,7 +100,9 @@ class TestSparkMetadata(unittest.TestCase):
             self.assertEqual((row["file_count"], row["size_bytes"]), (count, size), name)
         groups = invoke("metadata_partitions", path)["rows"]
         self.assertEqual({r["partition"] for r in groups}, {r["partition"] for r in stats})
-        self.assertEqual(next(r["file_group_count"] for r in groups if r["partition"] == "files"), 1)
+        counts = {r["partition"]: r["file_group_count"] for r in groups}
+        self.assertEqual(counts["files"], 1)
+        self.assertEqual(counts["record_index"], 2)
         indexes = invoke("index_defs_read", path)["rows"]
         self.assertIn("ts", next(r["source_columns"] for r in indexes if r["index_name"] == "column_stats"))
         self.spark.sql(f"CREATE TABLE {path.name} USING hudi LOCATION '{path}'")

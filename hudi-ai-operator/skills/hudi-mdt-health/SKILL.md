@@ -35,7 +35,7 @@ non-partitioned table use `--partition ''`. These lookups do not need writer pro
 | Question | Command | How to read the result |
 |---|---|---|
 | Is metadata enabled and how big is it? | `uv run scripts/metadata_stats.py --path "$T"` | `enabled` means the files index is initialized. Read `total_size_bytes` once. Each partition's `file_count` and `size_bytes` include base and log files in the latest slices. |
-| How many file groups back each metadata partition? | `uv run scripts/metadata_partitions.py --path "$T"` | For `record_index`, cite `compaction_instant`. A null count means the latest completed compaction did not supply a count. Never substitute the number of recently written shards. |
+| How many file groups back each metadata partition? | `uv run scripts/metadata_partitions.py --path "$T"` | Count distinct file IDs in the latest slices. For `record_index`, a null count means no groups were visible. The latest metadata `compaction_instant` may cover only some shards. |
 | Which columns define an index? | `uv run scripts/index_defs_read.py --path "$T"` | Read `index_name`, `index_type` and ordered `source_columns`. A definition alone does not establish readiness. |
 | What files does metadata list? | `uv run scripts/metadata_list_files.py --path "$T" --partition "$P"` | `file_path` is a name relative to the data partition. |
 | Which columns have statistics? | `uv run scripts/metadata_colstats.py --path "$T" --partition "$P" --columns-only` | Only columns with a recorded null count appear. For per-file bounds and null counts replace `--columns-only` with `--column "$C"` and optionally `--file "$F"`. |

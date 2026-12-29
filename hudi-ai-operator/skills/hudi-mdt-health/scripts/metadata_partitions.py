@@ -29,17 +29,12 @@ from collections import defaultdict
 from metadata_cli import Parser, ToolError, run
 
 
-def record_index_groups(timeline):
-    # Delta commits only describe the shards touched by a write. Even the
-    # newest compaction can predate initialization of the record index.
+def latest_compaction(timeline):
     for instant in timeline.get_completed_commits(desc=True):
         commit = json.loads(timeline.get_instant_metadata_in_json(instant))
-        if commit.get("operationType") != "COMPACT":
-            continue
-        writes = commit["partitionToWriteStats"].get("record_index")
-        count = len({stat["fileId"] for stat in writes}) if writes else None
-        return count, instant.timestamp
-    return None, None
+        if commit.get("operationType") == "COMPACT":
+            return instant.timestamp
+    return None
 
 
 def partitions(args, table):
@@ -54,12 +49,15 @@ def partitions(args, table):
     for name in sorted(table.partitions):
         count, instant = len(groups[name]), None
         if name == "record_index":
-            count, instant = record_index_groups(timeline)
+            # Compaction only rewrites shards with logs. Count the latest
+            # slices even before compaction, and withhold an unobserved count.
+            count = count or None
+            instant = latest_compaction(timeline)
             if instant is None and args.require_compaction:
                 raise ToolError(
                     "INSTANT_NOT_FOUND",
                     "No completed metadata compaction is available.",
-                    "Omit --require-compaction to list partitions with an unknown record index count.",
+                    "Omit --require-compaction to list partitions without a compaction timestamp.",
                 )
         rows.append({"partition": name, "file_group_count": count, "compaction_instant": instant})
     return columns, rows
