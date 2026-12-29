@@ -76,7 +76,8 @@ def runtime_totals(metadata):
             continue
         if not isinstance(runtime, dict):
             raise lt.ToolError("TABLE_NOT_READABLE", "A write statistic's runtimeStats is not "
-                               "an object.", "The instant file may be corrupt.")
+                               "an object.", "The instant file may be corrupt; inspect it with "
+                               "timeline_inspect.py --instant.")
         for field in RUNTIME_FIELDS:
             if runtime.get(field) is not None:
                 totals[field] = (totals[field] or 0) + ts.num(runtime, field)

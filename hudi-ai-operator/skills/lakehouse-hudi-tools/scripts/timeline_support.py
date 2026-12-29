@@ -35,6 +35,9 @@ import lakehouse_tool as lt
 # hudi-rs reads the archived timeline only when the table is opened with this option.
 ARCHIVE_OPTION = "hoodie.internal.timeline.archived.enabled"
 WRITE_ACTIONS = ("commit", "deltacommit", "replacecommit")
+ACTIONS = ("commit", "deltacommit", "replacecommit", "clean", "rollback", "restore", "savepoint",
+           "compaction", "logcompaction", "clustering")
+STATES = ("requested", "inflight", "completed")
 ACTIVE, ARCHIVED = "active", "archived"
 # The previous commit that a write statistic records for a new file group.
 NULL_COMMIT = "null"
@@ -110,6 +113,30 @@ def instant_arg(value):
 instant_arg.__name__ = "instant time"
 
 
+def metadata_table_path(path):
+    """Where a table keeps its metadata table: hudi-rs opens it as a table of its own at this
+    base path (its is_metadata_table() tests for the same suffix)."""
+    return path.rstrip("/") + "/.hoodie/metadata"
+
+
+def open_metadata_table(path, archived=False):
+    open_table(path)  # the data table must exist and be readable first
+    mdt = metadata_table_path(path)
+    try:
+        return open_table(mdt, archived=archived)
+    except lt.ToolError as exc:
+        if exc.code != "TABLE_NOT_FOUND":
+            raise
+        raise lt.ToolError("TABLE_NOT_FOUND", "The table at %s has no metadata table." % path,
+                           "Leave out the metadata table option, or enable the metadata table "
+                           "on the writer (hoodie.metadata.enable).") from None
+
+
+def state_order(state):
+    """Position of a state in requested, inflight, completed; any other comes last."""
+    return STATES.index(state) if state in STATES else len(STATES)
+
+
 def state_name(instant):
     """``requested``, ``inflight`` or ``completed``; hudi-rs gives a completed state as ''."""
     return instant.state or "completed"
@@ -127,6 +154,9 @@ class Entry:
         self.state = state_name(raw)
         self.completion_time = raw.completion_time
 
+    def row(self):
+        return [self.instant, self.action, self.state, self.completion_time, self.timeline]
+
 
 def in_window(instant, start, end):
     """Both ends included. The procedures' findInstantsInRange leaves the start out."""
@@ -143,15 +173,17 @@ def active_entries(timeline, actions=None, states=None):
     return [Entry(i, ACTIVE) for i in raw]
 
 
-def archived_entries(timeline):
-    """The completed entries of the archived timeline. The archive of table version 6 keeps each
-    instant's requested and inflight entries beside its completed one; that of 8 and 9, as
-    hudi-rs reads it, only the completed ones. Listing the completed entries treats both alike
-    without the tool working out which entries belong to one instant."""
+def archived_entries(timeline, completed_only=True):
+    """The archived timeline: its completed entries, or with ``completed_only=False`` every
+    entry hudi-rs returns. The archive of table version 6 keeps each instant's requested and
+    inflight entries beside its completed one; that of 8 and 9, as hudi-rs reads it, only the
+    completed ones. Listing the completed entries treats both alike without the tool working
+    out which entries belong to one instant."""
     get_archived = require(timeline, "get_archived_instants", "read the archived timeline",
                            TRACKED["archive"])
     raw = lt.hudi_call("reading the archived timeline", get_archived)
-    return [e for e in (Entry(i, ARCHIVED) for i in raw) if e.state == "completed"]
+    entries = [Entry(i, ARCHIVED) for i in raw]
+    return [e for e in entries if e.state == "completed"] if completed_only else entries
 
 
 def list_entries(timeline, actions=None, states=None, include_archived=False,
@@ -223,8 +255,33 @@ def read_metadata(timeline, entry):
         raise lt.ToolError("TABLE_NOT_READABLE",
                            "The contents of instant %s (%s) are not well-formed commit metadata."
                            % (entry.instant, entry.action),
-                           "The instant file may be corrupt.")
+                           "The instant file may be corrupt; see its contents with "
+                           "timeline_inspect.py --instant %s." % entry.instant)
     return metadata
+
+
+def show_metadata(timeline, entry):
+    """(contents, warning) of an instant for showing it: the parsed JSON, the text as hudi-rs
+    returned it when it is not JSON, or ``None`` for an empty file or one hudi-rs cannot read,
+    in which case the warning says why."""
+    try:
+        text = _read_text(timeline, entry)
+    except lt.ToolError as exc:
+        return None, "Instant %s (%s, %s): %s" % (entry.instant, entry.action, entry.state,
+                                                  exc.message)
+    if not text:
+        return None, None
+    try:
+        contents, too_deep = json.loads(text), False
+    except RecursionError:
+        contents, too_deep = None, True
+    except ValueError:
+        return text, ("Instant %s (%s, %s) is not JSON; its text is shown as it is."
+                      % (entry.instant, entry.action, entry.state))
+    if too_deep or _too_deep(contents, MAX_SHOWN_DEPTH):
+        return None, ("Instant %s (%s, %s) is nested more than %d levels deep and is not shown."
+                      % (entry.instant, entry.action, entry.state, MAX_SHOWN_DEPTH))
+    return contents, None
 
 
 def _too_deep(value, limit):
@@ -316,7 +373,8 @@ def num(stat, field):
         return 0
     if not _is_count(value):
         raise lt.ToolError("TABLE_NOT_READABLE", "A write statistic's %s is not a number." % field,
-                           "The instant file may be corrupt.")
+                           "The instant file may be corrupt; inspect it with timeline_inspect.py "
+                           "--instant.")
     return int(value)
 
 

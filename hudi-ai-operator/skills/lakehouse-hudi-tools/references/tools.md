@@ -47,6 +47,7 @@ Every tool prints one JSON object (see the [README](../README.md)). In all of th
 | `commit_showpartitions.py` | `commit-detail` | Which partitions some commits wrote, and how much |
 | `commit_write_stats.py` | `commit-detail` | The totals of one commit |
 | `write_amplification.py` | `write-activity`, `write-performance-analysis`, `layout-tuning` | How much is rewritten per updated record |
+| `timeline_inspect.py` | `write-activity`, `table-service-activity`, `pending-actions`, `metadata-table-activity` and others | What is on the timeline, and what one instant holds |
 
 The tools from `commits_show.py` on read the timeline through `hudi-rs` calls that no release has
 yet. With `hudi-rs` 0.7.0 they return `CAPABILITY_NOT_AVAILABLE`: offer the Spark SQL procedure
@@ -321,3 +322,45 @@ records still count in `Total`. Delta commits are left out unless `--include-del
 passed, so on a merge-on-read table the default shows compactions and clusterings only. `--limit`
 counts commits: the `Total` row is extra and covers only the commits listed. One commit that
 cannot be read fails the call with `TABLE_NOT_READABLE`; narrow it with `--start` and `--end`.
+
+## timeline_inspect.py
+
+**When.** For the timeline itself: pending or old instants, the contents of one, the history of a
+file group or partition, the metadata table's timeline. Port of hudi-cli `timeline show`,
+`metadata timeline show`, `commits show_inflights`, `show archived commits`, `diff file`,
+`diff partition` and `repair show empty commit metadata`; the procedures are `show_timeline` and
+`show_inflight_commits`.
+
+```sh
+uv run "$HUDI/timeline_inspect.py" --path "$path" [--action clean] [--state pending|completed] [--min-age-minutes N] [--start T] [--end T] [--include-archived|--archived-only] [--limit N]
+uv run "$HUDI/timeline_inspect.py" --path "$path" --instant "$instant" [--action clean] [--include-archived]
+uv run "$HUDI/timeline_inspect.py" --path "$path" --file-group "$file_id" [--partition "$partition"] [--include-archived]
+uv run "$HUDI/timeline_inspect.py" --path "$path" --trace-partition "$partition" [--include-archived]
+uv run "$HUDI/timeline_inspect.py" --path "$path" --file "$file_name" [--partition "$partition"]
+uv run "$HUDI/timeline_inspect.py" --path "$path" --archive-entries [--action commit] [--limit N]
+uv run "$HUDI/timeline_inspect.py" --path "$path" --empty-metadata [--include-archived]
+```
+
+`--metadata-table` reads the metadata table's timeline in every mode but `--file`.
+
+**Returns**, for the list: `instant`, `action`, `state` (`requested`, `inflight`, `completed`),
+`completion_time`, `timeline`, newest first. `--instant` and `--archive-entries` add `metadata`,
+the contents as JSON; `--empty-metadata` adds `error`. `--file-group` and `--trace-partition`
+return `instant`, `action`, `completion_time`, `timeline`, `event` (`written` or `replaced`),
+`partition`, `file_id`, `path`, `previous_commit`, `num_writes`, `num_inserts`,
+`num_update_writes`, `num_deletes`, `total_errors`, `total_log_blocks`,
+`total_corrupt_log_blocks`, `total_rollback_blocks`, `total_log_records`,
+`total_updated_records_compacted`, `total_bytes_written`. `--file` returns `file`, `kind` (`base`
+or `log`), `partition`, `file_id`, `base_instant`, `size_bytes`, `replaced_by`,
+`pending_compaction`, `pending_clustering`.
+
+**Reading it.** Each instant is listed once, in the latest state it reached. The list always
+carries a gap: when each state was reached is unknown, only the completion time is, and on table
+version 6 not even that. The archive adds completed instants only; `--archive-entries` shows the
+requested and inflight ones too on version 6, and on version 8 or later a gap says that `hudi-rs`
+lists only the completed ones. A null `metadata` with a warning is one that could not be read. A trace skips a commit it cannot
+read, with a warning, so its history may be incomplete. In `--empty-metadata` a null `error` is an
+empty file and any other says why the metadata could not be read. `--file` finds only files of
+the slices the latest snapshot retains: `INVALID_ARGUMENT` for one the cleaner removed, whose
+history `--file-group` still shows. `INSTANT_NOT_FOUND` means the timeline read has no such
+instant; `TABLE_NOT_FOUND` with `--metadata-table`, that the table has no metadata table.

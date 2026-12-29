@@ -165,6 +165,7 @@ if __name__ == "__main__":
 
 | Tool | Returns | Replaces |
 |---|---|---|
+| `timeline_inspect.py` | Instants of the active, archived or metadata-table timeline; one instant's contents (`--instant`); the history of a file group or partition (`--file-group`, `--trace-partition`); the slice holding a file (`--file`); every archived entry (`--archive-entries`); completed commits with empty metadata (`--empty-metadata`) | `timeline show`, `metadata timeline show`, `commits show_inflights`, `show archived commits`, `diff file`, `diff partition`, `repair show empty commit metadata`; `show_timeline`, `show_inflight_commits` |
 | `commits_show.py` | Totals of each completed commit; `--compare-path` lists the commits only one of two tables has | `commits show`, `commits showarchived`, `commits compare`; `show_commits`, `show_archived_commits` |
 | `commit_showpartitions.py` | Totals per partition of one or more commits | `commit showpartitions`; `show_commit_partitions` |
 | `commit_showfiles.py` | One row per file a commit wrote | `commit showfiles`; `show_commit_files` |
@@ -173,8 +174,11 @@ if __name__ == "__main__":
 
 `timeline_support.py` is the module they share. The listings take `--start`/`--end` (both
 included), `--include-archived` (its completed entries) and `--limit`, and list newest first. Tests:
-`tests/skills/lakehouse-hudi-tools/test_timeline_tools.py`.
+`tests/skills/lakehouse-hudi-tools/test_timeline_tools.py` (hudi-rs replaced by a fake) and
+`tests/skills/lakehouse-hudi-tools/integration/timeline/` (Spark-written tables of versions 6, 8
+and 9, compared with the Spark SQL procedures; `build_timeline_fixtures.py` builds them).
 
 The timeline tools use hudi-rs calls that no hudi-rs release has yet (apache/hudi-rs#1411,
 apache/hudi-rs#1412, apache/hudi-rs#1413, apache/hudi-rs#1403). With hudi-rs 0.7.0 they return
-`CAPABILITY_NOT_AVAILABLE`, so CI runs their unit tests with hudi-rs replaced by a fake.
+`CAPABILITY_NOT_AVAILABLE`, so CI runs their unit tests only; the Spark comparison runs against a
+hudi-rs build that has those calls, and joins the CI integration job once a release has them.
