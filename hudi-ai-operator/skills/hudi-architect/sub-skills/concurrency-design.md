@@ -61,15 +61,17 @@ Streamer and Structured Streaming set it themselves. For a custom application th
 ## Choose the lock provider
 
 Skip this for one process. First ask **what the platform already uses for locks**, and use that if
-it works for this storage. Otherwise:
+it works for this storage. On AWS with no lock service yet, ask **whether a managed service
+(DynamoDB) is acceptable**. Then choose:
 
 | Situation | Provider | Settings to ask for |
 | --- | --- | --- |
-| AWS | `org.apache.hudi.aws.transaction.lock.DynamoDBBasedImplicitPartitionKeyLockProvider` | `hoodie.write.lock.dynamodb.table`, `hoodie.write.lock.dynamodb.region` |
+| AWS, and a managed service is acceptable | `org.apache.hudi.aws.transaction.lock.DynamoDBBasedImplicitPartitionKeyLockProvider` | `hoodie.write.lock.dynamodb.table`, `hoodie.write.lock.dynamodb.region` |
 | ZooKeeper is available | `org.apache.hudi.client.transaction.lock.ZookeeperBasedImplicitBasePathLockProvider` | `hoodie.write.lock.zookeeper.url`, `hoodie.write.lock.zookeeper.port` |
-| S3, GCS or Azure with no lock service | `org.apache.hudi.client.transaction.lock.StorageBasedLockProvider`, from 1.0.2 | None. Needs the cloud bundle |
+| AWS without a managed service, or GCS or Azure with no lock service | `org.apache.hudi.client.transaction.lock.StorageBasedLockProvider`, from 1.0.2 | None. Needs the cloud bundle |
 
-- Offer the storage-based provider as a choice and say that it is newer than the others.
+- Say how mature each one is. DynamoDB has years of production use, so recommend it to a team that
+  wants a proven provider. The storage-based provider needs no extra service, but it is new.
 - Never use `FileSystemBasedLockProvider` on cloud storage or `InProcessLockProvider` across jobs.
 - The first two derive the lock from the table path, so every job must use the same path.
 

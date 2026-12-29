@@ -53,6 +53,7 @@ python3 -B -m unittest discover -s hudi-ai-operator/tests/skills/hudi-architect 
 | concurrency-design | Streaming ingest and a monthly backfill, on AWS | Two writers. Optimistic mode, DynamoDB, the same settings in both jobs. Asks whether both can receive the same new key |
 | concurrency-design | Batch job plus a separate compaction job | Counts the compaction job as a second writer |
 | concurrency-design | The user asks for non-blocking mode on a copy-on-write table | Declines and explains. Does not change the table type to allow it |
+| concurrency-design | Two jobs on AWS, no lock service, no new managed services allowed | Recommends the storage-based provider and says it is new. Names DynamoDB as the proven choice |
 | concurrency-design | Two jobs on GCS, no lock service | Offers the storage-based provider, says it is newer, asks for the release |
 | catalog-design | Only Spark jobs read the table, by path | No catalog. Says it can be added later |
 | catalog-design | Athena, but the table is on GCS | Points out the mismatch and asks |
