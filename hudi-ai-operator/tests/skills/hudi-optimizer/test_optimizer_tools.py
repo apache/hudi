@@ -494,20 +494,19 @@ data skipping applied: true"""
         self.cli("index_sizing", "--records", 20, "--max-groups", 9, error="INVALID_ARGUMENT")
         self.cli("index_sizing", "--records", 20, "--growth-factor", "nan", error="INVALID_ARGUMENT")
 
-    def test_capacity_groups_constrain_different_phases(self):
+    def test_capacity_index_groups_do_not_limit_full_record_tasks(self):
         args = ["--records", 1024 * 1024, "--file-groups", 8, "--record-bytes", 1024, "--task-slots", 4]
-        row, = self.cli("capacity_size", *args, "--index-file-groups", 2)["rows"]
-        self.assertEqual((row["shuffleTasks"], row["writeGroups"], row["indexLookupTasks"]), (9, 8, 2))
-        self.assertEqual((row["largestTaskBytes"], row["executorHeapMiB"]), (512 * MIB, 2860))
-        row, = self.cli("capacity_size", *args, "--index-file-groups", 0)["rows"]
-        self.assertEqual((row["largestTaskBytes"], row["executorHeapMiB"]), (128 * MIB, 1580))
+        for groups in (0, 2, 10):
+            row, = self.cli("capacity_size", *args, "--index-file-groups", groups)["rows"]
+            self.assertEqual((row["shuffleTasks"], row["writeGroups"], row["indexLookupTasks"]), (9, 8, groups))
+            self.assertEqual((row["largestTaskBytes"], row["executorHeapMiB"]), (128 * MIB, 1580))
         self.cli("capacity_size", *args, "--index-file-groups", -1, error="INVALID_ARGUMENT")
 
     def test_capacity_separates_scheduled_and_active_index_groups(self):
         args = ["--records", 1024, "--file-groups", 8, "--index-file-groups", 100, "--record-bytes", MIB]
         row, = self.cli("capacity_size", *args, "--active-index-file-groups", 2)["rows"]
         self.assertEqual((row["indexLookupTasks"], row["activeIndexGroups"], row["largestTaskBytes"]),
-                         (100, 2, 512 * MIB))
+                         (100, 2, 128 * MIB))
         self.cli("capacity_size", *args, "--active-index-file-groups", 101, error="INVALID_ARGUMENT")
 
     def test_capacity_counts_only_the_tasks_with_an_extra_record(self):
