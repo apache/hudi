@@ -20,7 +20,6 @@ package org.apache.hudi.table.lookup;
 
 import org.apache.hudi.common.function.SerializableSupplier;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
-import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.configuration.FlinkOptions;
@@ -82,8 +81,7 @@ public class HoodieLookupFunction extends LookupFunction implements Serializable
   private transient long nextLoadTime;
 
   private transient HoodieTableMetaClient metaClient;
-  private transient Option<HoodieInstant> currentCommit;
-  private transient Option<String> currentCompletionTime;
+  private transient String currentTimelineHash;
   private final Configuration conf;
   protected FunctionContext functionContext;
 
@@ -123,8 +121,7 @@ public class HoodieLookupFunction extends LookupFunction implements Serializable
     functionContext = context;
     cache = createCache();
     nextLoadTime = -1L;
-    currentCommit = Option.empty();
-    currentCompletionTime = Option.empty();
+    currentTimelineHash = null;
   }
 
   @Override
@@ -160,17 +157,21 @@ public class HoodieLookupFunction extends LookupFunction implements Serializable
     metaClient.reloadTableConfig();
     HoodieTimeline completedCommits = metaClient.reloadActiveTimeline()
         .getCommitsTimeline().filterCompletedInstants();
-    Option<HoodieInstant> latestCommit = completedCommits.lastInstant();
-    if (latestCommit.isEmpty()) {
+    if (completedCommits.empty()) {
+      // The last remaining commit may have been rolled back.
+      if (currentTimelineHash != null) {
+        cache.clear();
+        currentTimelineHash = null;
+      }
       scheduleNextLoad();
-      log.info("No commit instant found currently.");
+      log.info("No completed commits found.");
       return;
     }
-    // An earlier requested instant can complete after the last requested instant was cached.
-    Option<String> latestCompletionTime = completedCommits.getLatestCompletionTime();
-    if (latestCommit.equals(currentCommit) && latestCompletionTime.equals(currentCompletionTime)) {
+    // An out-of-order commit can leave both the last requested instant and the latest completion time unchanged.
+    String timelineHash = completedCommits.getTimelineHash();
+    if (timelineHash.equals(currentTimelineHash)) {
       scheduleNextLoad();
-      log.info("Ignore loading data because the commit instant {} has not changed.", latestCommit.get());
+      log.info("Skipping cache reload because the completed commits have not changed.");
       return;
     }
 
@@ -196,8 +197,7 @@ public class HoodieLookupFunction extends LookupFunction implements Serializable
           }
         }
         cache.flush();
-        currentCommit = latestCommit;
-        currentCompletionTime = latestCompletionTime;
+        currentTimelineHash = timelineHash;
         scheduleNextLoad();
         log.info("Loaded {} row(s) into lookup join cache", count);
         return;

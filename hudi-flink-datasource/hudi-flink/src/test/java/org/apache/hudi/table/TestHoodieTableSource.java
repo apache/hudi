@@ -28,6 +28,7 @@ import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.HoodieTableVersion;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
+import org.apache.hudi.common.table.timeline.HoodieTimeline;
 import org.apache.hudi.configuration.FlinkOptions;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.index.HoodieIndex;
@@ -343,18 +344,23 @@ public class TestHoodieTableSource {
   }
 
   @ParameterizedTest
-  @ValueSource(strings = {"COPY_ON_WRITE", "MERGE_ON_READ"})
-  void testLookupCacheRefreshAfterOutOfOrderCompletion(String tableType) throws Exception {
+  @CsvSource({"COPY_ON_WRITE, false", "MERGE_ON_READ, false", "COPY_ON_WRITE, true", "MERGE_ON_READ, true"})
+  void testLookupCacheRefreshAfterOutOfOrderCompletion(String tableType, boolean sameCompletionTime) throws Exception {
     Configuration conf = TestConfigurations.getDefaultConf(tempFile.getAbsolutePath());
     conf.set(FlinkOptions.TABLE_TYPE, tableType);
     conf.set(FlinkOptions.METADATA_ENABLED, false);
+    if (sameCompletionTime) {
+      conf.set(FlinkOptions.WRITE_TABLE_VERSION, HoodieTableVersion.SIX.versionCode());
+      conf.setString(HoodieTableConfig.TABLE_STORAGE_LAYOUT.key(), HoodieTableConfig.TableStorageLayout.DEFAULT.configValue());
+    }
     // Use separate partitions so the last write does not rewrite the earlier records.
     TestData.writeData(TestData.DATA_SET_SINGLE_INSERT, conf);
     TestData.writeData(TestData.DATA_SET_PART3, conf);
     TestData.writeData(TestData.DATA_SET_INSERT_SEPARATE_PARTITION, conf);
 
     HoodieTableMetaClient client = StreamerUtil.createMetaClient(conf);
-    HoodieInstant lateCommit = client.getCommitsTimeline().filterCompletedInstants().nthInstant(1).get();
+    HoodieTimeline commits = client.getCommitsTimeline().filterCompletedInstants();
+    HoodieInstant lateCommit = commits.nthInstant(1).get();
     HoodieCommitMetadata metadata = TestUtils.deleteInstantFile(client, lateCommit);
     RowData lateKey = GenericRowData.of(StringData.fromString("id3"));
     RowData lastKey = GenericRowData.of(StringData.fromString("id12"));
@@ -366,6 +372,17 @@ public class TestHoodieTableSource {
 
       // Complete the middle commit without changing the last requested instant.
       TestUtils.saveInstantAsComplete(client, lateCommit, metadata);
+      if (sameCompletionTime) {
+        // V6 derives completion times from the modification times of the instant files.
+        HoodieInstant lastCommit = commits.lastInstant().get();
+        StoragePath lateFile = new StoragePath(client.getTimelinePath(),
+            client.getInstantFileNameGenerator().getFileName(lateCommit));
+        StoragePath lastFile = new StoragePath(client.getTimelinePath(),
+            client.getInstantFileNameGenerator().getFileName(lastCommit));
+        client.getStorage().setModificationTime(lateFile, client.getStorage().getPathInfo(lastFile).getModificationTime());
+        HoodieTimeline updated = client.reloadActiveTimeline().getCommitsTimeline().filterCompletedInstants();
+        assertEquals(lastCommit.getCompletionTime(), updated.nthInstant(1).get().getCompletionTime());
+      }
       assertLookupAge(function.lookup(lateKey), 53);
       assertLookupAge(function.lookup(lastKey), 27);
     } finally {

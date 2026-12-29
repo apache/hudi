@@ -18,10 +18,13 @@
 
 package org.apache.hudi.table.lookup;
 
+import org.apache.hudi.client.HoodieFlinkWriteClient;
 import org.apache.hudi.configuration.FlinkOptions;
+import org.apache.hudi.util.FlinkWriteClients;
 import org.apache.hudi.util.StreamerUtil;
 import org.apache.hudi.utils.TestConfigurations;
 import org.apache.hudi.utils.TestData;
+import org.apache.hudi.utils.TestUtils;
 
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.table.data.GenericArrayData;
@@ -89,6 +92,37 @@ class TestHoodieLookupFunction {
       assertEquals(0, reader.openCount, "The reader should not open when no completed commit exists");
       assertTrue(getNextLoadTime(function) >= beforeLoad + Duration.ofDays(1).toMillis(),
           "The next lookup reload check should be delayed by the configured TTL");
+    } finally {
+      function.close();
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"heap", "rocksdb"})
+  void testLookupCacheClearedAfterLastCommitRollback(String cacheType) throws Exception {
+    Configuration conf = getConf();
+    conf.set(FlinkOptions.METADATA_ENABLED, false);
+    conf.set(FlinkOptions.LOOKUP_JOIN_CACHE_TYPE, cacheType);
+    conf.set(FlinkOptions.LOOKUP_JOIN_ROCKSDB_PATH, new File(tempFile, "rocksdb").getAbsolutePath());
+    TestData.writeData(TestData.DATA_SET_SINGLE_INSERT, conf);
+
+    CountingLookupTableReader reader = new CountingLookupTableReader(TestData.DATA_SET_SINGLE_INSERT, conf);
+    HoodieLookupFunction function = newLookupFunction(reader, conf);
+    function.open(null);
+    try {
+      assertNotNull(function.lookup(lookupKey()));
+      try (HoodieFlinkWriteClient<?> writeClient = FlinkWriteClients.createWriteClient(conf)) {
+        assertTrue(writeClient.rollback(TestUtils.getLastCompleteInstant(conf.get(FlinkOptions.PATH))));
+      }
+
+      RecordingLookupCache cache = new RecordingLookupCache(getCache(function));
+      setCache(function, cache);
+      for (int i = 0; i < 2; i++) {
+        setNextLoadTime(function, 0L);
+        assertNull(function.lookup(lookupKey()));
+      }
+      assertEquals(1, cache.clearCount, "The cache should be cleared only when the timeline becomes empty");
+      assertEquals(1, reader.openCount, "An empty timeline should not reopen the reader");
     } finally {
       function.close();
     }
@@ -517,6 +551,7 @@ class TestHoodieLookupFunction {
     private final LookupCache delegate;
     private final List<RowData> seenKeys = new ArrayList<>();
     private final List<RowData> seenRows = new ArrayList<>();
+    private int clearCount;
 
     private RecordingLookupCache(LookupCache delegate) {
       this.delegate = delegate;
@@ -546,6 +581,7 @@ class TestHoodieLookupFunction {
 
     @Override
     public void clear() throws IOException {
+      clearCount++;
       delegate.clear();
     }
 
