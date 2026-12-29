@@ -1411,7 +1411,7 @@ public class ITTestHoodieDataSource {
     String query = "SELECT /*+ LOOKUP('table'='d', 'shuffle'='true') */ f.id, d.age, d.`partition` "
         + "FROM (SELECT CONCAT('id', CAST(i AS STRING)) AS id, pt FROM probes) f "
         + "LEFT JOIN dim FOR SYSTEM_TIME AS OF f.pt AS d ON f.id = d.uuid";
-    assertLookupShuffleResult(tableEnv, query, true, expected);
+    assertLookupShuffleResult(tableEnv, query, !async || mode == ExecMode.BATCH, expected);
   }
 
   @ParameterizedTest
@@ -1461,6 +1461,23 @@ public class ITTestHoodieDataSource {
   }
 
   @Test
+  void testLookupShuffleFallbackForConflictingPrimaryKey() throws Exception {
+    assumeTrue(FlinkVersion.current().toString().compareTo("2.0") >= 0);
+    Configuration writer = bucketLookupConf("COPY_ON_WRITE");
+    TestData.writeData(TestData.DATA_SET_SINGLE_INSERT, writer);
+    // The SQL primary key implies uuid:id1 (bucket 6), while the writer stored id1 (bucket 5).
+    streamTableEnv.executeSql(sql("dim").pkField("uuid, `partition`").option(FlinkOptions.PATH, writer.get(FlinkOptions.PATH))
+        .option(FlinkOptions.INDEX_TYPE, "BUCKET").option(FlinkOptions.BUCKET_INDEX_NUM_BUCKETS, 8)
+        .option(FlinkOptions.INDEX_KEY_FIELD, "uuid").end());
+    streamTableEnv.executeSql("CREATE TABLE probes (i INT, pt AS PROCTIME()) WITH ("
+        + "'connector'='datagen', 'fields.i.kind'='sequence', 'fields.i.start'='1', 'fields.i.end'='2')");
+    String query = "SELECT /*+ LOOKUP('table'='d', 'shuffle'='true') */ f.i, d.age "
+        + "FROM probes f LEFT JOIN dim FOR SYSTEM_TIME AS OF f.pt AS d "
+        + "ON CONCAT('id', CAST(f.i AS STRING)) = d.uuid AND d.`partition` = 'par1'";
+    assertLookupShuffleResult(streamTableEnv, query, false, asList(Row.of(1, 23), Row.of(2, null)));
+  }
+
+  @Test
   void testBucketShuffleLookupWithEmptyEncoding() throws Exception {
     assumeTrue(FlinkVersion.current().toString().compareTo("2.0") >= 0);
     Configuration conf = bucketLookupConf("COPY_ON_WRITE");
@@ -1493,7 +1510,7 @@ public class ITTestHoodieDataSource {
   @Test
   void testBucketShuffleFallbackForKeyOrderedAsyncLookup() throws Exception {
     assumeTrue(FlinkVersion.current().toString().compareTo("2.1") >= 0);
-    streamTableEnv.getConfig().set(HoodieLookupShuffleSupport.ASYNC_LOOKUP_KEY_ORDERED.get(), true);
+    streamTableEnv.getConfig().set("table.exec.async-lookup.key-ordered-enabled", "true");
     Configuration conf = bucketLookupConf("COPY_ON_WRITE");
     TestData.writeData(TestData.dataSetInsert(1, 2, 3, 4), conf);
     streamTableEnv.executeSql(sql("dim").option(FlinkOptions.PATH, conf.get(FlinkOptions.PATH))

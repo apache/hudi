@@ -66,10 +66,9 @@ public final class BucketLookupPartitioner implements HoodieLookupShuffleSupport
     // AUTOMATIC can resolve to either mode, so both checks apply.
     RuntimeExecutionMode mode = conf.get(ExecutionOptions.RUNTIME_MODE);
 
-    // Key-ordered async lookup may repartition probes by the left upsert key.
-    // LookupContext does not expose the final distribution, so use the full cache to avoid missing matches.
-    if (mode != RuntimeExecutionMode.BATCH && conf.get(FlinkOptions.LOOKUP_ASYNC)
-        && HoodieLookupShuffleSupport.ASYNC_LOOKUP_KEY_ORDERED.map(conf::get).orElse(false)) {
+    // After rescaling, AsyncWaitOperator replays pending probes locally without shuffling them
+    // back to their bucket owners. Every streaming async lookup subtask needs the full cache.
+    if (mode != RuntimeExecutionMode.BATCH && conf.get(FlinkOptions.LOOKUP_ASYNC)) {
       return false;
     }
 

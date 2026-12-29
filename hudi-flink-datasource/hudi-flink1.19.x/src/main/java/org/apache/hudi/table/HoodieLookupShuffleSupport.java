@@ -18,20 +18,14 @@
 
 package org.apache.hudi.table;
 
-import org.apache.hudi.common.util.Option;
-
 import org.apache.flink.api.common.TaskInfo;
 import org.apache.flink.api.common.functions.Partitioner;
-import org.apache.flink.configuration.ConfigOption;
 import org.apache.flink.table.connector.source.LookupTableSource;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.functions.FunctionContext;
 
 /** Compile-time counterpart of the lookup shuffle API. Flink 1.x always loads the full cache. */
 public interface HoodieLookupShuffleSupport {
-
-  /** Flink 2.1 introduced this option to preserve per-key ordering in async lookup joins. */
-  Option<ConfigOption<Boolean>> ASYNC_LOOKUP_KEY_ORDERED = Option.empty();
 
   interface InputDataPartitioner extends Partitioner<RowData> {
   }

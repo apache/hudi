@@ -35,6 +35,7 @@ import org.apache.hudi.index.HoodieIndex;
 import org.apache.hudi.index.bucket.partition.PartitionBucketIndexUtils;
 import org.apache.hudi.keygen.ComplexAvroKeyGenerator;
 import org.apache.hudi.keygen.constant.ComplexKeyGenEncoding;
+import org.apache.hudi.sink.utils.MockStreamingRuntimeContext;
 import org.apache.hudi.source.ExpressionPredicates;
 import org.apache.hudi.source.SplitBatch;
 import org.apache.hudi.source.SplitBatchPartitioner;
@@ -51,10 +52,13 @@ import org.apache.hudi.utils.TestUtils;
 
 import lombok.extern.slf4j.Slf4j;
 import org.apache.flink.FlinkVersion;
+import org.apache.flink.api.common.RuntimeExecutionMode;
 import org.apache.flink.api.common.io.FileInputFormat;
 import org.apache.flink.api.common.io.InputFormat;
+import org.apache.flink.configuration.BatchExecutionOptions;
 import org.apache.flink.configuration.ConfigOptions;
 import org.apache.flink.configuration.Configuration;
+import org.apache.flink.configuration.ExecutionOptions;
 import org.apache.flink.runtime.plugable.SerializationDelegate;
 import org.apache.flink.streaming.api.datastream.DataStream;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
@@ -76,7 +80,9 @@ import org.apache.flink.table.expressions.CallExpression;
 import org.apache.flink.table.expressions.FieldReferenceExpression;
 import org.apache.flink.table.expressions.ResolvedExpression;
 import org.apache.flink.table.expressions.ValueLiteralExpression;
+import org.apache.flink.table.functions.AsyncLookupFunction;
 import org.apache.flink.table.functions.BuiltInFunctionDefinitions;
+import org.apache.flink.table.functions.FunctionContext;
 import org.apache.flink.table.functions.LookupFunction;
 import org.apache.flink.table.types.DataType;
 import org.apache.flink.util.CompressedSerializedValue;
@@ -464,6 +470,8 @@ public class TestHoodieTableSource {
     Configuration conf = TestConfigurations.getDefaultConf(tempFile.getAbsolutePath());
     conf.set(FlinkOptions.INDEX_TYPE, "BUCKET");
     conf.set(FlinkOptions.LOOKUP_ASYNC, async);
+    conf.set(ExecutionOptions.RUNTIME_MODE, RuntimeExecutionMode.BATCH);
+    conf.set(BatchExecutionOptions.ADAPTIVE_AUTO_PARALLELISM_ENABLED, false);
     StreamerUtil.initTableIfNotExists(conf);
     HoodieTableSource source = createHoodieTableSource(conf);
     ShuffleLookupContext context = mock(ShuffleLookupContext.class);
@@ -483,6 +491,36 @@ public class TestHoodieTableSource {
       HoodieTableMetaClient metaClient = source.getMetaClient();
       layout.verify(() -> PartitionBucketIndexUtils.isPartitionSimpleBucketIndex(
           metaClient.getStorageConf(), metaClient.getBasePath().toString()));
+    }
+  }
+
+  @Test
+  void testAsyncLookupReplayAfterRescaling() throws Exception {
+    assumeTrue(FlinkVersion.current().toString().compareTo("2.0") >= 0);
+    Configuration conf = TestConfigurations.getDefaultConf(tempFile.getAbsolutePath());
+    conf.set(FlinkOptions.INDEX_TYPE, "BUCKET");
+    conf.set(FlinkOptions.BUCKET_INDEX_NUM_BUCKETS, 8);
+    conf.set(FlinkOptions.LOOKUP_ASYNC, true);
+    conf.set(ExecutionOptions.RUNTIME_MODE, RuntimeExecutionMode.STREAMING);
+    TestData.writeData(TestData.DATA_SET_SINGLE_INSERT, conf);
+    ShuffleLookupContext context = mock(ShuffleLookupContext.class);
+    when(context.getKeys()).thenReturn(new int[][] {{0}});
+    when(context.preferCustomShuffle()).thenReturn(true);
+    HoodieTableSource source = createHoodieTableSource(conf);
+    AsyncLookupFunctionProvider provider = (AsyncLookupFunctionProvider) source.getLookupRuntimeProvider(context);
+
+    // After rescaling from one to two subtasks, either subtask can replay id1 without a shuffle.
+    // Only subtask 1 would own bucket 5 with a pruned cache.
+    for (int task = 0; task < 2; task++) {
+      AsyncLookupFunction function = provider.createAsyncLookupFunction();
+      function.open(new FunctionContext(new MockStreamingRuntimeContext(true, 2, task)));
+      try {
+        Collection<RowData> matches = function.asyncLookup(GenericRowData.of(StringData.fromString("id1"))).get();
+        assertNotNull(matches);
+        assertEquals(1, matches.size());
+      } finally {
+        function.close();
+      }
     }
   }
 

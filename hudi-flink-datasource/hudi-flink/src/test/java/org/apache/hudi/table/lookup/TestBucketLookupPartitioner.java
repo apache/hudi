@@ -239,9 +239,9 @@ class TestBucketLookupPartitioner {
   }
 
   @Test
-  void testBinaryRecordKeyDisablesShuffle() throws Exception {
+  void testUnstableRecordKeyTypesDisableShuffle() throws Exception {
     HoodieTableMetaClient metaClient = StreamerUtil.initTableIfNotExists(conf);
-    for (DataType type : Arrays.asList(DataTypes.BINARY(3), DataTypes.BYTES())) {
+    for (DataType type : Arrays.asList(DataTypes.BINARY(3), DataTypes.BYTES(), DataTypes.ARRAY(DataTypes.INT()))) {
       RowType lookupType = (RowType) DataTypes.ROW(DataTypes.FIELD("uuid", type)).getLogicalType();
       assertNull(BucketLookupPartitioner.create(conf, metaClient, lookupType));
     }

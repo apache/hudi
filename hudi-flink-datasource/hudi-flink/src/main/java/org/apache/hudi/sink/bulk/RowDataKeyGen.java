@@ -33,12 +33,10 @@ import org.apache.flink.configuration.Configuration;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.data.StringData;
 import org.apache.flink.table.data.TimestampData;
-import org.apache.flink.table.types.logical.LogicalType;
 import org.apache.flink.table.types.logical.RowType;
 
 import java.io.IOException;
 import java.io.Serializable;
-import java.util.Arrays;
 import java.util.List;
 
 import static org.apache.hudi.common.util.PartitionPathEncodeUtils.DEFAULT_PARTITION_PATH;
@@ -87,7 +85,6 @@ public class RowDataKeyGen implements Serializable {
     this.encodePartitionPath = encodePartitionPath;
 
     List<String> fieldNames = rowType.getFieldNames();
-    List<LogicalType> fieldTypes = rowType.getChildren();
 
     if (!recordKeys.isPresent()) {
       // AutoRowDataKeyGen generates keys without reading any record fields.
@@ -105,11 +102,11 @@ public class RowDataKeyGen implements Serializable {
       } else {
         this.simplePartitionPath = true;
         int partitionPathIdx = fieldNames.indexOf(this.partitionPathFields[0]);
-        this.partitionPathFieldGetter = RowData.createFieldGetter(fieldTypes.get(partitionPathIdx), partitionPathIdx);
+        this.partitionPathFieldGetter = RowData.createFieldGetter(rowType.getTypeAt(partitionPathIdx), partitionPathIdx);
       }
       this.partitionPathProjection = null;
     } else {
-      this.partitionPathProjection = getProjection(this.partitionPathFields, fieldNames, fieldTypes);
+      this.partitionPathProjection = RowDataProjection.instanceV2(rowType, getFieldPositions(partitionPathFields, fieldNames));
     }
     this.keyGenOpt = keyGenOpt;
   }
@@ -229,19 +226,5 @@ public class RowDataKeyGen implements Serializable {
       return val.toString();
     }
     return val;
-  }
-
-  /**
-   * Returns the row data projection for the given field names and table schema.
-   *
-   * @param fields       The projected field names
-   * @param schemaFields The table schema names
-   * @param schemaTypes  The table schema types
-   * @return the row data projection for the fields
-   */
-  private static RowDataProjection getProjection(String[] fields, List<String> schemaFields, List<LogicalType> schemaTypes) {
-    int[] positions = getFieldPositions(fields, schemaFields);
-    LogicalType[] types = Arrays.stream(positions).mapToObj(schemaTypes::get).toArray(LogicalType[]::new);
-    return RowDataProjection.instance(types, positions);
   }
 }

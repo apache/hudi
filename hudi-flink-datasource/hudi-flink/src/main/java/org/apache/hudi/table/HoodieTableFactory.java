@@ -508,7 +508,6 @@ public class HoodieTableFactory implements DynamicTableSourceFactory, DynamicTab
     conf.set(ExecutionOptions.RUNTIME_MODE, contextConfig.get(ExecutionOptions.RUNTIME_MODE));
     conf.set(BatchExecutionOptions.ADAPTIVE_AUTO_PARALLELISM_ENABLED,
         contextConfig.get(BatchExecutionOptions.ADAPTIVE_AUTO_PARALLELISM_ENABLED));
-    HoodieLookupShuffleSupport.ASYNC_LOOKUP_KEY_ORDERED.ifPresent(option -> conf.set(option, contextConfig.get(option)));
   }
 
   /**

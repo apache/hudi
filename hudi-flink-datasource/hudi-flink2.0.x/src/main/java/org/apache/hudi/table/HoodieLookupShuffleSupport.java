@@ -18,19 +18,13 @@
 
 package org.apache.hudi.table;
 
-import org.apache.hudi.common.util.Option;
-
 import org.apache.flink.api.common.TaskInfo;
-import org.apache.flink.configuration.ConfigOption;
 import org.apache.flink.table.connector.source.LookupTableSource;
 import org.apache.flink.table.connector.source.abilities.SupportsLookupCustomShuffle;
 import org.apache.flink.table.functions.FunctionContext;
 
 /** Access to the lookup shuffle API introduced in Flink 2.0. */
 public interface HoodieLookupShuffleSupport extends SupportsLookupCustomShuffle {
-
-  /** Flink 2.1 introduced this option to preserve per-key ordering in async lookup joins. */
-  Option<ConfigOption<Boolean>> ASYNC_LOOKUP_KEY_ORDERED = Option.empty();
 
   static boolean preferCustomShuffle(LookupTableSource.LookupContext context) {
     return context.preferCustomShuffle();

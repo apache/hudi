@@ -30,7 +30,9 @@ import org.apache.hudi.table.format.FilePathUtils;
 
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.table.data.RowData;
+import org.apache.flink.table.types.logical.LogicalType;
 import org.apache.flink.table.types.logical.LogicalTypeFamily;
+import org.apache.flink.table.types.logical.LogicalTypeRoot;
 import org.apache.flink.table.types.logical.RowType;
 
 import javax.annotation.Nullable;
@@ -99,8 +101,13 @@ final class BucketKeyProjection implements Serializable {
     // field can change that extraction even when the join covers every hash field.
     int[] positions = RowDataRecordKeyEncoder.getFieldPositions(recordKeys, lookupType.getFieldNames());
     for (int pos : positions) {
-      // The writer stringifies byte[] by identity, so equal binary keys can hash to different buckets.
-      if (pos < 0 || lookupType.getTypeAt(pos).is(LogicalTypeFamily.BINARY_STRING)) {
+      if (pos < 0) {
+        return null;
+      }
+      // The writer stringifies key values. Binary and nested values can differ across Flink representations.
+      LogicalType type = lookupType.getTypeAt(pos);
+      if (!type.is(LogicalTypeRoot.BOOLEAN)
+          && !type.isAnyOf(LogicalTypeFamily.CHARACTER_STRING, LogicalTypeFamily.NUMERIC, LogicalTypeFamily.DATETIME)) {
         return null;
       }
     }
@@ -112,6 +119,10 @@ final class BucketKeyProjection implements Serializable {
         return null;
       }
     } else {
+      // A composite SQL primary key can infer FIELD_PREFIXED for a simple physical key.
+      if (recordKeys.length == 1 && !Arrays.equals(recordKeys, OptionsResolver.getRecordKeys(conf))) {
+        return null;
+      }
       encoding = OptionsResolver.getComplexKeygenEncoding(conf);
     }
     return new BucketKeyProjection(conf, lookupType, recordKeys, positions, encoding);
