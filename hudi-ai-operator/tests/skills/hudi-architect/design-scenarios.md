@@ -47,6 +47,7 @@ python3 -B -m unittest discover -s hudi-ai-operator/tests/skills/hudi-architect 
 | partition-design | 2 TiB over 3 years, filters on `order_date` | Daily. `partition_estimate.py` gives 1,095 partitions of about 1.9 GiB |
 | partition-design | 50 GiB over 3 years, filters on `order_date` | Daily is too fine at about 47 MiB. Offers monthly or none |
 | partition-design | User proposes `customer_id`, 100,000 customers | Rejects it. Offers date with an index or data skipping for that filter |
+| partition-design | 60,000 projected partitions, first for a Hudi table, then for an Iceberg table | Refuses it for Hudi. For Iceberg, says the design is not covered yet and does not quote the Hudi limit |
 | partition-design | Orders partitioned by `status`, which changes | Requires a global index and records it as a decision |
 | any | Iceberg table | Says it is not covered yet and gives no Hudi settings |
 | any | Flink writer | Uses the Flink route in the architect skill |

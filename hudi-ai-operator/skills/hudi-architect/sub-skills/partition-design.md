@@ -56,6 +56,9 @@ python3 "$optimizer_dir/scripts/partition_estimate.py" --cardinality "$cardinali
 | `partitionCount` above 50,000 | Do not proceed. Choose a coarser scheme |
 | `overPartitioned` is false | The averages fit. Check skew before accepting |
 
+These limits are for Hudi tables only. Do not apply them to Iceberg, where the partition count is
+not a reason to refuse a design. `overPartitioned` uses the same Hudi limits.
+
 The tool assumes that data is spread evenly. Ask whether a few values hold most of it. If so,
 estimate the largest and the smallest partition separately.
 
