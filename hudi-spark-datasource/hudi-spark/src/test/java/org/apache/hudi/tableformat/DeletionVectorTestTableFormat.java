@@ -21,6 +21,8 @@ package org.apache.hudi.tableformat;
 import org.apache.hudi.common.DeletedPositions;
 import org.apache.hudi.common.DeletionVectorRef;
 import org.apache.hudi.common.DeletionVectorSupport;
+import org.apache.hudi.common.DeletionVectorWriteResult;
+import org.apache.hudi.common.DeletionVectorWriter;
 import org.apache.hudi.common.NativeTableFormat;
 import org.apache.hudi.common.ResolvedDeletionVectors;
 import org.apache.hudi.common.fs.FSUtils;
@@ -33,10 +35,17 @@ import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.timeline.versioning.TimelineLayoutVersion;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.exception.HoodieException;
+import org.apache.hudi.exception.HoodieIOException;
 import org.apache.hudi.storage.HoodieStorage;
+import org.apache.hudi.storage.StoragePath;
 
+import lombok.RequiredArgsConstructor;
 import lombok.Value;
+import lombok.experimental.Accessors;
 
+import java.io.IOException;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -48,6 +57,8 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 
@@ -71,6 +82,10 @@ public class DeletionVectorTestTableFormat extends NativeTableFormat {
   private static final Map<String, String> COMMITTED_STATE_IDS = new ConcurrentHashMap<>();
   // The directory the partitions of the table are under, from the first resolve
   private static final AtomicReference<String> TABLE_ROOT = new AtomicReference<>();
+
+  // Writers created and not yet closed
+  private static final AtomicInteger OPEN_WRITERS = new AtomicInteger();
+  private static final AtomicBoolean LOSE_RESULTS = new AtomicBoolean();
 
   public DeletionVectorTestTableFormat() {
     super(TimelineLayoutVersion.CURR_LAYOUT_VERSION);
@@ -130,6 +145,24 @@ public class DeletionVectorTestTableFormat extends NativeTableFormat {
         .put(from.getCompletionTime(), positions == null ? null : new TreeSet<>(positions));
   }
 
+  /**
+   * Returns the positions a deletion vector of this format deletes.
+   */
+  public static Set<Long> positions(DeletionVectorRef ref) {
+    return new TreeSet<>(((Ref) ref).positions);
+  }
+
+  public static int openWriters() {
+    return OPEN_WRITERS.get();
+  }
+
+  /**
+   * Makes every writer return no result for the deletion vectors it wrote, until {@link #clear}.
+   */
+  public static void loseWriteResults() {
+    LOSE_RESULTS.set(true);
+  }
+
   public static List<String> resolvedInstants() {
     return new ArrayList<>(RESOLVED_INSTANTS);
   }
@@ -145,6 +178,8 @@ public class DeletionVectorTestTableFormat extends NativeTableFormat {
     RESOLVED_PARTITIONS.clear();
     COMMITTED_STATE_IDS.clear();
     TABLE_ROOT.set(null);
+    OPEN_WRITERS.set(0);
+    LOSE_RESULTS.set(false);
   }
 
   private static final class Support implements DeletionVectorSupport {
@@ -173,6 +208,53 @@ public class DeletionVectorTestTableFormat extends NativeTableFormat {
       TreeSet<Long> positions = ((Ref) ref).positions;
       return positions::contains;
     }
+
+    @Override
+    public DeletionVectorWriter newWriter(HoodieStorage storage, StoragePath dvFile) {
+      OPEN_WRITERS.incrementAndGet();
+      return new Writer(storage, dvFile);
+    }
+  }
+
+  /**
+   * Writes the positions as text, one deletion vector per data file, each merged with the one it replaces.
+   */
+  @RequiredArgsConstructor
+  private static final class Writer implements DeletionVectorWriter {
+    private final HoodieStorage storage;
+    private final StoragePath dvFile;
+    private final Map<String, TreeSet<Long>> positionsByFile = new TreeMap<>();
+
+    @Override
+    public void delete(String dataFilePath, long position, Option<DeletionVectorRef> previous) {
+      positionsByFile.computeIfAbsent(dataFilePath, path -> previous.map(ref -> new TreeSet<>(((Ref) ref).positions)).orElseGet(TreeSet::new))
+          .add(position);
+    }
+
+    @Override
+    public List<DeletionVectorWriteResult> result() {
+      byte[] content = positionsByFile.toString().getBytes(StandardCharsets.UTF_8);
+      try (OutputStream out = storage.create(dvFile, false)) {
+        out.write(content);
+      } catch (IOException e) {
+        throw new HoodieIOException("Failed to write " + dvFile, e);
+      }
+      return LOSE_RESULTS.get() ? Collections.emptyList() : positionsByFile.entrySet().stream()
+          .map(entry -> new WriteResult(entry.getKey(), new Ref(entry.getValue()), content.length)).collect(Collectors.toList());
+    }
+
+    @Override
+    public void close() {
+      OPEN_WRITERS.decrementAndGet();
+    }
+  }
+
+  @Value
+  @Accessors(fluent = true)
+  private static class WriteResult implements DeletionVectorWriteResult {
+    String dataFilePath;
+    DeletionVectorRef ref;
+    long sizeInBytes;
   }
 
   /**

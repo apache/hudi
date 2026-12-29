@@ -22,6 +22,7 @@ package org.apache.hudi.common.table.read;
 import org.apache.hudi.common.DeletedPositions;
 import org.apache.hudi.common.DeletionVectorRef;
 import org.apache.hudi.common.DeletionVectorSupport;
+import org.apache.hudi.common.DeletionVectorWriter;
 import org.apache.hudi.common.ResolvedDeletionVectors;
 import org.apache.hudi.common.avro.HoodieAvroUtils;
 import org.apache.hudi.common.config.HoodieCommonConfig;
@@ -72,6 +73,7 @@ import org.apache.hudi.exception.HoodieNotSupportedException;
 import org.apache.hudi.keygen.constant.KeyGeneratorOptions;
 import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StorageConfiguration;
+import org.apache.hudi.storage.StoragePath;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.avro.Schema;
@@ -1212,6 +1214,11 @@ public abstract class TestHoodieFileGroupReaderBase<T> {
     public DeletedPositions read(HoodieStorage storage, DeletionVectorRef ref) {
       throw new HoodieException(MESSAGE);
     }
+
+    @Override
+    public DeletionVectorWriter newWriter(HoodieStorage storage, StoragePath dvFile) {
+      throw new UnsupportedOperationException("The file group reader does not write deletion vectors");
+    }
   }
 
   /**
@@ -1254,6 +1261,11 @@ public abstract class TestHoodieFileGroupReaderBase<T> {
           return testRef.positions.contains(position);
         }
       };
+    }
+
+    @Override
+    public DeletionVectorWriter newWriter(HoodieStorage storage, StoragePath dvFile) {
+      throw new UnsupportedOperationException("The file group reader does not write deletion vectors");
     }
   }
 

@@ -18,15 +18,25 @@
 
 package org.apache.hudi.common.model;
 
+import org.apache.hudi.common.DeletionVectorRef;
+import org.apache.hudi.common.DeletionVectorWriteResult;
 import org.apache.hudi.common.table.HoodieTableConfig;
+import org.apache.hudi.common.table.timeline.HoodieInstant;
+import org.apache.hudi.common.table.timeline.HoodieTimeline;
+import org.apache.hudi.common.table.timeline.TimelineMetadataUtils;
+import org.apache.hudi.common.util.SerializationUtils;
 
 import org.junit.jupiter.api.Test;
 
+import java.io.ByteArrayInputStream;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 
+import static org.apache.hudi.common.testutils.HoodieTestUtils.COMMIT_METADATA_SER_DE;
+import static org.apache.hudi.common.testutils.HoodieTestUtils.INSTANT_GENERATOR;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -63,6 +73,45 @@ public class TestHoodieDeltaWriteStat {
     assertEquals(prevStat.getBaseFile(), stat.getBaseFile());
     assertEquals(1, stat.getLogFiles().size());
     assertEquals(prevStat.getLogFiles().get(0), stat.getLogFiles().get(0));
+  }
+
+  /**
+   * The deletion vectors reach the driver with the stat, and neither form of the commit metadata holds them.
+   */
+  @Test
+  void testDeletionVectorsAreSentButNotPersisted() throws Exception {
+    HoodieDeltaWriteStat stat = createDeltaWriteStat("part", "fileId", "888", "base", Collections.emptyList());
+    stat.getDeletionVectors().add(new TestWriteResult());
+    HoodieDeltaWriteStat received = SerializationUtils.deserialize(SerializationUtils.serialize(stat));
+    assertEquals(1, received.getDeletionVectors().size());
+    assertEquals("data-file", received.getDeletionVectors().get(0).dataFilePath());
+
+    HoodieCommitMetadata metadata = new HoodieCommitMetadata();
+    metadata.addWriteStat("part", stat);
+    String json = metadata.toJsonString();
+    assertTrue(json.contains("fileId"), json);
+    assertFalse(json.contains("eletionVectors"), json);
+    HoodieInstant instant = INSTANT_GENERATOR.createNewInstant(HoodieInstant.State.COMPLETED, HoodieTimeline.DELTA_COMMIT_ACTION, "001", "002");
+    HoodieCommitMetadata stored = COMMIT_METADATA_SER_DE.deserialize(instant,
+        new ByteArrayInputStream(TimelineMetadataUtils.convertMetadataToByteArray(metadata, COMMIT_METADATA_SER_DE)), () -> false, HoodieCommitMetadata.class);
+    assertEquals("fileId", stored.getWriteStats("part").get(0).getFileId());
+  }
+
+  private static class TestWriteResult implements DeletionVectorWriteResult {
+    @Override
+    public String dataFilePath() {
+      return "data-file";
+    }
+
+    @Override
+    public DeletionVectorRef ref() {
+      return () -> false;
+    }
+
+    @Override
+    public long sizeInBytes() {
+      return 1;
+    }
   }
 
   private HoodieDeltaWriteStat createDeltaWriteStat(String partition, String fileId, String prevCommit, String baseFile, List<String> logFiles) {

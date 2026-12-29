@@ -136,6 +136,10 @@ public class HoodieTableMetaClient implements Serializable {
   public static final String TIMELINEFOLDER_NAME = "timeline";
   public static final String BUCKET_INDEX_METAFOLDER_NAME = ".bucket_index";
   public static final String TEMPFOLDER_NAME = METAFOLDER_NAME + StoragePath.SEPARATOR + ".temp";
+  /**
+   * Folder, in the base path of the table, of the deletion vector files writes produce, with a folder per instant.
+   */
+  public static final String DELETION_VECTORS_FOLDER_NAME = ".deletion_vectors";
   public static final String AUXILIARYFOLDER_NAME = METAFOLDER_NAME + StoragePath.SEPARATOR + ".aux";
   public static final String BOOTSTRAP_INDEX_ROOT_FOLDER_PATH = AUXILIARYFOLDER_NAME + StoragePath.SEPARATOR + ".bootstrap";
   public static final String SAMPLE_WRITES_FOLDER_PATH = AUXILIARYFOLDER_NAME + StoragePath.SEPARATOR + ".sample_writes";

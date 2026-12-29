@@ -24,6 +24,7 @@ import org.apache.hudi.common.table.timeline.HoodieTimeline;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.exception.HoodieNotSupportedException;
 import org.apache.hudi.storage.HoodieStorage;
+import org.apache.hudi.storage.StoragePath;
 
 import java.io.Serializable;
 import java.util.Collection;
@@ -64,10 +65,20 @@ public interface DeletionVectorSupport extends Serializable {
    * base file is read.
    *
    * @param storage storage of the table
-   * @param ref     reference returned by {@link #resolve}
+   * @param ref     reference returned by {@link #resolve}, or by a writer of a commit that is not complete yet, see
+   *                {@link DeletionVectorWriteResult#ref}
    * @return the deleted positions
    */
   DeletedPositions read(HoodieStorage storage, DeletionVectorRef ref);
+
+  /**
+   * Returns a writer of the deletion vectors of one append handle. Runs in the task that writes.
+   *
+   * @param storage storage of the table
+   * @param dvFile  path of the file to write, unique to the task attempt. The table format can add an extension that
+   *                starts with a dot. The writer writes no other file
+   */
+  DeletionVectorWriter newWriter(HoodieStorage storage, StoragePath dvFile);
 
   /**
    * Returns the instant to resolve the deletion vectors of file slices listed as of an instant time at: of the completed
