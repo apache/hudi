@@ -87,9 +87,9 @@ def analyze(args):
     blockers, notes = [], []
     if args.parquet:
         require(args.result is None and args.location is None, "Use --result or --location only with --table.")
-        source, partitions = migration.parquet(args.parquet, args.partition_schema, notes, blockers)
+        source, partitions, int96 = migration.parquet(args.parquet, args.partition_schema, notes, blockers)
         provider = "parquet"
-        schema = migration.arrow_fields(source.schema)
+        schema = migration.arrow_fields(source.schema, int96)
         files = source.files
         count = len(files)
         size = sum(Path(file).stat().st_size for file in files)

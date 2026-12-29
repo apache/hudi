@@ -154,9 +154,22 @@ def parquet(path, types, notes, blockers=None):
     for directory in directories:
         check_directory(directory.resolve())
     require(source.schema.names, "No Parquet schema found.")
-    if any(f.physical_schema != source.schema for f in source.get_fragments()):
+    # Arrow exposes both Spark INT96 and unzoned INT64 nanoseconds as timestamp[ns].
+    # Check the Parquet footers while comparing schemas, before adding partitions.
+    candidates = {field.name for field in source.schema if field.type == pa.timestamp("ns")}
+
+    def int96_fields(fragment):
+        if not candidates:
+            return set()
+        return {col.path for col in fragment.metadata.schema if col.physical_type == "INT96"} & candidates
+
+    fragments = source.get_fragments()
+    int96 = int96_fields(next(fragments))
+    if any(f.physical_schema != source.schema or int96_fields(f) != int96 for f in fragments):
         require(blockers is not None, "Reconcile differing Parquet schemas first.")
         blockers.append("Parquet files have different schemas.")
+    if int96:
+        notes.append("Treating Parquet INT96 as Spark TIMESTAMP (UTC). Confirm the writer's time zone convention.")
 
     # Discover names only. Arrow's automatic Hive typing collapses '01' and '1'.
     names = list(dict.fromkeys(unquote(part.split("=", 1)[0]) for directory in directories
@@ -167,15 +180,15 @@ def parquet(path, types, notes, blockers=None):
             and types.keys() <= (set(names) | set(source.schema.names)),
             "Expected a mapping from partition names to Arrow types.")
     if not names:
-        return source, []
+        return source, [], int96
     require(set(names).isdisjoint(source.schema.names), "Ambiguous physical and directory partition fields.")
     if not set(names) <= types.keys():
         notes.append("Partition types not supplied in --partition-schema were preserved as strings.")
     hive = ds.HivePartitioning(pa.schema([(name, types.get(name, "string")) for name in names]))
-    return ds.dataset(files, format="parquet", partitioning=hive, partition_base_dir=str(local)), names
+    return ds.dataset(files, format="parquet", partitioning=hive, partition_base_dir=str(local)), names, int96
 
 
-def arrow_fields(schema):
+def arrow_fields(schema, int96=()):
     import pyarrow as pa
 
     types = {pa.int8(): "tinyint", pa.int16(): "smallint", pa.int32(): "int", pa.int64(): "bigint",
@@ -185,7 +198,7 @@ def arrow_fields(schema):
     for field in schema:
         kind = field.type
         if pa.types.is_timestamp(kind):
-            logical = "timestamp" if kind.tz else "timestamp_ntz"
+            logical = "timestamp" if kind.tz or field.name in int96 else "timestamp_ntz"
         elif pa.types.is_decimal128(kind):
             logical = f"decimal({kind.precision},{kind.scale})"
         else:

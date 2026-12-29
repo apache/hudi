@@ -35,15 +35,18 @@ def round_trip(spark, tool, args):
 
 
 def check_source(spark, root):
-    spark.sql("CREATE TABLE orders (id BIGINT, ts BIGINT, region STRING) USING parquet PARTITIONED BY (region)")
-    spark.sql("INSERT INTO orders SELECT id, id, concat('region', cast(id % 2 AS STRING)) FROM range(8)")
+    spark.sql("CREATE TABLE orders (id BIGINT, ts TIMESTAMP, region STRING) USING parquet PARTITIONED BY (region)")
+    spark.sql("INSERT INTO orders SELECT id, timestamp_micros(1700000000123456L + id), "
+              "concat('region', cast(id % 2 AS STRING)) FROM range(8)")
     source = root / "orders"
     files = list(source.rglob("*.parquet"))
     local_summary = tool_rows("source_table_assess", "--parquet", source, "--target", "hudi")[0]
+    mapped = tool_rows("schema_map", "--schema", "-", "--target", "iceberg", stdin=local_summary["schema"])
+    assert next(row["targetType"] for row in mapped if row["column"] == "ts") == "timestamptz"
     local_keys = tool_rows("key_profile", "--parquet", source, "--key", "id", "--key", "region")[0]
     for table, provider in [("orders", "parquet"), ("hive_orders", "hive")]:
         if provider == "hive":
-            spark.sql(f"CREATE TABLE hive_orders (id BIGINT, ts BIGINT) PARTITIONED BY (region STRING) "
+            spark.sql(f"CREATE TABLE hive_orders (id BIGINT, ts TIMESTAMP) PARTITIONED BY (region STRING) "
                       f"STORED AS PARQUET LOCATION '{source.as_uri()}'")
             spark.sql("MSCK REPAIR TABLE hive_orders")
         location = ["--location", source.as_uri()] if provider == "hive" else []
@@ -111,7 +114,7 @@ def validate(spark, target, fmt):
 
 def exercise(spark, root, iceberg):
     check_source(spark, root)
-    spark.sql("CREATE TABLE incorrect USING parquet AS SELECT id, region, ts + 1 AS ts FROM orders")
+    spark.sql("CREATE TABLE incorrect USING parquet AS SELECT id, region, ts + INTERVAL 1 MICROSECOND AS ts FROM orders")
     result = validate(spark, "incorrect", "parquet")
     assert result["sourceOnlySampleRows"] == result["targetOnlySampleRows"] == 8, result
     if iceberg:
@@ -128,6 +131,7 @@ if __name__ == "__main__":
         warehouse = root / "warehouse"
         session = (SparkSession.builder.appName("design-migration-tests")
                    .config("spark.serializer", "org.apache.spark.serializer.KryoSerializer")
+                   .config("spark.sql.parquet.outputTimestampType", "INT96")
                    .config("spark.sql.warehouse.dir", warehouse.as_uri())
                    .config("spark.hadoop.fs.defaultFS", "file:///")
                    .config("spark.hadoop.hive.metastore.uris", "")

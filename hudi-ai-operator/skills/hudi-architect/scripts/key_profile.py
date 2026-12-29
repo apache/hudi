@@ -71,7 +71,7 @@ def analyze(args):
     notes = ["Cardinality excludes tuples with any null. Empty input cannot establish uniqueness."]
     if args.parquet:
         require(args.result is None, "Use --result only with --table.")
-        source, _ = migration.parquet(args.parquet, args.partition_schema, notes)
+        source, _, _ = migration.parquet(args.parquet, args.partition_schema, notes)
         total, complete, cardinality = local_counts(source, args.key)
         engine = "python"
     else:
