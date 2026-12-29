@@ -352,7 +352,9 @@ class CommitsShowTest(ToolCase):
 class ErrorKindsTest(ToolCase):
     """Each error kind, on every tool that can raise it."""
 
-    TOOLS = [("commits_show", [])]
+    TOOLS = [("commits_show", []), ("commit_showpartitions", ["--latest", "1"]),
+             ("commit_showfiles", ["--commit", T1]), ("commit_write_stats", ["--commit", T1]),
+             ("write_amplification", [])]
 
     def test_table_not_found(self):
         for name, extra in self.TOOLS:
@@ -365,11 +367,27 @@ class ErrorKindsTest(ToolCase):
                 err = self.error(name, "UNSUPPORTED_TABLE_VERSION", "--path", "/t/v10", *extra)
                 self.assertIn("table version 10", err["message"])
 
+    def test_instant_not_found(self):
+        for name in ("commit_showpartitions", "commit_showfiles", "commit_write_stats"):
+            with self.subTest(name):
+                err = self.error(name, "INSTANT_NOT_FOUND", "--path", "/t/cow", "--commit",
+                                 "20200101000000000")
+                self.assertIn("--include-archived", err["remedy"])
+                err = self.error(name, "INSTANT_NOT_FOUND", "--path", "/t/cow", "--commit", T6)
+                self.assertIn("inflight", err["message"])
+
     def test_capability_not_available_on_an_older_hudi_rs(self):
         for name, extra in self.TOOLS:
             with self.subTest(name):
                 err = self.error(name, "CAPABILITY_NOT_AVAILABLE", "--path", "/t/legacy", *extra)
                 self.assertIn("get_instants", err["message"])
+
+    def test_table_not_readable_when_hudi_rs_fails(self):
+        self.tables["/t/cow"].contents[(T1, "commit", "")] = HudiCoreError("corrupt file")
+        err = self.error("commit_write_stats", "TABLE_NOT_READABLE", "--path", "/t/cow",
+                         "--commit", T1)
+        self.assertNotIn("corrupt file", err["message"])  # hudi-rs text is not echoed
+        self.assertIn("HudiCoreError", err["message"])
 
     def test_a_properties_file_that_is_a_pipe_is_not_read(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -382,9 +400,211 @@ class ErrorKindsTest(ToolCase):
                         err = self.error(name, "TABLE_NOT_READABLE", "--path", path, *extra)
                         self.assertIn("not a regular file", err["message"])
 
+    def test_a_bug_is_a_tool_error_not_a_read_failure(self):
+        self.tables["/t/cow"].contents[(T1, "commit", "")] = TypeError("api changed")
+        err = self.error("commit_write_stats", "TOOL_ERROR", "--path", "/t/cow", "--commit", T1)
+        self.assertNotIn("api changed", err["message"])
+
+
+class CommitShowPartitionsTest(ToolCase):
+
+    def test_rows_per_partition(self):
+        rows = self.records(self.ok("commit_showpartitions", "--path", "/t/cow", "--commit", T1))
+        self.assertEqual([r["partition"] for r in rows], ["p=a", "p=b"])
+        a, b = rows
+        self.assertEqual((a["total_files_added"], a["total_files_updated"],
+                          a["total_records_updated"], a["total_records_inserted"]), (0, 1, 3, 2))
+        # the procedure compares with "null" exactly, so "NULL" counts as an updated file
+        self.assertEqual((b["total_files_added"], b["total_files_updated"], b["total_errors"]),
+                         (1, 1, 1))
+
+    def test_latest_roll_up_and_partition(self):
+        out = self.ok("commit_showpartitions", "--path", "/t/cow", "--latest", "3",
+                      "--by-partition")
+        rows = self.records(out)
+        self.assertEqual([(r["partition"], r["commit_count"], r["latest_instant"]) for r in rows],
+                         [("p=a", 2, T2), ("p=b", 2, T3)])
+        self.assertEqual(rows[1]["total_bytes_written"], 950 + 1000)
+        out = self.ok("commit_showpartitions", "--path", "/t/cow", "--commit", T1, "--commit", T2,
+                      "--partition", "/p=a/")
+        self.assertEqual([(r[0], r[2]) for r in out["rows"]], [(T1, "p=a"), (T2, "p=a")])
+        out = self.ok("commit_showpartitions", "--path", "/t/cow", "--commit", T2,
+                      "--partition", "p=z")
+        self.assertEqual(out["rows"], [])
+        self.assertTrue(out["warnings"])
+
+    def test_archived_commit_needs_the_flag(self):
+        self.error("commit_showpartitions", "INSTANT_NOT_FOUND", "--path", "/t/cow", "--commit",
+                   A1)
+        out = self.ok("commit_showpartitions", "--path", "/t/cow", "--commit", A1,
+                      "--include-archived")
+        self.assertEqual(out["rows"][0][:3], [A1, "commit", "p=a"])
+
+    def test_arguments(self):
+        self.error("commit_showpartitions", "INVALID_ARGUMENT", "--path", "/t/cow")
+        self.error("commit_showpartitions", "INVALID_ARGUMENT", "--path", "/t/cow", "--commit",
+                   T1, "--latest", "1")
+        self.error("commit_showpartitions", "INVALID_ARGUMENT", "--path", "/t/cow", "--latest",
+                   "0")
+
+
+class CommitShowFilesTest(ToolCase):
+
+    def test_files_of_one_commit(self):
+        rows = self.records(self.ok("commit_showfiles", "--path", "/t/cow", "--commit", T1))
+        self.assertEqual([(r["partition"], r["file_id"]) for r in rows],
+                         [("p=a", "f1"), ("p=b", "f2"), ("p=b", "f3")])
+        self.assertEqual((rows[0]["previous_commit"], rows[0]["total_records_written"],
+                          rows[0]["file_size"], rows[0]["path"]), (A2, 12, 2200, "p=a/f1.parquet"))
+        self.assertEqual(rows[0]["total_bytes_written"], 1200)
+        out = self.ok("commit_showfiles", "--path", "/t/cow", "--commit", T1, "--partition",
+                      "p=b", "--limit", "1")
+        self.assertEqual((out["row_count"], out["total_rows"]), (1, 2))
+
+    def test_replace_commit_wins_the_lookup_order(self):
+        rows = self.records(self.ok("commit_showfiles", "--path", "/t/cow", "--commit", T3))
+        self.assertEqual({r["action"] for r in rows}, {"replacecommit"})
+
+
+class CommitWriteStatsTest(ToolCase):
+
+    def test_totals_and_runtime(self):
+        out = self.ok("commit_write_stats", "--path", "/t/cow", "--commit", T1)
+        row = self.records(out)[0]
+        self.assertEqual((row["total_bytes_written"], row["total_records_written"],
+                          row["avg_record_size"]), (2200, 22, 100))
+        self.assertEqual((row["total_files_written"], row["total_partitions_written"]), (3, 2))
+        self.assertEqual((row["total_scan_time_ms"], row["total_create_time_ms"],
+                          row["total_upsert_time_ms"]), (6, 2, 7))
+        self.assertIn("Duration", out["gaps"][-1]["capability"])
+        row = self.records(self.ok("commit_write_stats", "--path", "/t/cow", "--commit", T2))[0]
+        self.assertEqual(row["avg_record_size"], 123)  # ceil(1100 / 9)
+        self.assertIsNone(row["total_scan_time_ms"])
+
+    def test_no_records_written(self):
+        self.tables["/t/cow"].contents[(T2, "commit", "")] = commit_metadata("DELETE")
+        row = self.records(self.ok("commit_write_stats", "--path", "/t/cow", "--commit", T2))[0]
+        self.assertEqual((row["total_records_written"], row["avg_record_size"]), (0, None))
+
+    def test_runtime_stats_warning_on_version_8_only(self):
+        out = self.ok("commit_write_stats", "--path", "/t/cow", "--commit", T1)
+        self.assertTrue(any("runtimeStats" in w for w in out.get("warnings", [])))
+        self.tables["/t/v6"] = sample_table(6)
+        out = self.ok("commit_write_stats", "--path", "/t/v6", "--commit", T1)
+        self.assertFalse(any("runtimeStats" in w for w in out.get("warnings", [])))
+
+    def test_malformed_metadata_is_not_readable(self):
+        bad = {"partitionToWriteStats": {"p=a": [{"numWrites": "abc", "prevCommit": "x"}]}}
+        self.tables["/t/cow"].contents[(T2, "commit", "")] = bad
+        for name in ("commit_write_stats", "commit_showfiles", "commit_showpartitions"):
+            with self.subTest(name):
+                self.error(name, "TABLE_NOT_READABLE", "--path", "/t/cow", "--commit", T2)
+        out = self.ok("commits_show", "--path", "/t/cow")
+        self.assertTrue(any(T2 in w for w in out["warnings"]))
+        self.tables["/t/cow"].contents[(T2, "commit", "")] = {"partitionToWriteStats": [1]}
+        self.error("commit_write_stats", "TABLE_NOT_READABLE", "--path", "/t/cow", "--commit", T2)
+
+    def test_field_types_the_totals_cannot_use_are_not_readable(self):
+        for label, bad in UNUSABLE.items():
+            self.tables["/t/v6"].contents[(T2, "commit", "")] = bad
+            with self.subTest(label):
+                for name in ("commit_write_stats", "commit_showfiles", "commit_showpartitions"):
+                    self.error(name, "TABLE_NOT_READABLE", "--path", "/t/v6", "--commit", T2)
+                self.error("write_amplification", "TABLE_NOT_READABLE", "--path", "/t/v6")
+
+    def test_counts_beyond_a_long_and_odd_operation_types(self):
+        spec = self.tables["/t/v6"]
+        for label, bad in (("5e38", '{"partitionToWriteStats": {"p=a": [{"numWrites": 5e38, '
+                                    '"numUpdateWrites": 1, "prevCommit": "x"}]}}'),
+                           ("401 digits", '{"partitionToWriteStats": {"p=a": [{"numWrites": '
+                                          + "9" * 401 + ', "prevCommit": "x"}]}}'),
+                           ("operation", '{"operationType": {"a": [1, 2]}}')):
+            spec.contents[(T2, "commit", "")] = bad
+            with self.subTest(label):
+                self.error("write_amplification", "TABLE_NOT_READABLE", "--path", "/t/v6")
+                self.error("commit_write_stats", "TABLE_NOT_READABLE", "--path", "/t/v6",
+                           "--commit", T2)
+
+    def test_empty_file_note_only_on_version_8_or_later(self):
+        self.tables["/t/v6"].contents[(T2, "commit", "")] = HudiCoreError("bad utf-8")
+        err = self.error("commit_write_stats", "TABLE_NOT_READABLE", "--path", "/t/v6",
+                         "--commit", T2)
+        self.assertNotIn("version 8 or 9", err["message"])
+
+    def test_unreadable_completed_commit_names_the_empty_file_case(self):
+        self.tables["/t/cow"].contents[(T2, "commit", "")] = HudiCoreError("Avro reader")
+        err = self.error("commit_write_stats", "TABLE_NOT_READABLE", "--path", "/t/cow",
+                         "--commit", T2)
+        self.assertIn("empty metadata file of table version 8 or 9", err["message"])
+
+    def test_empty_metadata_counts_as_nothing_with_a_warning(self):
+        # hudi-rs returns empty contents for an empty file on table version 6 only
+        self.tables["/t/v6"].contents[(T2, "commit", "")] = ""
+        for name, extra in (("commit_write_stats", ["--commit", T2]),
+                            ("commit_showfiles", ["--commit", T2]),
+                            ("commit_showpartitions", ["--commit", T2]),
+                            ("commits_show", []), ("write_amplification", [])):
+            with self.subTest(name):
+                out = self.ok(name, "--path", "/t/v6", *extra)
+                self.assertTrue(any("empty metadata file" in w for w in out["warnings"]))
+        row = self.records(self.ok("commits_show", "--path", "/t/v6"))[1]
+        self.assertEqual((row["instant"], row["total_bytes_written"]), (T2, 0))
+
+    def test_inserts_need_a_previous_commit(self):
+        self.tables["/t/cow"].contents[(T2, "commit", "")] = commit_metadata(
+            "INSERT", stat("p=a", "f1", writes=5, inserts=5), stat("p=a", "f5", prev=None,
+                                                                   writes=3, inserts=3))
+        row = self.records(self.ok("commit_write_stats", "--path", "/t/cow", "--commit", T2))[0]
+        self.assertEqual((row["total_records_written"], row["total_inserts"]), (8, 5))
+
+    def test_pending_table_service_is_named(self):
+        err = self.error("commit_write_stats", "INSTANT_NOT_FOUND", "--path", "/t/cow",
+                         "--commit", T5)
+        self.assertIn("clustering", err["message"])
+        self.assertIn("requested", err["message"])
+
+
+class WriteAmplificationTest(ToolCase):
+
+    def test_factor_and_total(self):
+        rows = self.records(self.ok("write_amplification", "--path", "/t/cow",
+                                    "--include-archived"))
+        self.assertEqual([r["instant"] for r in rows], [T3, T2, T1, A2, A1, "Total"])
+        by = {r["instant"]: r for r in rows}
+        self.assertEqual((by[T1]["write_amplification_factor"],
+                          by[T1]["bytes_per_upserted_record"]), (7.33, 734))
+        self.assertIsNone(by[T3]["write_amplification_factor"])
+        self.assertEqual((by["Total"]["total_upserted"], by["Total"]["total_written"]),
+                         (5, 22 + 9 + 10 + 10 + 10))
+        self.assertIsNone(by["Total"]["action"])
+
+    def test_delta_commits_only_when_asked(self):
+        mor = FakeSpec(table_type="MERGE_ON_READ", active=[FakeInstant(T1, "deltacommit", "", T1)],
+                       contents={(T1, "deltacommit", ""): commit_metadata(
+                           "UPSERT", stat("p", "f", prev=A1, writes=4, updates=2))})
+        self.tables["/t/mor"] = mor
+        out = self.ok("write_amplification", "--path", "/t/mor")
+        self.assertEqual([r[0] for r in out["rows"]], ["Total"])
+        self.assertTrue(out["warnings"])
+        out = self.ok("write_amplification", "--path", "/t/mor", "--include-deltacommits")
+        self.assertEqual(out["rows"][0][5], 2.0)
+
+    def test_factor_rounds_as_stats_wa(self):
+        import write_amplification as wa
+        # 43 / 40 is 1.075: a 32-bit float holds it just above, so DecimalFormat gives 1.08
+        self.assertEqual([wa.factor(43, 40), wa.factor(1, 3), wa.factor(5, 0)], [1.08, 0.33, None])
+
+    def test_limit_keeps_the_total_row(self):
+        out = self.ok("write_amplification", "--path", "/t/cow", "--limit", "1")
+        self.assertEqual([r[0] for r in out["rows"]], [T3, "Total"])
+        self.assertEqual((out["row_count"], out["total_rows"], out["truncated"]), (2, 4, True))
+        usage = " ".join(self.ok("write_amplification", "--help")["rows"][0][0].split())
+        self.assertIn("the Total row over them is extra", usage)
+
 
 class HeaderTest(unittest.TestCase):
-    NAMES = ["commits_show"]
+    NAMES = ["commits_show", "commit_showfiles", "commit_showpartitions", "commit_write_stats",
+             "write_amplification"]
 
     def test_every_tool_has_a_metadata_header(self):
         import check_tool_headers as headers

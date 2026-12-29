@@ -43,6 +43,10 @@ Every tool prints one JSON object (see the [README](../README.md)). In all of th
 | `catalog_lookup.py` | `catalog-info`, `catalog-sync-debugger`, `catalog-design`, `source-table-assessment`, `migration-validation` | What each catalog has registered |
 | `sync_validate.py` | `catalog-sync-debugger` | Where the catalog and storage disagree |
 | `commits_show.py` | `write-activity` | What each completed commit wrote |
+| `commit_showfiles.py` | `commit-detail` | Which files one commit wrote |
+| `commit_showpartitions.py` | `commit-detail` | Which partitions some commits wrote, and how much |
+| `commit_write_stats.py` | `commit-detail` | The totals of one commit |
+| `write_amplification.py` | `write-activity`, `write-performance-analysis`, `layout-tuning` | How much is rewritten per updated record |
 
 The tools from `commits_show.py` on read the timeline through `hudi-rs` calls that no release has
 yet. With `hudi-rs` 0.7.0 they return `CAPABILITY_NOT_AVAILABLE`: offer the Spark SQL procedure
@@ -236,3 +240,84 @@ for the commits that only one of the two tables has.
 both included. Null totals mean that the commit's metadata could not be read, with a warning; an
 empty metadata file counts as zero, also with a warning. On table version 6 `completion_time` is
 null with a gap. No row in a comparison means the two tables have the same commits.
+
+## commit_showfiles.py
+
+**When.** For the files of one commit. Port of hudi-cli `commit showfiles`; the procedure is
+`show_commit_files`.
+
+```sh
+uv run "$HUDI/commit_showfiles.py" --path "$path" --commit "$instant" [--partition "$partition"] [--include-archived] [--limit N]
+```
+
+**Returns** one row per file written, by partition and file id: `action`, `partition`, `file_id`,
+`path`, `previous_commit`, `previous_base_file`, `total_records_written`,
+`total_records_inserted`, `total_records_updated`, `total_records_deleted`,
+`total_bytes_written`, `total_errors`, `file_size`.
+
+**Reading it.** A `previous_commit` of `"null"`, the string, marks a new file group.
+`INSTANT_NOT_FOUND` says whether the instant is still pending or is not there; an older commit
+needs `--include-archived`. `TABLE_NOT_READABLE` means that the commit's metadata cannot be read.
+A warning says when the commit wrote nothing in `--partition`.
+
+## commit_showpartitions.py
+
+**When.** For the partitions that one or more commits wrote. Port of hudi-cli
+`commit showpartitions`; the procedure is `show_commit_partitions`.
+
+```sh
+uv run "$HUDI/commit_showpartitions.py" --path "$path" --commit "$instant" [--commit "$other"] [--partition "$partition"]
+uv run "$HUDI/commit_showpartitions.py" --path "$path" --latest N [--by-partition] [--include-archived] [--limit N]
+```
+
+**Returns** one row per commit and partition: `instant`, `action`, `partition`,
+`total_files_added`, `total_files_updated`, `total_records_inserted`, `total_records_updated`,
+`total_records_deleted`, `total_bytes_written`, `total_errors`. `--by-partition` returns one row
+per partition instead, those written by most commits first: `partition`, `commit_count`,
+`latest_instant` and the same totals.
+
+**Reading it.** Use `--latest N --by-partition` for "which partitions do recent commits touch"; a
+warning names the commits it covers. `total_records_updated` counts updates in existing file
+groups only, as the procedure does. One commit that cannot be read fails the call with
+`TABLE_NOT_READABLE`: leave it out and call again. `INSTANT_NOT_FOUND` is as in
+`commit_showfiles.py`.
+
+## commit_write_stats.py
+
+**When.** For the size, record counts and writer time of one commit. Port of hudi-cli
+`commit show_write_stats`; the procedure is `show_commit_write_stats`.
+
+```sh
+uv run "$HUDI/commit_write_stats.py" --path "$path" --commit "$instant" [--include-archived]
+```
+
+**Returns** one row: `instant`, `action`, `completion_time`, `timeline`, `operation_type`,
+`total_bytes_written`, `total_records_written`, `total_inserts`, `total_updates`,
+`total_deletes`, `total_errors`, `avg_record_size` (bytes, rounded up), `total_files_written`,
+`total_partitions_written`, `total_scan_time_ms`, `total_create_time_ms`,
+`total_upsert_time_ms`.
+
+**Reading it.** The times add up what every writer task recorded, so they are not the commit's
+duration; a gap says that the duration is unknown. On the active timeline of table version 8 or
+later they are null or partial, with a warning. `avg_record_size` is null when no record was
+written. On table version 6 `completion_time` is null with a gap. The errors are those of
+`commit_showfiles.py`.
+
+## write_amplification.py
+
+**When.** To see how much a table rewrites per updated record. Port of hudi-cli `stats wa`; the
+procedure is `stats_wa`.
+
+```sh
+uv run "$HUDI/write_amplification.py" --path "$path" [--include-deltacommits] [--start T] [--end T] [--include-archived] [--limit N]
+```
+
+**Returns** one row per completed commit, newest first, then a `Total` row over the rows listed:
+`instant`, `action`, `total_upserted`, `total_written`, `total_bytes_written`,
+`write_amplification_factor` (records written over records updated), `bytes_per_upserted_record`.
+
+**Reading it.** The factor is null, not zero, when a commit updated nothing; such a commit's
+records still count in `Total`. Delta commits are left out unless `--include-deltacommits` is
+passed, so on a merge-on-read table the default shows compactions and clusterings only. `--limit`
+counts commits: the `Total` row is extra and covers only the commits listed. One commit that
+cannot be read fails the call with `TABLE_NOT_READABLE`; narrow it with `--start` and `--end`.

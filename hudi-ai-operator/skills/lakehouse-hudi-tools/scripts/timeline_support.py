@@ -44,6 +44,7 @@ TRACKED = {
     "completion_time": "apache/hudi#21214",
     "archive": "apache/hudi#21215",
 }
+PENDING_SERVICES = ("compaction", "logcompaction", "clustering")
 
 
 def require(obj, attribute, capability, tracked_in):
@@ -350,6 +351,36 @@ def commit_totals(metadata):
         "deletes": sum(num(s, "numDeletes") for s in stats),
         "errors": sum(num(s, "totalWriteErrors") for s in stats),
     }
+
+
+# The order in which ShowCommitFilesProcedure and the other commit procedures look an instant
+# time up when several completed write instants share it.
+LOOKUP_ORDER = ("commit", "replacecommit", "deltacommit")
+
+
+def find_commit(timeline, instant, include_archived):
+    """The completed commit, delta commit or replace commit at ``instant``.
+
+    Raises ``INSTANT_NOT_FOUND``, saying whether the instant is pending or may be archived.
+    """
+    entries = list_entries(timeline, actions=list(WRITE_ACTIONS + PENDING_SERVICES),
+                           include_archived=include_archived, start=instant, end=instant)
+    completed = {e.action: e for e in entries
+                 if e.state == "completed" and e.action in WRITE_ACTIONS}
+    for action in LOOKUP_ORDER:
+        if action in completed:
+            return completed[action]
+    pending = [e for e in entries if e.state != "completed" or e.action in PENDING_SERVICES]
+    if pending:
+        raise lt.ToolError("INSTANT_NOT_FOUND",
+                           "The %s at %s is %s, not completed: it has no write statistics yet."
+                           % (pending[0].action, instant, pending[0].state),
+                           "Pick a completed commit; list them with commits_show.py.")
+    where = "active or archived timeline" if include_archived else "active timeline"
+    raise lt.ToolError(
+        "INSTANT_NOT_FOUND", "No completed commit at %s on the %s." % (instant, where),
+        "List the commits with commits_show.py." if include_archived else
+        "List the commits with commits_show.py, or pass --include-archived for an older one.")
 
 
 def check_window(start, end):
