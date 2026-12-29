@@ -39,8 +39,10 @@ uv run scripts/failure_classify.py --log driver-excerpt.log
 
 Omit `--log` to read standard input. The first matching rule in
 `scripts/failure-patterns.json` supplies `pattern`, `phase`, `debugger`, `cause` and
-ordered `mitigations`. Matching starts at the innermost cause. Some rules require
-a particular first Hudi frame. Check the named entry in [the catalog](failure-catalog.md)
+ordered `mitigations`. Matching starts at the innermost cause and works outward,
+using each exception's own first Hudi frame. A marker or catalog sync message
+can identify the operation behind a generic I/O error. A match on that message
+identifies the failed operation only. Check the named entry in [the catalog](failure-catalog.md)
 and the evidence it requires before attributing the cause. For zero rows, say that
 the classifier found no match. Use the broader catalog and workflow narration.
 

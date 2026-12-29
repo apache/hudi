@@ -32,12 +32,16 @@ CATALOG = Path(__file__).with_name("failure-patterns.json")
 
 
 def classify(text):
-    cause = text.rsplit("Caused by:", 1)[-1].strip()
-    first_frame = re.search(r"\bat (org\.apache\.hudi\.[^\s(]+)", cause)
-    frame = first_frame.group(1) if first_frame else ""
-    for entry in json.loads(CATALOG.read_text(encoding="utf-8")):
-        if re.search(entry["signature"], cause) and re.search(entry.get("frame", ""), frame):
-            return entry
+    entries = json.loads(CATALOG.read_text(encoding="utf-8"))
+    for depth, cause in enumerate(reversed(text.split("Caused by:"))):
+        # A bare wrapper class adds no context to an unmatched cause.
+        if depth and re.fullmatch(r"[\w.$]+", cause.strip()):
+            continue
+        first_frame = re.search(r"\bat (org\.apache\.hudi\.[^\s(]+)", cause)
+        frame = first_frame.group(1) if first_frame else ""
+        for entry in entries:
+            if re.search(entry["signature"], cause) and re.search(entry.get("frame", ""), frame):
+                return entry
     return None
 
 

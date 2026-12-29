@@ -31,16 +31,16 @@ waived by a user asking nicely.
 
 ## The one thing to get right
 
-**Classify on the innermost `Caused by`, never on the wrapper.** In the public tracker the wrappers
+**Start with the innermost `Caused by`.** In the public tracker the wrappers
 dominate — bare `HoodieException` appears 498 times, `HoodieUpsertException` 189 — while the classes
 that actually identify the fault barely appear at all: `SchemaCompatabilityException` once,
 `HoodieAvroSchemaException` twice, `HoodieKeyGeneratorException` three times. Users paste the wrapper
 because that is what the console shows them.
 
-So: walk the `Caused by` chain to the **innermost** cause, take the **first Hudi frame** below it, and
-classify on that pair. A classifier keyed on the top-level exception class will mostly see wrappers
-and learn nothing. `HoodieException: Commit <instant> failed and rolled-back !` is the extreme case —
-it carries **zero** diagnostic content, and the real exception is further down the driver log.
+Check the **innermost** cause and its **first Hudi frame** first. If they do not match,
+work outward one exception at a time. A specific message such as `Failed to create marker file`
+identifies which operation timed out. Retain the underlying exception and avoid attributing a
+failure to a generic wrapper such as `HoodieException: Commit <instant> failed and rolled-back !`.
 
 ## Ask the Hudi version early
 

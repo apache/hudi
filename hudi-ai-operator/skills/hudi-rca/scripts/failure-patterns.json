@@ -1,13 +1,13 @@
 [
   {
     "pattern": "HUDI-RCA-003",
-    "signature": "MissingSchemaFieldException|Fields missing from incoming schema",
+    "signature": "MissingSchemaFieldException|Fields missing from incoming schema|Parquet/Avro schema mismatch: Avro field '[^']+' not found|Incoming batch schema is not compatible",
     "phase": "schema validation",
     "debugger": "schema-evolution-debugger",
-    "cause": "The batch may omit a stored field.",
+    "cause": "The batch may omit a stored field or change its type.",
     "mitigations": [
-      "Compare the incoming and last recorded schemas.",
-      "Restore missing fields with their original types before retrying."
+      "Compare the incoming and last recorded schemas for missing fields and type changes.",
+      "Confirm the affected field and restore its original name and compatible type before retrying."
     ]
   },
   {
@@ -56,7 +56,7 @@
   },
   {
     "pattern": "HUDI-RCA-008",
-    "signature": "Config conflict \\(key, current value, existing value\\)",
+    "signature": "Config conflict\\s*\\(key\\s+current value\\s+existing value\\)",
     "phase": "writer initialization",
     "debugger": "write-failure-debugger",
     "cause": "The writer disagrees with a stored table property.",
@@ -102,7 +102,7 @@
   {
     "pattern": "HUDI-RCA-027",
     "signature": "HoodieRollbackException: Failed to rollback",
-    "frame": "rollbackFailedWrites|BaseHoodieWriteClient\\.rollback",
+    "frame": "rollbackFailedWrites|BaseHoodie(?:Write|TableService)Client\\.rollback",
     "phase": "failed write cleanup",
     "debugger": "table-service-debugger",
     "cause": "A failed rollback may block new writes.",
