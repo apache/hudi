@@ -761,9 +761,23 @@ class EmptyFilesTest(unittest.TestCase):
         _, out = run(compaction_show, "--path", path, "--instant", T4)
         self.assertEqual(out["error"]["code"], "INSTANT_NOT_FOUND")
         archived = table("/t/empty_archived", archived=[
-            (Instant(T1, "replacecommit", "", T1), None)])
-        _, out = run(clustering_plan_show, "--path", archived, "--instant", T1)
-        self.assertEqual(out["error"]["code"], "TABLE_NOT_READABLE")
+            (Instant(T1, "replacecommit", "", T1), None), (Instant(T3, "commit", "", T3), None)])
+        for tool, instant in ((clustering_plan_show, T1), (compaction_show, T3)):
+            _, out = run(tool, "--path", archived, "--instant", instant)
+            self.assertEqual(out["error"]["code"], "TABLE_NOT_READABLE", tool.COMMAND)
+
+    def test_active_instant_decides_over_an_archived_copy(self):
+        # an interrupted archival leaves the instant on both timelines; the active copy says
+        # it is neither a compaction nor a clustering
+        path = table("/t/both_empty", active=[
+            (Instant(T3, "commit", "", T3), commit("UPSERT")),
+            (Instant(T1, "replacecommit", "", T1), commit("INSERT_OVERWRITE"))], archived=[
+            (Instant(T3, "commit", "", T3), None), (Instant(T1, "replacecommit", "", T1), None)])
+        for tool, instant in ((compaction_show, T3), (clustering_plan_show, T1)):
+            _, out = run(tool, "--path", path, "--instant", instant)
+            self.assertEqual(out["error"]["code"], "INSTANT_NOT_FOUND", tool.COMMAND)
+            _, out = run(tool, "--path", path, "--include-archived")
+            self.assertEqual((out["rows"], "warnings" in out), ([], False), tool.COMMAND)
 
 
 class SelectionTest(unittest.TestCase):

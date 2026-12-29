@@ -120,10 +120,7 @@ def partition_rows(timeline, args):
         return [[partition, plan.get("policy"), None, None, files, partition in deleted]
                 for partition, files in sorted(plan_files(plan).items())]
     if meta is None:
-        raise lt.ToolError("TABLE_NOT_READABLE",
-                           "Completed clean %s has no metadata." % entry.time,
-                           "Check the clean's timeline file; hudi-cli 'clean showpartitions' "
-                           "reads the same file.")
+        si.completed_metadata(timeline, entry, "clean")
     rows = []
     for partition, stats in sorted((meta.get("partitionMetadata") or {}).items()):
         stats = stats or {}

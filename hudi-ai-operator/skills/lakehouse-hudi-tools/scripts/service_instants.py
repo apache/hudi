@@ -247,12 +247,16 @@ def select(found, args):
 def find(timeline, actions, time, accept=None, what="instant"):
     """The entry at ``time`` among ``actions``, from the active timeline or else the archive.
     ``accept(entry)`` can turn down an entry of the right action that is not the right kind (a
-    commit that is not a compaction). Raises INSTANT_NOT_FOUND."""
+    commit that is not a compaction). An instant on the active timeline is decided there alone,
+    as in ``entries()``: a copy left in the archive is not consulted. Raises INSTANT_NOT_FOUND."""
     for loader in (lambda: active_entries(timeline, actions),
                    lambda: archived_entries(timeline, actions)):
-        for entry in loader():
-            if entry.time == time and (accept is None or accept(entry)):
-                return entry
+        matches = [entry for entry in loader() if entry.time == time]
+        if matches:
+            for entry in matches:
+                if accept is None or accept(entry):
+                    return entry
+            break
     raise lt.ToolError("INSTANT_NOT_FOUND",
                        "No %s at %s on the active or the archived timeline." % (what, time),
                        "List them with the same tool without --instant, adding "
@@ -260,7 +264,8 @@ def find(timeline, actions, time, accept=None, what="instant"):
 
 
 def metadata(timeline, instant):
-    """What the instant holds, as a dict, or None when its file is empty."""
+    """What the instant holds, as a dict, or None when its record is empty or not a JSON
+    object."""
     text = lt.hudi_call("reading instant %s" % instant.requested_time,
                         timeline.get_instant_metadata_in_json, instant)
     if not text or not text.strip():
@@ -275,8 +280,8 @@ def metadata(timeline, instant):
 
 
 def completed_metadata(timeline, entry, what):
-    """The metadata of a completed instant, or TABLE_NOT_READABLE when its file is empty: the
-    detail of an instant whose record is missing is unknown, not empty."""
+    """The metadata of a completed instant, or TABLE_NOT_READABLE when ``metadata()`` finds
+    none: the detail of an instant whose record is missing is unknown, not empty."""
     meta = metadata(timeline, entry.instant)
     if meta is None:
         raise lt.ToolError("TABLE_NOT_READABLE",
