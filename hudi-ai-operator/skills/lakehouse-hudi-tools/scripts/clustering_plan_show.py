@@ -82,7 +82,10 @@ def plan_of(timeline, entry):
             return None, True, si.gap(si.PLAN_OF_LATER_STATE)
         # an inflight replace commit with no readable plan: clustering or insert overwrite
         return None, None, si.gap(si.PLAN_OF_LATER_STATE)
-    meta = si.metadata(timeline, entry.instant) or {}
+    meta = si.metadata(timeline, entry.instant)
+    if meta is None:
+        # a completed replace commit with an empty file: clustering or insert overwrite
+        return None, None, None
     if meta.get("operationType") != "CLUSTER":
         return None, False, None
     if entry.timeline == si.ARCHIVED:
@@ -99,7 +102,8 @@ def list_rows(timeline, args):
             continue
         if is_clustering is None:
             unknown += 1
-            gaps[missing["capability"]] = missing
+            if missing:
+                gaps[missing["capability"]] = missing
             continue
         if missing:
             gaps[missing["capability"]] = missing
@@ -108,8 +112,8 @@ def list_rows(timeline, args):
                              for s in g.get("slices") or []}) if plan else None
         rows.append([entry.time, entry.state, entry.completion_time, entry.timeline,
                      len(groups) if plan else None, partitions])
-    warnings = ["%d pending replace commit(s) without a readable plan were left out: they may be "
-                "clusterings or insert overwrites." % unknown] if unknown else None
+    warnings = ["%d replace commit(s) without a readable plan or metadata were left out: they "
+                "may be clusterings or insert overwrites." % unknown] if unknown else None
     return rows, list(gaps.values()), warnings
 
 

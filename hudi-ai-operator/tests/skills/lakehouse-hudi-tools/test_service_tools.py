@@ -489,7 +489,7 @@ class ClusteringPlanShowTest(unittest.TestCase):
                           for r in rows(out)],
                          [(T4, "requested", 1, ["p=c"]), (T3, "requested", 2, ["p=a", "p=b"]),
                           (T1, "completed", None, None)])
-        self.assertIn("1 pending replace commit", out["warnings"][0])
+        self.assertIn("1 replace commit", out["warnings"][0])
         self.assertEqual(out["gaps"][0]["tracked_in"], "apache/hudi#21216")
 
     def test_plan(self):
@@ -716,6 +716,26 @@ class EmptyFilesTest(unittest.TestCase):
             Timeline.get_archived_instants = saved
             HudiTable.__init__ = original
         self.assertEqual((out["error"]["code"], opened), ("CAPABILITY_NOT_AVAILABLE", []))
+
+
+    def test_detail_of_an_empty_completed_file_is_not_readable(self):
+        path = table("/t/empty_detail", active=[
+            (Instant(T2, "rollback", "", T2), None), (Instant(T4, "restore", "", T4), None)])
+        for tool, instant in ((rollbacks_show, T2), (restores_show, T4)):
+            code, out = run(tool, "--path", path, "--instant", instant)
+            self.assertEqual((code, out["error"]["code"]), (1, "TABLE_NOT_READABLE"),
+                             tool.COMMAND)
+
+    def test_completed_commits_with_empty_files_are_counted(self):
+        path = table("/t/empty_commits", active=[
+            (Instant(T1, "replacecommit", "", T1), None), (Instant(T3, "commit", "", T3), None),
+            (Instant(T4, "commit", "", T4), commit("UPSERT"))])
+        _, out = run(compaction_show, "--path", path)
+        self.assertEqual(out["rows"], [])
+        self.assertIn("1 completed commit", out["warnings"][0])
+        _, out = run(clustering_plan_show, "--path", path)
+        self.assertEqual(out["rows"], [])
+        self.assertIn("1 replace commit", out["warnings"][0])
 
 
 class SelectionTest(unittest.TestCase):

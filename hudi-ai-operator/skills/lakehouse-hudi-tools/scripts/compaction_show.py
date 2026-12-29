@@ -77,9 +77,11 @@ def plan_of(timeline, entry):
 
 def list_rows(table, timeline, args):
     found = si.select(si.entries(timeline, ACTIONS, args.include_archived), args)
-    rows, gaps = [], {}
+    rows, gaps, unknown = [], {}, 0
     for entry in found:
         if not is_compaction(timeline, entry):
+            if not entry.pending and si.metadata(timeline, entry.instant) is None:
+                unknown += 1
             continue
         plan, missing = plan_of(timeline, entry)
         if missing:
@@ -87,7 +89,9 @@ def list_rows(table, timeline, args):
         rows.append([entry.time, entry.state, entry.completion_time, entry.timeline,
                      si.count(plan.get("operations")) if plan else None,
                      (plan.get("extraMetadata") or None) if plan else None])
-    return rows, list(gaps.values())
+    warnings = ["%d completed commit(s) with an empty timeline file were left out: they may be "
+                "compactions." % unknown] if unknown else None
+    return rows, list(gaps.values()), warnings
 
 
 def plan_rows(timeline, args):
@@ -134,8 +138,9 @@ def execute(args):
     if args.instant:
         return lt.result(PLAN_COLUMNS, plan_rows(timeline, args), table=identity,
                          limit=args.limit)
-    rows, gaps = list_rows(table, timeline, args)
-    return lt.result(LIST_COLUMNS, rows, table=identity, gaps=gaps, limit=args.limit)
+    rows, gaps, warnings = list_rows(table, timeline, args)
+    return lt.result(LIST_COLUMNS, rows, table=identity, gaps=gaps, warnings=warnings,
+                     limit=args.limit)
 
 
 if __name__ == "__main__":

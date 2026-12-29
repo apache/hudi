@@ -274,6 +274,18 @@ def metadata(timeline, instant):
     return value if isinstance(value, dict) else None
 
 
+def completed_metadata(timeline, entry, what):
+    """The metadata of a completed instant, or TABLE_NOT_READABLE when its file is empty: the
+    detail of an instant whose record is missing is unknown, not empty."""
+    meta = metadata(timeline, entry.instant)
+    if meta is None:
+        raise lt.ToolError("TABLE_NOT_READABLE",
+                           "Completed %s %s has no metadata on the %s timeline: its file is "
+                           "empty." % (what, entry.time, entry.timeline),
+                           "Check the instant's timeline file; hudi-cli reads the same file.")
+    return meta
+
+
 def count(value):
     """Length of a list or map from the metadata; 0 when absent."""
     return len(value) if isinstance(value, (list, dict)) else 0

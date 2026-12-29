@@ -104,7 +104,7 @@ def file_rows(timeline, args):
             for path in request.get("filesToBeDeleted") or []:
                 rows.append([entry.time, target, request.get("partitionPath") or "", path, None])
         return sorted(rows, key=lambda r: (r[2], r[3]))
-    meta = si.metadata(timeline, entry.instant) or {}
+    meta = si.completed_metadata(timeline, entry, "rollback")
     rolled_back = ",".join(meta.get("commitsRollback") or [])
     return rollback_files(entry.time, rolled_back, meta.get("partitionMetadata"))
 

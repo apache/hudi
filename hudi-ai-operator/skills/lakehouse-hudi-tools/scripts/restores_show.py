@@ -113,7 +113,7 @@ def file_rows(timeline, args):
     if entry.pending:
         return [], ["Restore %s is %s: it has deleted no files yet. List the instants it will "
                     "remove with restores_show.py without --instant." % (entry.time, entry.state)]
-    meta = si.metadata(timeline, entry.instant) or {}
+    meta = si.completed_metadata(timeline, entry, "restore")
     rows = []
     for removed, rollbacks in sorted((meta.get("hoodieRestoreMetadata") or {}).items()):
         for rollback in rollbacks or []:
