@@ -33,6 +33,12 @@ TOOLS = Path(os.environ.get("HUDI_TEST_SKILLS", SKILLS)).resolve()
 MIB = 1024**2
 
 
+def requires_scripts(skill, *scripts):
+    """Check prerequisites before creating fixtures or importing table dependencies."""
+    missing = [name for name in scripts if not (TOOLS / skill / "scripts" / name).is_file()]
+    return unittest.skipIf(bool(missing), f"Install {', '.join(missing)} or set HUDI_TEST_SKILLS")
+
+
 class TestTroubleshootingSubskills(unittest.TestCase):
     def setUp(self):
         if output := os.environ.get("HUDI_RCA_SCENARIOS"):
@@ -60,7 +66,6 @@ class TestTroubleshootingSubskills(unittest.TestCase):
             self.assertIn(f'"${name}"', line.split())
         args = [Template(word).substitute(paths, **inputs) for word in shlex.split(line)[1:]]
         self.assertEqual(Path(args[0]).name, f"{tool}.py")
-        self.assertTrue(Path(args[0]).is_file(), f"Install {tool}.py or set HUDI_TEST_SKILLS")
         result = subprocess.run(
             [sys.executable, "-B", *args], cwd=self.caller, capture_output=True, text=True, check=False
         )
@@ -90,6 +95,7 @@ class TestTroubleshootingSubskills(unittest.TestCase):
         times = [table.append(pa.table({"id": [key], "ts": [1]})).requested_time for key in ("7", "8")]
         return table, times
 
+    @requires_scripts("hudi-optimizer", "event_log_analyze.py", "memory_budget.py")
     def test_memory_budget(self):
         events = [{"Event": "SparkListenerEnvironmentUpdate", "Spark Properties": {"spark.executor.memory": "1g"}}]
         for attempt, peak in enumerate((650, 800)):
@@ -118,6 +124,7 @@ class TestTroubleshootingSubskills(unittest.TestCase):
         self.assertEqual((failed["failureReason"], failed["attemptId"]), ("FetchFailed", 0))
         self.assertEqual((sample["heapPeakBytes"], sample["heapBudgetBytes"]), (650 * MIB, 1024 * MIB))
 
+    @requires_scripts("hudi-rca", "heartbeats_list.py", "locks_audit.py")
     def test_concurrency(self):
         skill = "concurrency-debugger"
         self.invoke(skill, "heartbeats_list", error="TABLE_NOT_FOUND")
@@ -141,6 +148,7 @@ class TestTroubleshootingSubskills(unittest.TestCase):
             (row["provider"], row["audit_enabled"], row["overlap_count"]), ("sample.StorageLock", False, 1)
         )
 
+    @requires_scripts("hudi-rca", "schema_history.py", "schema_diff.py")
     def test_schema_evolution(self):
         table, (first, last) = self.create_table("mor")
         skill = "schema-evolution-debugger"
@@ -156,6 +164,7 @@ class TestTroubleshootingSubskills(unittest.TestCase):
         self.assertEqual((row["from_instant"], row["to_instant"]), (last, "incoming"))
         self.assertEqual((row["column"], row["change"], row["compatible"]), ("status", "added", False))
 
+    @requires_scripts("hudi-table-health", "compat_check.py")
     def test_engine_compatibility(self):
         self.create_table()
         for engine, runtime, feature, status in [

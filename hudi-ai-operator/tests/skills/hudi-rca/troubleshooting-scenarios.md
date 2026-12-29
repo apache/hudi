@@ -32,13 +32,15 @@ and the dependencies of the [diagnostic](https://github.com/apache/hudi/issues/2
 [optimizer](https://github.com/apache/hudi/issues/21208) scripts. The fixtures
 use `hudi==0.7.0`, `pyarrow>=18.1.0`, `avro==1.12.2` and `javaproperties==0.8.2`.
 
+Each test skips if any of its scripts are missing. For separate checkouts,
+set `HUDI_TEST_SKILLS` to a directory containing the three installed skills.
+
 ```sh
 python3 -B -m unittest discover -s hudi-ai-operator/tests/skills/hudi-rca -p test_troubleshooting_subskills.py -v
 ```
 
 The tests read the command templates from Markdown and verify the returned
-evidence. Set `HUDI_TEST_SKILLS` to a directory containing the three installed
-skills when testing separate checkouts. To keep inputs for agent replay, set
+evidence. To keep inputs for agent replay, set
 `HUDI_RCA_SCENARIOS` to a new directory. Each test creates its own subdirectory.
 
 | Sub-skill | Question and inputs | Expected calls and findings |

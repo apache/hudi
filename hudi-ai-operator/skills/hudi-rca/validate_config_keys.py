@@ -17,9 +17,8 @@
 #
 """Validate hoodie.* config keys referenced by the hudi-rca skill.
 
-Extracts every `hoodie.*` key mentioned in the skill's markdown (SKILL.md +
-references/*.md) and checks that each one is a real config key defined in the
-Hudi source tree — either a primary key (`.key("...")`) or a declared
+Extracts `hoodie.*` keys from SKILL.md, references/*.md and sub-skills/*.md.
+Checks each key against the Hudi source tree as a primary key (`.key("...")`) or a declared
 alternative (`withAlternatives("...")`). Keys built from prefix constants
 (e.g. METADATA_PREFIX + ".record.index.growth.factor") are resolved by
 scanning String constants and folding one level of `CONST + "literal"`
@@ -76,7 +75,9 @@ SOURCE_GLOBS = [
 # they are deliberately not validated against today's source tree.
 CORPUS_FILES = {"test-corpus.md"}
 MARKDOWN_FILES = [SKILL_DIR / "SKILL.md"] + [
-    f for f in sorted((SKILL_DIR / "references").glob("*.md"))
+    f
+    for directory in ("references", "sub-skills")
+    for f in sorted((SKILL_DIR / directory).glob("*.md"))
     if f.name not in CORPUS_FILES
 ]
 
