@@ -91,7 +91,7 @@ metadata_table: enabled
 catalog_sync: none                  # or: hms / glue / bigquery (+ datahub)
 # when synced, also record:
 #   database + table registered
-#   for MOR: both <table>_ro and <table>_rt, and which consumers use which
+#   for MOR: <table>, <table>_ro and <table>_rt, and which consumers use which
 concurrency: SINGLE_WRITER          # or OPTIMISTIC_CONCURRENCY_CONTROL / NON_BLOCKING_CONCURRENCY_CONTROL
 # when multi-writer, also record:
 #   writers: <inventory>

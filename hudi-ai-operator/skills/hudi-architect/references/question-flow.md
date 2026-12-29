@@ -525,8 +525,8 @@ question (Q1.7b Step A) and for the same reason — most orgs have this decided:
 An existing catalog is the answer; do not argue for a different one. The database and table
 name are then a batched free-text follow-up alongside the other names Q2.6 collects.
 
-**If the design is MOR and a catalog is in play**, state that sync registers **two** tables
-(`_ro` base-files-only and `_rt` log-merging) and ask nothing — it is a fact to record in the
+**If the design is MOR and a catalog is in play**, state that sync registers **three** tables
+(`_ro` base-files-only, `_rt` log-merging, and the plain name, also log-merging) and ask nothing — it is a fact to record in the
 ADR, not a decision. Consumers pointed at the wrong suffix get stale data or unexpected
 latency, with no error either way.
 

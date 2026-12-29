@@ -231,7 +231,7 @@ Emit the concrete OCC block from config-templates.md → Concurrency for the dep
 **Triggered when:** the Glue sync tool is selected AND commit cadence is hourly or faster.
 
 **Message:**
-> "Glue sync writes a new catalog version on every commit by default. At your cadence that's roughly `<commits/day>` versions a day for a table whose schema mostly isn't changing. Setting `hoodie.datasource.meta_sync.condition.sync=true` syncs only when the schema or partitions actually change, which is what you want for a steady pipeline."
+> "Glue sync updates the catalog table on every commit by default. At your cadence that's roughly `<commits/day>` updates a day for a table whose schema mostly isn't changing. Glue keeps no old version for them unless `hoodie.datasource.meta.sync.glue.skip_table_archive` was set to `false`. Setting `hoodie.datasource.meta_sync.condition.sync=true` syncs only when the schema or partitions actually change, which is what you want for a steady pipeline."
 
 **When fires:** immediately on selecting Glue, with the commits-per-day figure computed from the answered cadence rather than left abstract. Not a hard block.
 

@@ -552,7 +552,7 @@ writing job.
 | **AWS** — *default on AWS* | `org.apache.hudi.aws.transaction.lock.DynamoDBBasedImplicitPartitionKeyLockProvider` | `hoodie.write.lock.dynamodb.table`, `hoodie.write.lock.dynamodb.region` |
 | **Existing ZooKeeper quorum** | `org.apache.hudi.client.transaction.lock.ZookeeperBasedImplicitBasePathLockProvider` | `hoodie.write.lock.zookeeper.url`, `hoodie.write.lock.zookeeper.port` |
 | **Hive ecosystem** | `org.apache.hudi.hive.transaction.lock.HiveMetastoreBasedLockProvider` | `hoodie.write.lock.hivemetastore.database`, `hoodie.write.lock.hivemetastore.table` |
-| **Single process only** (multiple threads, one JVM) | `org.apache.hudi.core.transaction.lock.InProcessLockProvider` | none |
+| **Single process only** (multiple threads, one JVM) | `org.apache.hudi.client.transaction.lock.InProcessLockProvider` | none |
 | Cloud storage, no existing lock infrastructure | `org.apache.hudi.client.transaction.lock.StorageBasedLockProvider` | none beyond the matching cloud bundle — **read the caution below before recommending** |
 | **Local / testing only** | `org.apache.hudi.client.transaction.lock.FileSystemBasedLockProvider` | `hoodie.write.lock.filesystem.path` |
 
@@ -586,9 +586,9 @@ best of the options, and this caution is about age, not about a known defect.
 
 **Two provider notes worth stating before an operator asks:**
 
-- `InProcessLockProvider` moved package (`org.apache.hudi.client.transaction.lock` →
-  `org.apache.hudi.core.transaction.lock`). The old class is kept as a deprecated shim, and
-  published docs still cite it. Emit the `core` FQCN.
+- Use `org.apache.hudi.client.transaction.lock.InProcessLockProvider`. It is the only name that
+  exists in 1.2.0. After 1.2.0 the class moves to `org.apache.hudi.core.transaction.lock`, and the
+  old name is kept there as a deprecated shim, so it works in both.
 - `ZookeeperBasedImplicitBasePathLockProvider` derives its ZK base path as `/tmp/<hash>`. That
   is a **znode path, not a filesystem path** — it is not on any disk and is not tunable. Say so
   in the ADR, because it reliably looks like a bug in config review, and "fixing" it by
@@ -766,11 +766,12 @@ succeeds and then produces a table nobody can query correctly:
 Most cases are inferred. The one that is not, and that the rubric must catch, is the
 timestamp-based `yyyy/MM/dd` case → warnings.md → `PARTITION_EXTRACTOR_MISMATCH`.
 
-**MOR syncs two tables, not one.** A MOR table registers as `<table>_ro` (read-optimized, base
-files only) and `<table>_rt` (real-time, merges log files). Consumers must know which one to
-query: `_ro` is cheaper and staler, `_rt` is current and slower. If the design is MOR and a
-catalog is in play, name both in the ADR — a consumer pointed at the wrong suffix sees either
-stale data or unexpected latency, with no error either way.
+**MOR syncs three tables, not one.** A MOR table registers as `<table>_ro` (read-optimized, base
+files only), `<table>_rt` (real-time, merges log files) and `<table>`, which is also the real-time
+view because `hoodie.meta.sync.sync_snapshot_with_table_name` defaults to `true`. Consumers must
+know which one to query: `_ro` is cheaper and staler, the other two are current and slower. If the
+design is MOR and a catalog is in play, name them in the ADR. A consumer pointed at the wrong name
+sees either stale data or unexpected latency, with no error either way.
 
 **BigQuery is read-optimized in practice.** The sync tool accepts both COW and MOR, but its
 manifest lists **base files only** — so a MOR table syncs successfully and BigQuery then reads
@@ -781,10 +782,11 @@ sync also requires hive-style partitioning
 (`hoodie.gcp.bigquery.sync.use_bq_manifest_file=true`) is preferred over the legacy
 view-over-files approach on both cost and performance.
 
-**Glue versions on every commit by default.** `hoodie.datasource.meta_sync.condition.sync`
-defaults to `false`, so every commit writes a new catalog version. At a 15-minute cadence that
-is ~96 versions a day for a table whose schema never changed. Set it to `true` to sync only on
-schema or partition change → warnings.md → `GLUE_SYNC_VERSION_CHURN`.
+**Every commit updates Glue by default.** `hoodie.datasource.meta_sync.condition.sync` defaults to
+`false`, so every commit updates the catalog table, about 96 times a day at a 15-minute cadence.
+Set it to `true` to sync only on a schema or partition change. These updates do not pile up table
+versions, because `hoodie.datasource.meta.sync.glue.skip_table_archive` defaults to `true` →
+warnings.md → `GLUE_SYNC_VERSION_CHURN`.
 
 **Sync failure is not write failure, by default.** The write commits and the catalog silently
 falls behind, so readers see a stale schema with nothing failing. Treat catalog staleness as a
