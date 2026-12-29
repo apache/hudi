@@ -101,6 +101,7 @@ class TestNativeLicenses(unittest.TestCase):
         std.parent.mkdir(parents=True)
         std.write_text("Rust library notices")
         check_output = subprocess.check_output
+        features = "contrib-hudi,jemalloc"
 
         def command(args, **kwargs):
             if args[0] == "git":
@@ -111,11 +112,12 @@ class TestNativeLicenses(unittest.TestCase):
             self.assertEqual(kwargs["cwd"], self.workspace)
             self.assertIn("--frozen", args)
             self.assertEqual(args[args.index("--manifest-path") + 1], "core/Cargo.toml")
-            self.assertEqual(args[args.index("--features") + 1], "contrib-hudi")
+            self.assertEqual(args[args.index("--features") + 1], features)
             self.assertEqual(args[args.index("--target") + 1], "aarch64-unknown-linux-gnu")
             return json.dumps(self.report)
 
-        with (patch.object(collect, "HERE", self.root),
+        with (patch.dict("os.environ", COMET_FEATURES=features),
+              patch.object(collect, "HERE", self.root),
               patch.object(collect.subprocess, "check_output", side_effect=command)):
             collect.collect(self.workspace, self.lib, self.output)
         return self.output / hashlib.sha256(b"ELF").hexdigest()
@@ -139,6 +141,9 @@ class TestNativeLicenses(unittest.TestCase):
     def write_jars(self, resources, missing=None):
         with zipfile.ZipFile(self.jar, "w") as bundle:
             bundle.write(self.lib, "org/apache/comet/linux/aarch64/libcomet.so")
+            for arch in ("aarch64", "x86_64"):
+                bundle.writestr(f"org/apache/comet/darwin/{arch}/libcomet.dylib", b"Mach-O")
+            bundle.writestr("arrow_cdata_jni/aarch_64/libarrow_cdata_jni.dylib", b"Arrow")
             bundle.writestr("META-INF/LICENSE", "project license\n")
             bundle.writestr("META-INF/NOTICE", "project notice\n")
             for path in resources.iterdir():
@@ -162,6 +167,13 @@ class TestNativeLicenses(unittest.TestCase):
                 self.assertIn(missing, result.stderr)
                 self.assertEqual(before, (self.jar.read_bytes(), self.sources.read_bytes()))
 
+    def test_macos_only_bundle_is_unchanged(self):
+        with zipfile.ZipFile(self.jar, "w") as bundle:
+            bundle.writestr("org/apache/comet/darwin/aarch64/libcomet.dylib", b"Mach-O")
+        before = self.jar.read_bytes()
+        subprocess.run(self.assemble, check=True)
+        self.assertEqual(self.jar.read_bytes(), before)
+
     def test_final_jar(self):
         resources = self.collect_inventory()
         self.write_jars(resources)
@@ -172,10 +184,17 @@ class TestNativeLicenses(unittest.TestCase):
         with zipfile.ZipFile(self.sources) as bundle:
             self.assertEqual(bundle.namelist(), ["Example.java"])
         with zipfile.ZipFile(self.jar) as bundle:
+            self.assertFalse(any(name.endswith("/libcomet.dylib") for name in bundle.namelist()))
+            self.assertEqual(bundle.read("arrow_cdata_jni/aarch_64/libarrow_cdata_jni.dylib"), b"Arrow")
             std = resources.relative_to(self.root) / "COPYRIGHT-library.html"
             self.assertEqual(bundle.read(str(std)), b"Rust library notices")
             self.assertTrue(bundle.read("META-INF/LICENSE").startswith(b"project license\n"))
             self.assertTrue(bundle.read("META-INF/NOTICE").startswith(b"project notice\n"))
+
+        with zipfile.ZipFile(self.jar, "a") as bundle:
+            bundle.writestr("org/apache/comet/darwin/aarch64/libcomet.dylib", b"Mach-O")
+        with self.assertRaisesRegex(ValueError, "libcomet.dylib"):
+            verify(self.jar)
 
 
 if __name__ == "__main__":

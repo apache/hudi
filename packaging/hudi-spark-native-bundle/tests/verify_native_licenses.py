@@ -45,9 +45,10 @@ def verify(jar):
 
     with zipfile.ZipFile(jar) as bundle:
         names = bundle.namelist()
-        libraries = [n for n in names if n.startswith("org/apache/comet/") and n.endswith("/libcomet.so")]
-        if len(libraries) != 1:
-            raise ValueError("Expected one libcomet.so")
+        libraries = [n for n in names if n.startswith("org/apache/comet/")
+                     and n.endswith(("/libcomet.so", "/libcomet.dylib"))]
+        if len(libraries) != 1 or not libraries[0].endswith("/libcomet.so"):
+            raise ValueError("Expected one libcomet.so and no libcomet.dylib in the Linux bundle")
         for name in ("META-INF/LICENSE", "META-INF/LICENSE-binary", "META-INF/NOTICE"):
             if names.count(name) != 1:
                 raise ValueError(f"Expected one {name}")

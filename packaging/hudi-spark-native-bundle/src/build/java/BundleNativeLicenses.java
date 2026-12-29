@@ -26,6 +26,7 @@ import java.nio.file.PathMatcher;
 import java.nio.file.StandardOpenOption;
 import java.security.DigestInputStream;
 import java.security.MessageDigest;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -56,18 +57,25 @@ class BundleNativeLicenses {
       if (!Files.isDirectory(comet)) {
         return;
       }
-      List<Path> libraries;
+      List<Path> linuxLibraries = new ArrayList<>();
+      List<Path> macLibraries = new ArrayList<>();
       try (Stream<Path> entries = Files.walk(comet)) {
-        libraries = entries.filter(p -> p.endsWith("libcomet.so")).collect(Collectors.toList());
+        entries.forEach(path -> {
+          if (path.endsWith("libcomet.so")) {
+            linuxLibraries.add(path);
+          } else if (path.endsWith("libcomet.dylib")) {
+            macLibraries.add(path);
+          }
+        });
       }
-      if (libraries.isEmpty()) {
+      if (linuxLibraries.isEmpty()) {
         return;
       }
-      if (libraries.size() > 1) {
+      if (linuxLibraries.size() > 1) {
         throw new IllegalStateException("Multiple libcomet.so libraries in " + bundle);
       }
 
-      Path library = libraries.get(0);
+      Path library = linuxLibraries.get(0);
       MessageDigest sha = MessageDigest.getInstance("SHA-256");
       try (InputStream in = new DigestInputStream(Files.newInputStream(library), sha)) {
         in.transferTo(java.io.OutputStream.nullOutputStream());
@@ -94,6 +102,11 @@ class BundleNativeLicenses {
           StandardOpenOption.APPEND);
       Files.write(meta.resolve("NOTICE"), Files.readAllBytes(notice), StandardOpenOption.APPEND);
       Files.delete(notice);
+
+      // Comet's release-linux target also packages macOS libraries outside the Linux inventory.
+      for (Path dylib : macLibraries) {
+        Files.delete(dylib);
+      }
     }
   }
 }

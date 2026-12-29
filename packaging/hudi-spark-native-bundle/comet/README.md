@@ -94,7 +94,9 @@ exactly like one built against the published Comet.
 In the Linux bundle, `META-INF/LICENSE` points to the Rust license texts in
 `META-INF/LICENSE-binary`. `META-INF/NOTICE` includes upstream notices.
 `META-INF/hudi-native/<library-sha256>/` holds the Cargo package inventory
-and Rust standard library attributions.
+and Rust standard library attributions. The inventory covers the Linux target,
+so the bundle excludes the macOS libraries that Comet's `release-linux` target
+also builds.
 
 In `licenses/supplements.json`, mark a reviewed license source with `replaces`
 when cargo-about returns only a non-Apache-2.0 SPDX template. The value names

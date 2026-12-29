@@ -20,6 +20,7 @@ import argparse
 from collections import defaultdict
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -42,7 +43,8 @@ def about_report(workspace, target):
     tool = workspace.parent / "dev/target/hudi-license-tools/cargo-about"
     return json.loads(subprocess.check_output([
         tool, "generate", "--fail", "--frozen", "--format", "json", "--target", target,
-        "--manifest-path", "core/Cargo.toml", "--features", "contrib-hudi", "--config", HERE / "about.toml",
+        "--manifest-path", "core/Cargo.toml", "--features", os.environ["COMET_FEATURES"],
+        "--config", HERE / "about.toml",
     ], cwd=workspace))
 
 

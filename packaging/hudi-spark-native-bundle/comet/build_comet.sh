@@ -110,6 +110,8 @@ if [[ $(uname -s) == Linux ]]; then
   COMET_MVN_ARGS+=" -Dhudi.native.license.phase=process-resources"
 fi
 ./mvnw -q -B versions:set -DnewVersion="$COMET_VERSION" -DgenerateBackupPoms=false -P"$SPARK_PROFILE"
-make "$MAKE_TARGET" PROFILES="$COMET_MVN_ARGS" COMET_FEATURES=contrib-hudi
+# Comet's Makefile and the license collector must use the same Cargo features.
+export COMET_FEATURES=contrib-hudi
+make "$MAKE_TARGET" PROFILES="$COMET_MVN_ARGS"
 
 echo "Installed Comet $COMET_VERSION for $SPARK_PROFILE"
