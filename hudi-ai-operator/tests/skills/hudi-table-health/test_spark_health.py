@@ -17,13 +17,13 @@
 
 """Optional end-to-end comparison against HoodieTableHealthChecker on Spark writes."""
 
-from itertools import product
 import json
 import os
-from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from itertools import product
+from pathlib import Path
 
 from test_health import compat_check, health_check, invoke, known_issues_match
 
@@ -45,12 +45,14 @@ class SparkHealth(unittest.TestCase):
                      .config("spark.ui.enabled", "false").getOrCreate())
         cls.addClassCleanup(cls.spark.stop)
 
-    def write_table(self, path, version, kind, partitioned):
+    def write_table(self, path, version, kind, partitioned, record_index=False):
         opts = {"hoodie.table.name": path.name, "hoodie.datasource.write.table.type": kind,
                 "hoodie.write.table.version": str(version), "hoodie.write.auto.upgrade": "false",
                 "hoodie.datasource.write.recordkey.field": "id", "hoodie.datasource.write.precombine.field": "ts",
                 "hoodie.metadata.enable": str(partitioned).lower(), "hoodie.embed.timeline.server": "false",
                 "hoodie.datasource.write.partitionpath.field": "p" if partitioned else ""}
+        if record_index:
+            opts["hoodie.metadata.record.level.index.enable"] = "true"
         if not partitioned:
             opts["hoodie.datasource.write.keygenerator.class"] = "org.apache.hudi.keygen.NonpartitionedKeyGenerator"
         data = self.spark.range(8).selectExpr("cast(id as string) id", "id + 1 ts", "cast(id % 2 as string) p")
@@ -88,6 +90,16 @@ class SparkHealth(unittest.TestCase):
         compatibility = invoke(self, compat_check, *args, "--engine", "spark", "--engine-version",
                                self.spark.version, "--bundle-version", "1.1.2")
         self.assertEqual([r["status"] for r in compatibility], ["COMPATIBLE", "COMPATIBLE"])
+
+    def test_partitioned_record_index(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root).resolve() / "indexed"
+            self.write_table(path, 9, "COPY_ON_WRITE", True, record_index=True)
+            row = invoke(self, health_check, "--path", str(path), "--depth", "deep",
+                         "--checks", "record-index", "--apply-all-defaults")[0]
+            expected = next(c for c in self.reference(path) if c["name"] == "record-index")
+            self.assertEqual(row["status"], expected["status"], row)
+            self.assertEqual(row["evidence"]["data_partitions"], 2)
 
     def test_spark_tables(self):
         with tempfile.TemporaryDirectory() as root:

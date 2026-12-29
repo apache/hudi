@@ -18,6 +18,8 @@
 """Health signals for the metadata table and registered index partitions."""
 
 import math
+from collections import defaultdict
+from urllib.parse import unquote
 
 from health_cli import ToolError, open_table
 from health_context import Skip, delta_lag, verdict
@@ -92,7 +94,14 @@ def record_index(ctx):
     if "record_index" not in ctx.partitions:
         raise Skip("Record index is not initialized.")
     ctx.require_deep()
-    partitioned = ctx.prop("hoodie.metadata.record.level.index.enable", False, required=False)
+    groups = [s for s in ctx.mdt.get_file_slices() if s.partition_path == "record_index"]
+    # HoodieTableMetadataUtil.verifyRLIFile counts four dashes for
+    # record-index-<escaped data partition>-<group>-0.
+    layouts = {s.file_id.count("-") == 4 for s in groups}
+    if len(layouts) > 1:
+        raise Skip("Record index file groups have inconsistent layouts.")
+    partitioned = layouts.pop() if groups else ctx.prop(
+        "hoodie.metadata.record.level.index.enable", False, required=False)
     prefix = "hoodie.metadata.record.level" if partitioned else "hoodie.metadata.global.record.level"
     minimum = ctx.prop(prefix + ".index.min.filegroup.count", 1 if partitioned else 10)
     maximum = ctx.prop(prefix + ".index.max.filegroup.count", 10 if partitioned else 10000)
@@ -103,16 +112,29 @@ def record_index(ctx):
                         "Check the configured file group counts.")
     if limit < 48:
         raise Skip("A file group cannot fit the 48-byte average index record.")
-    groups = [s for s in ctx.mdt.get_file_slices() if s.partition_path == "record_index"]
     if not groups:
         raise Skip("No record index file groups exposed by hudi-rs (#21217).")
-    if partitioned:
-        # A count over the whole index would hide an undersized data partition.
-        largest = max(s.total_size_bytes() for s in groups)
-        if largest > int(1.5 * limit):
-            return verdict(True, largest_bytes=largest, max_healthy_bytes=int(1.5 * limit))
-        raise Skip("Partitioned index sizing needs per-data-partition groups from hudi-rs (#21217).")
-    return size_groups(groups, minimum, maximum, limit, growth)
+    if not partitioned:
+        return size_groups(groups, minimum, maximum, limit, growth)
+
+    by_partition = defaultdict(list)
+    for group in groups:
+        partition = unquote(group.file_id.split("-")[-3])
+        by_partition[partition].append(group)
+
+    # Keep the evidence bounded and report a failing partition ahead of
+    # healthy ones, even if the latter have more file groups.
+    worst = None
+    failures = 0
+    for partition, slices in by_partition.items():
+        status, evidence = size_groups(slices, minimum, maximum, limit, growth)
+        failed = status == "UNHEALTHY"
+        failures += failed
+        rank = (failed, not evidence["floor_bound"], evidence["ideal"] / len(slices), evidence["largest_bytes"])
+        if worst is None or rank > worst:
+            worst = rank
+            example = dict(evidence, data_partition=partition)
+    return verdict(failures > 0, data_partitions=len(by_partition), unhealthy_partitions=failures, **example)
 
 
 def size_groups(groups, minimum, maximum, limit, growth):

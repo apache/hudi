@@ -17,13 +17,13 @@
 
 """Exercise the command entry points with the same schema used on Spark fixtures."""
 
+import json
+import sys
+import unittest
 from contextlib import redirect_stdout
 from io import StringIO
-import json
 from pathlib import Path
-import sys
 from types import SimpleNamespace
-import unittest
 from unittest.mock import Mock, patch
 
 from jsonschema import Draft202012Validator
@@ -153,6 +153,14 @@ class HealthTools(unittest.TestCase):
         self.assertEqual(rows["upgrade-readiness"]["status"], "UNHEALTHY")
         self.assertEqual(rows["archival"]["status"], "HEALTHY")
 
+    def test_pending_clustering_holds_archival_but_compaction_does_not(self):
+        for action, expected, threshold in [("clustering", "HEALTHY", 42), ("compaction", "UNHEALTHY", 33)]:
+            with self.subTest(action=action):
+                self.set_writes(40, instant(15, action, "requested"))
+                row = self.checks("archival")["archival"]
+                self.assertEqual(row["status"], expected)
+                self.assertEqual(row["evidence"]["threshold"], threshold)
+
     def test_ingestion_and_clustering(self):
         self.set_writes(9)
         self.timeline.get_instant_metadata_in_json.return_value = (
@@ -242,10 +250,41 @@ class HealthTools(unittest.TestCase):
         self.assertEqual(self.checks("record-index", "--depth", "deep")["record-index"]["status"], "SKIPPED")
         current = group(480, 241)
         current.partition_path = "record_index"
+        current.file_id = "record-index-0000-0"
         mdt.get_file_slices.return_value = [current]
         row = self.checks("record-index", "--depth", "deep", "--hoodie-conf",
                           "hoodie.metadata.record.index.max.filegroup.size=480")["record-index"]
         self.assertEqual(row["status"], "UNHEALTHY")
+
+    def test_record_index_uses_stored_layout_and_sizes_each_partition(self):
+        self.options["hoodie.table.metadata.partitions"] = "files,record_index"
+        mdt = self.start_patch("health_context.open_table").return_value
+        groups = [group(14 * 1024 ** 3 // 10) for _ in range(8)]
+        for i, item in enumerate(groups):
+            item.partition_path = "record_index"
+            item.file_id = f"record-index-p%3D{i}-0000-0"
+        mdt.get_file_slices.return_value = groups
+        args = ("--depth", "deep")
+        row = self.checks("record-index", *args)["record-index"]
+        self.assertEqual(row["status"], "HEALTHY")
+        self.assertEqual(row["evidence"]["data_partitions"], 8)
+        self.assertEqual(row["evidence"]["ideal"], 2)
+        row = invoke(self, health_check, "--path", "t", "--checks", "record-index", *args,
+                     "--hoodie-conf", "hoodie.metadata.global.record.level.index.min.filegroup.count=10")[0]
+        self.assertIn("hoodie.metadata.record.level.index.min.filegroup.count", row["evidence"]["reason"])
+
+        groups[-1].file_id = "record-index-p%3D0-0001-0"
+        row = self.checks("record-index", *args, "--hoodie-conf",
+                          "hoodie.metadata.record.level.index.enable=false")["record-index"]
+        self.assertEqual(row["status"], "UNHEALTHY")
+        self.assertEqual(row["evidence"]["unhealthy_partitions"], 1)
+        self.assertEqual(row["evidence"]["data_partition"], "p=0")
+        self.assertEqual(row["evidence"]["file_groups"], 2)
+        row = self.checks("record-index", *args, "--hoodie-conf",
+                          "hoodie.metadata.partitioned.record.index.max.filegroup.count=2")["record-index"]
+        self.assertEqual(row["status"], "HEALTHY")
+        groups[0].file_id = "record-index-0000-0"
+        self.assertEqual(self.checks("record-index", *args)["record-index"]["status"], "SKIPPED")
 
     def test_deep_listing_drift_and_shared_storage_listing(self):
         self.options["hoodie.table.metadata.partitions"] = "files"

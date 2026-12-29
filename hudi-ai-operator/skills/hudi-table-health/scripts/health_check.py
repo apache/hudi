@@ -26,7 +26,7 @@
 import math
 
 from health_cli import Parser, ToolError, run
-from health_context import Context, Skip, WRITES, WRITE_TIMELINE, completed, delta_lag, verdict
+from health_context import COMMITS_TIMELINE, WRITE_TIMELINE, Context, Skip, completed, delta_lag, verdict
 from metadata_checks import index_coverage, metadata_compaction, metadata_sync, record_index
 
 COLUMNS = ["check", "status", "severity", "evidence", "next_command"]
@@ -123,7 +123,7 @@ def archival(ctx):
         if len(writes) > keep:
             retained = keep
             if has_services:
-                pending = next((i for i in ctx.instants if i.action in WRITES and not completed(i)), None)
+                pending = next((i for i in ctx.instants if i.action in COMMITS_TIMELINE and not completed(i)), None)
                 if pending and pending.timestamp < writes[-keep].timestamp:
                     before = sum(i.timestamp < pending.timestamp for i in writes)
                     retained = len(writes) - before + 1 if before else 0

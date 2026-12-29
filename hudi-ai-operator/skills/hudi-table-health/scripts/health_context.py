@@ -17,15 +17,16 @@
 
 """Read each selected source once. No raw timeline, HFile or data file readers."""
 
-from functools import cached_property
 import json
 import math
+from functools import cached_property
 from time import time
 
 from health_cli import ToolError, open_table
 
 WRITES = {"commit", "deltacommit", "replacecommit"}
-WRITE_TIMELINE = WRITES | {"compaction", "logcompaction", "clustering"}
+COMMITS_TIMELINE = WRITES | {"clustering"}
+WRITE_TIMELINE = COMMITS_TIMELINE | {"compaction", "logcompaction"}
 
 
 class Skip(Exception):
@@ -50,10 +51,10 @@ class Context:
         self.props = dict(args.hoodie_conf)
         # Alternate property names from HoodieMetadataConfig.
         for bound in ("min", "max"):
-            alias = f"hoodie.metadata.record.index.{bound}.filegroup.count"
-            if alias in self.props:
-                self.props.setdefault(f"hoodie.metadata.global.record.level.index.{bound}.filegroup.count",
-                                      self.props[alias])
+            for old, new in (("record", "global.record.level"), ("partitioned.record", "record.level")):
+                alias = f"hoodie.metadata.{old}.index.{bound}.filegroup.count"
+                if alias in self.props:
+                    self.props.setdefault(f"hoodie.metadata.{new}.index.{bound}.filegroup.count", self.props[alias])
 
     def prop(self, key, default, *, required=True):
         if key not in self.props and required and not self.args.apply_all_defaults:
@@ -107,9 +108,9 @@ class Context:
     def mdt(self):
         if "files" not in self.partitions:
             raise Skip("No initialized metadata files partition.")
-        # The public HudiTable binding already reads this table's timeline.
+        # The metadata table uses a virtual partition field for slice listings.
         try:
-            return open_table(self.args.path.rstrip("/") + "/.hoodie/metadata")
+            return open_table(self.args.path.rstrip("/") + "/.hoodie/metadata", metadata_table=True)
         except ToolError as exc:
             raise Skip(f"Metadata table unavailable ({exc.code}).") from None
 

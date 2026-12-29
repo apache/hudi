@@ -70,8 +70,12 @@ Use the operator's values in place of the examples below.
   (`hoodie.metadata.global.record.level.index.min.filegroup.count` and
   `hoodie.metadata.global.record.level.index.max.filegroup.count`),
   `hoodie.metadata.record.index.max.filegroup.size` and `hoodie.metadata.record.index.growth.factor`.
-  Inspect the 50% count floor and 1.5× size ceiling. Missing file groups and partitioned
-  layouts require [#21217](https://github.com/apache/hudi/issues/21217).
+  File group IDs determine the layout. For a partitioned index the check uses
+  `hoodie.metadata.record.level.index.min.filegroup.count` and
+  `hoodie.metadata.record.level.index.max.filegroup.count` per data partition.
+  It reports the number of failing partitions and sizing evidence for one example.
+  Inspect the 50% count floor and 1.5× size ceiling. Without visible file groups
+  the check skips sizing ([#21217](https://github.com/apache/hudi/issues/21217)).
 
 ## Updating the lists
 

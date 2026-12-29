@@ -19,8 +19,8 @@
 
 import argparse
 import json
-from pathlib import Path
 import re
+from pathlib import Path
 
 
 class ToolError(Exception):
@@ -50,14 +50,17 @@ def catalog(name):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def open_table(path, *, use_metadata=False):
+def open_table(path, *, use_metadata=False, metadata_table=False):
     try:
         from hudi import HudiCoreError, HudiTable
     except ImportError:
         raise ToolError("CAPABILITY_NOT_AVAILABLE", "Missing hudi-rs Python bindings.",
                         "Install hudi==0.7.0 or run the script with uv run.") from None
     try:
-        return HudiTable(path, {"hoodie.metadata.enable": str(use_metadata).lower()})
+        options = {"hoodie.metadata.enable": str(use_metadata).lower()}
+        if metadata_table:
+            options["hoodie.table.partition.fields"] = "partition"
+        return HudiTable(path, options)
     except HudiCoreError as exc:
         # Storage errors can contain credentials or signed URLs. Never echo the URI.
         reason = str(exc).lower()
