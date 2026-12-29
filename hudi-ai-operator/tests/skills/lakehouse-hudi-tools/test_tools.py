@@ -39,7 +39,7 @@ sys.path.insert(0, str(HERE.parent / "contract"))
 import catalog_client as cc  # noqa: E402
 from output_contract import assert_contract, parse_output  # noqa: E402
 
-TOOLS = ["table_detect", "catalog_lookup", "sync_validate"]
+TOOLS = ["table_detect", "table_desc", "schema_show", "catalog_lookup", "sync_validate"]
 
 
 def call(tool, *argv, stdin=None):
@@ -78,7 +78,7 @@ class EveryToolTest(unittest.TestCase):
 
     def test_missing_hudi_rs_is_capability_not_available(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(sys.modules, {"hudi": None}):
-            for tool in ("table_detect", "sync_validate"):
+            for tool in ("table_detect", "table_desc", "schema_show", "sync_validate"):
                 with self.subTest(tool=tool):
                     self.assertEqual(error_code(tool, "--path", tmp),
                                      "CAPABILITY_NOT_AVAILABLE")
@@ -89,7 +89,7 @@ class TableNotFoundTest(unittest.TestCase):
 
     def test_an_empty_directory_is_table_not_found(self):
         with tempfile.TemporaryDirectory() as tmp:
-            for tool in ("table_detect", "sync_validate"):
+            for tool in ("table_detect", "table_desc", "schema_show", "sync_validate"):
                 with self.subTest(tool=tool):
                     self.assertEqual(error_code(tool, "--path", tmp), "TABLE_NOT_FOUND")
 
@@ -100,6 +100,26 @@ class TableNotFoundTest(unittest.TestCase):
             out, _ = call("table_detect", "--path", tmp)
             row = dict(zip(out["columns"], out["rows"][0]))
             self.assertEqual((row["format"], row["supported"]), ("iceberg", None))
+
+
+class FakeTimeline:
+    def __init__(self, latest):
+        self.latest = latest
+
+    def get_latest_commit_timestamp(self):
+        return self.latest
+
+
+class InstantNotFoundTest(unittest.TestCase):
+
+    def test_a_table_without_commits_has_no_schema(self):
+        table = mock.Mock()
+        table.get_timeline.return_value = FakeTimeline(None)
+        table.hudi_options.return_value = {"hoodie.table.name": "t"}
+        fake = mock.Mock()
+        fake.HudiTable.return_value = table
+        with mock.patch.dict(sys.modules, {"hudi": fake}):
+            self.assertEqual(error_code("schema_show", "--path", "/t"), "INSTANT_NOT_FOUND")
 
 
 class FakeCatalog:

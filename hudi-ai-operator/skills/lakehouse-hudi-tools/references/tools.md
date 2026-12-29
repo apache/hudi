@@ -16,7 +16,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 -->
 
-# Foundation tools
+# Foundation and table information tools
 
 How a sub-skill calls each tool and reads what it returns. `$HUDI` is this skill's `scripts`
 directory. Run a tool with `uv run "$HUDI/<tool>.py" ...` (which installs its pinned
@@ -36,6 +36,8 @@ Every tool prints one JSON object (see the [README](../README.md)). In all of th
 | Tool | Called by | Answers |
 |---|---|---|
 | `table_detect.py` | `table-format-detection`, `source-table-assessment` | Which format, which version, is it supported |
+| `table_desc.py` | `table-config`, `engine-compatibility-analysis`, `feature-recommendation`, `design-review` | The table's stored configuration |
+| `schema_show.py` | `schema-summary`, `schema-evolution-debugger` | The current schema |
 | `catalog_lookup.py` | `catalog-info`, `catalog-sync-debugger`, `catalog-design`, `source-table-assessment`, `migration-validation` | What each catalog has registered |
 | `sync_validate.py` | `catalog-sync-debugger` | Where the catalog and storage disagree |
 
@@ -58,9 +60,52 @@ found through them).
 
 **Reading it.** `supported: false` means `hudi-rs` does not read this table version: stop
 before tools that read the timeline or data, say so with `support_detail`, and offer the Spark
-SQL procedure. For `iceberg`, `supported` is null: switch to the
+SQL procedure. `table_desc.py` still works. For `iceberg`, `supported` is null: switch to the
 Iceberg tools, which read the format version. `TABLE_NOT_FOUND` means neither format is at the
 path. Never infer the format from a name.
+
+## table_desc.py
+
+**When.** For persisted table identity, keys and write semantics. Port of hudi-cli `desc`.
+
+```sh
+uv run "$HUDI/table_desc.py" --path "$path" [--all]
+```
+
+**Returns** `field`, `value`, `property`: one row per field (`table_name`, `table_type`,
+`table_version`, `initial_table_version`, `timeline_layout_version`, `record_key_fields`,
+`partition_fields`, `ordering_fields`, `key_generator_type`, `key_generator_class`,
+`merge_mode`, `merge_strategy_id`, `payload_class`, `base_file_format`, `table_format`,
+`populate_meta_fields`, `hive_style_partitioning`, `partition_path_urlencoded`,
+`metadata_partitions`, `timeline_timezone`, `cdc_enabled`), with the property it came from.
+`--all` adds a `property` row for every stored property, as the `show_table_properties`
+procedure lists them.
+
+**Reading it.** List fields are arrays in their stored order; `[]` means none (an
+unpartitioned table). A null `value` means the table does not record it: never fill in a
+default. On table version 6 `merge_mode` is null with a gap: Java derives it from the payload
+class and ordering fields, and the tools do not. A warning says when the table version is not
+read by `hudi-rs`; the properties are still right.
+
+## schema_show.py
+
+**When.** For the current columns and nested structure. Port of hudi-cli
+`fetch table schema`.
+
+```sh
+uv run "$HUDI/schema_show.py" --path "$path" [--with-meta-fields] [--avro] [--limit N]
+```
+
+**Returns** `column`, `type`, `nullable`, `depth`, `parent`, `is_partition_field`,
+`from_instant`: one row per field, nested fields as `parent.child`, list elements as
+`parent.element`, map entries as `parent.key` and `parent.value`. Types are Arrow types
+(`int32`, `int64`, `string`, `struct`, `list`, `map`, `timestamp[us]`, ...). `--avro` returns
+`from_instant` and `avro_schema` (the schema text) in one row instead.
+
+**Reading it.** Count top-level columns as rows with `depth` 0. `from_instant` is the commit
+the schema comes from. One schema says nothing about past changes. `INSTANT_NOT_FOUND` means
+the table has no completed commit yet. With `--with-meta-fields`, a warning says that `hudi-rs`
+reports the `_hoodie_` columns as not nullable, while query engines read them as nullable.
 
 ## catalog_lookup.py
 
