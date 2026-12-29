@@ -149,8 +149,10 @@ public class AppendWriteFunctionWithContinuousSort<T> extends AppendWriteFunctio
     });
     this.insertionSequence = 0L;
 
-    // Allocate reusable on-heap buffer for computing keys
-    byte[] reusableKeyBuffer = new byte[normalizedKeySize];
+    // Allocate reusable on-heap buffer for computing keys. Inline sort keys read the
+    // fixed key width as two big-endian longs, so pad short keys with zero bytes: the
+    // tail is never written by the key computer and stays zero for the buffer lifetime.
+    byte[] reusableKeyBuffer = new byte[Math.max(normalizedKeySize, SortKey.INLINE_PREFIX_BYTES)];
     this.reusableKeySegment = MemorySegmentFactory.wrap(reusableKeyBuffer);
 
     // Detect object reuse mode and create serializer for copying if needed
@@ -319,14 +321,11 @@ public class AppendWriteFunctionWithContinuousSort<T> extends AppendWriteFunctio
 
     static SortKey create(MemorySegment sourceSegment, int keySize, RowData record, long insertionOrder) {
       if (isInline(keySize)) {
-        long high = 0L;
-        long low = 0L;
-        for (int i = 0; i < Long.BYTES; i++) {
-          high = (high << 8) | (i < keySize ? (sourceSegment.get(i) & 0xFFL) : 0L);
-          int lowIndex = Long.BYTES + i;
-          low = (low << 8) | (lowIndex < keySize ? (sourceSegment.get(lowIndex) & 0xFFL) : 0L);
-        }
-        return new SortKey(null, high, low, record, insertionOrder);
+        // Callers pad an inline key segment to INLINE_PREFIX_BYTES, so the unused tail of
+        // a shorter key is zero and the two unsigned longs keep the byte order of the
+        // generated normalized key.
+        return new SortKey(null, sourceSegment.getLongBigEndian(0),
+            sourceSegment.getLongBigEndian(Long.BYTES), record, insertionOrder);
       }
 
       byte[] keyBytes = new byte[keySize];

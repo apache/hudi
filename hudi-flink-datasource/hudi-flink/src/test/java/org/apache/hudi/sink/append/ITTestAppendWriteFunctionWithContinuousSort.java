@@ -46,6 +46,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
@@ -478,7 +479,8 @@ public class ITTestAppendWriteFunctionWithContinuousSort extends TestWriteBase {
     int keySize = keyComputer.getNumKeyBytes();
     assertTrue(AppendWriteFunctionWithContinuousSort.SortKey.isInline(keySize));
 
-    MemorySegment scratch = MemorySegmentFactory.wrap(new byte[keySize]);
+    MemorySegment scratch = MemorySegmentFactory.wrap(
+        new byte[Math.max(keySize, AppendWriteFunctionWithContinuousSort.SortKey.INLINE_PREFIX_BYTES)]);
     TreeMap<AppendWriteFunctionWithContinuousSort.SortKey, RowData> sorted = new TreeMap<>((first, second) -> {
       int cmp = AppendWriteFunctionWithContinuousSort.SortKey.compare(first, second, keySize);
       if (cmp != 0) {
@@ -582,8 +584,8 @@ public class ITTestAppendWriteFunctionWithContinuousSort extends TestWriteBase {
   }
 
   @ParameterizedTest
-  @ValueSource(booleans = {true, false})
-  public void testEqualPrefixesNullsAndTies(boolean objectReuse) throws Exception {
+  @CsvSource({"true, true", "true, false", "false, true", "false, false"})
+  public void testEqualPrefixesNullsAndTies(boolean objectReuse, boolean flushOnCheckpoint) throws Exception {
     this.conf.set(FlinkOptions.WRITE_BUFFER_SORT_KEYS, "name");
     this.conf.set(FlinkOptions.WRITE_BUFFER_SIZE, 5L);
     this.conf.set(FlinkOptions.WRITE_BUFFER_SORT_CONTINUOUS_DRAIN_SIZE, 2);
@@ -597,20 +599,23 @@ public class ITTestAppendWriteFunctionWithContinuousSort extends TestWriteBase {
         createRowData("uuid6", "customer_prefix_A", 5, "1970-01-01 00:00:01.128", "p1"),
         createRowData("uuid7", "custom", 1, "1970-01-01 00:00:01.129", "p1"));
 
-    writeAndCommit(objectReuse, inputData);
+    writeAndCommit(objectReuse, flushOnCheckpoint, inputData);
 
     List<GenericRecord> result = TestData.readAllData(new File(conf.get(FlinkOptions.PATH)), rowType, 1);
     assertEquals(7, result.size());
     List<String> actualUuids = result.stream().map(record -> record.get("uuid").toString())
         .collect(Collectors.toList());
+    // With capacity 5 the writer drains uuid2/uuid3 when uuid6 arrives, so the smaller
+    // key of uuid7 can only lead the remaining batch. Both flush paths end with the same
+    // drain order; checkpoint(1) and endInput() only differ in when the tail is flushed.
     List<String> expectedUuids = Arrays.asList(
-        "uuid7", "uuid2", "uuid3", "uuid6", "uuid5", "uuid1", "uuid4");
+        "uuid2", "uuid3", "uuid7", "uuid6", "uuid5", "uuid1", "uuid4");
     assertEquals(expectedUuids, actualUuids);
   }
 
   @ParameterizedTest
-  @ValueSource(booleans = {true, false})
-  public void testShortPrefixWithNullsAndTies(boolean objectReuse) throws Exception {
+  @CsvSource({"true, true", "true, false", "false, true", "false, false"})
+  public void testShortPrefixWithNullsAndTies(boolean objectReuse, boolean flushOnCheckpoint) throws Exception {
     this.conf.set(FlinkOptions.WRITE_BUFFER_SORT_KEYS, "age");
     this.conf.set(FlinkOptions.WRITE_BUFFER_SIZE, 4L);
     this.conf.set(FlinkOptions.WRITE_BUFFER_SORT_CONTINUOUS_DRAIN_SIZE, 2);
@@ -623,18 +628,21 @@ public class ITTestAppendWriteFunctionWithContinuousSort extends TestWriteBase {
         createRowData("uuid5", "Name5", 3, "1970-01-01 00:00:01.127", "p1"),
         createRowData("uuid6", "Name6", 1, "1970-01-01 00:00:01.128", "p1"));
 
-    writeAndCommit(objectReuse, inputData);
+    writeAndCommit(objectReuse, flushOnCheckpoint, inputData);
 
     List<GenericRecord> result = TestData.readAllData(new File(conf.get(FlinkOptions.PATH)), rowType, 1);
     assertEquals(6, result.size());
     List<String> actualUuids = result.stream().map(record -> record.get("uuid").toString())
         .collect(Collectors.toList());
+    // With capacity 4 the writer drains uuid3 (age 3) and uuid1 (age 5, ahead of uuid4 by
+    // insertion order) before uuid5/uuid6 arrive; the remaining rows flush at the end.
     List<String> expectedUuids = Arrays.asList(
-        "uuid6", "uuid3", "uuid5", "uuid1", "uuid4", "uuid2");
+        "uuid3", "uuid1", "uuid6", "uuid5", "uuid4", "uuid2");
     assertEquals(expectedUuids, actualUuids);
   }
 
-  private void writeAndCommit(boolean objectReuse, List<RowData> inputData) throws Exception {
+  private void writeAndCommit(boolean objectReuse, boolean flushOnCheckpoint, List<RowData> inputData)
+      throws Exception {
     TestWriteBase.TestHarness harness = objectReuse
         ? TestWriteBase.TestHarness.instance().preparePipelineWithObjectReuse(tempFile, conf)
         : TestWriteBase.TestHarness.instance().preparePipeline(tempFile, conf);
@@ -650,7 +658,13 @@ public class ITTestAppendWriteFunctionWithContinuousSort extends TestWriteBase {
     } else {
       harness.consume(inputData);
     }
-    harness.checkpoint(1).endInput();
+    // checkpoint(1) drains the whole tree; endInput() flushes pending rows. Exercise the
+    // two flush paths independently of object reuse.
+    if (flushOnCheckpoint) {
+      harness.checkpoint(1).endInput();
+    } else {
+      harness.endInput();
+    }
   }
 
   private GenericRowData createNullableRowData(
