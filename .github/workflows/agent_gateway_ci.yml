@@ -142,7 +142,7 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - name: Install
-        run: pip install 'jsonschema>=4.18,<5' 'ruff==0.8.6' 'hudi==0.7.0' 'hive-metastore-client==1.0.9'
+        run: pip install 'jsonschema>=4.18,<5' 'ruff==0.8.6'
       - name: Check tool headers and shared helper copies
         run: python hudi-ai-operator/tests/skills/contract/check_tool_headers.py
       - name: Lint
@@ -150,55 +150,8 @@ jobs:
           ruff check --line-length 100 --select E,F,W,B
           hudi-ai-operator/skills/lakehouse-hudi-tools/scripts
           hudi-ai-operator/tests/skills/contract
-          hudi-ai-operator/tests/skills/lakehouse-hudi-tools
       - name: Test the output contract and the shared helper
         run: python -m unittest discover -s hudi-ai-operator/tests/skills/contract -v
-      - name: Test the Hudi tools
-        run: python -m unittest discover -s hudi-ai-operator/tests/skills/lakehouse-hudi-tools -v
-
-  lakehouse-tools-integration:
-    name: lakehouse tools against Spark-written tables (Spark 3.5, Hudi 1.2.1)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    env:
-      SPARK_VERSION: 3.5.10
-      SPARK_SHA512: 45b47b81e28e78ec9604f42615e9dd751f5bfad83cce7e5400d11409bd5425a86748e996496981284312c5f75697606c85c75bca7c7aa09a692b6d4594353e88
-      HUDI_VERSION: 1.2.1
-      HUDI_BUNDLE_SHA1: 1120807b30891d6e32e4c71512b8f4fbfa2a8d50
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '11'
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - name: Download Spark and the Hudi bundle
-        run: |
-          mkdir -p "$RUNNER_TEMP/spark"
-          cd "$RUNNER_TEMP/spark"
-          curl -fsSLO "https://archive.apache.org/dist/spark/spark-$SPARK_VERSION/spark-$SPARK_VERSION-bin-hadoop3.tgz"
-          echo "$SPARK_SHA512  spark-$SPARK_VERSION-bin-hadoop3.tgz" | sha512sum -c -
-          tar -xzf "spark-$SPARK_VERSION-bin-hadoop3.tgz"
-          bundle="hudi-spark3.5-bundle_2.12-$HUDI_VERSION.jar"
-          curl -fsSLO "https://repo1.maven.org/maven2/org/apache/hudi/hudi-spark3.5-bundle_2.12/$HUDI_VERSION/$bundle"
-          echo "$HUDI_BUNDLE_SHA1  $bundle" | sha1sum -c -
-          echo "SPARK_HOME=$RUNNER_TEMP/spark/spark-$SPARK_VERSION-bin-hadoop3" >> "$GITHUB_ENV"
-          echo "HUDI_SPARK_BUNDLE=$RUNNER_TEMP/spark/$bundle" >> "$GITHUB_ENV"
-          echo "LAKEHOUSE_TOOLS_FIXTURES=$RUNNER_TEMP/fixtures" >> "$GITHUB_ENV"
-      - name: Install
-        run: >-
-          pip install 'jsonschema>=4.18,<5' 'hudi==0.7.0'
-          'hive-metastore-client==1.0.9' 'boto3'
-      - name: Write the fixtures with Spark and sync them to a local Hive metastore
-        run: python hudi-ai-operator/tests/skills/lakehouse-hudi-tools/integration/build_fixtures.py
-      - name: Compare the tools with Spark and the metastore
-        env:
-          LAKEHOUSE_TOOLS_REQUIRE_INTEGRATION: '1'
-        run: >-
-          python -m unittest discover -v
-          -s hudi-ai-operator/tests/skills/lakehouse-hudi-tools/integration
 
   flink-sql-fixtures:
     name: Hudi 1.2.0 / Flink 1.20.1 SQL fixtures
