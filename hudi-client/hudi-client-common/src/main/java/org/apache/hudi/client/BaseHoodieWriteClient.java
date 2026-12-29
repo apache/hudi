@@ -96,6 +96,7 @@ import org.apache.hudi.metrics.HoodieMetrics;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.table.BulkInsertPartitioner;
 import org.apache.hudi.table.HoodieTable;
+import org.apache.hudi.table.action.DeletionVectorCommits;
 import org.apache.hudi.table.action.HoodieWriteMetadata;
 import org.apache.hudi.table.action.commit.BaseWriteHelper;
 import org.apache.hudi.table.action.commit.CommitMetadataResolverFactory;
@@ -292,6 +293,7 @@ public abstract class BaseHoodieWriteClient<T, I, K, O> extends BaseHoodieClient
       if (config.shouldWriteUpdatesAsDeletesAndInserts() && HoodieTimeline.DELTA_COMMIT_ACTION.equals(commitActionType)) {
         BaseWriteHelper.validateNoCompactionRequestedAfterDeletes(createMetaClient(true), instantTime, metadata);
       }
+      DeletionVectorCommits.prepareCommit(table.getMetaClient(), metadata, instantTime);
       if (extraPreCommitFunc.isPresent()) {
         extraPreCommitFunc.get().accept(table.getMetaClient(), metadata);
       }
@@ -1577,6 +1579,8 @@ public abstract class BaseHoodieWriteClient<T, I, K, O> extends BaseHoodieClient
    */
   public final HoodieTable initTable(WriteOperationType operationType, Option<String> instantTime) {
     HoodieTableMetaClient metaClient = createMetaClient(loadActiveTimelineOnTableInit());
+    // Before the metadata table is initialized, which builds the indexes the write enables
+    DeletionVectorCommits.checkWriteSupported(config, metaClient, operationType);
     // Setup write schemas for deletes
     if (WriteOperationType.isDelete(operationType)) {
       setWriteSchemaForDeletes(metaClient);

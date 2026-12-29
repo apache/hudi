@@ -22,6 +22,8 @@ import org.apache.hudi.client.HoodieJavaWriteClient;
 import org.apache.hudi.client.WriteClientTestUtils;
 import org.apache.hudi.client.WriteStatus;
 import org.apache.hudi.client.common.HoodieJavaEngineContext;
+import org.apache.hudi.common.DeletionVectorRef;
+import org.apache.hudi.common.DeletionVectorSupport;
 import org.apache.hudi.common.config.RecordMergeMode;
 import org.apache.hudi.common.fs.FSUtils;
 import org.apache.hudi.common.model.DeleteRecord;
@@ -43,10 +45,12 @@ import org.apache.hudi.common.table.log.HoodieLogFormat;
 import org.apache.hudi.common.table.log.block.HoodieDataBlock;
 import org.apache.hudi.common.table.log.block.HoodieDeleteBlock;
 import org.apache.hudi.common.table.log.block.HoodieLogBlock;
+import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.view.SyncableFileSystemView;
 import org.apache.hudi.common.testutils.HoodieTestDataGenerator;
 import org.apache.hudi.common.testutils.HoodieTestTable;
 import org.apache.hudi.common.testutils.HoodieTestUtils;
+import org.apache.hudi.common.util.ConfigUtils;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.collection.ClosableIterator;
 import org.apache.hudi.config.HoodieCleanConfig;
@@ -63,6 +67,7 @@ import org.apache.hudi.keygen.constant.KeyGeneratorOptions;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.table.action.HoodieWriteMetadata;
 import org.apache.hudi.table.action.commit.BaseWriteHelper;
+import org.apache.hudi.tableformat.DeletionVectorTestTableFormat;
 import org.apache.hudi.testutils.GenericRecordValidationTestUtils;
 import org.apache.hudi.testutils.HoodieJavaClientTestHarness;
 
@@ -229,6 +234,77 @@ public class TestHoodieJavaClientUpdatesAsDeletesAndInserts extends HoodieJavaCl
       prevCommitTime = updateTime;
     }
     assertTableVersion(tableVersion);
+  }
+
+  /**
+   * On a table that keeps its deletes in deletion vectors, updates and deletes write no log files, and the state of
+   * the table format leaves exactly the current copy of every key live.
+   */
+  @Test
+  void testUpdatesAndDeletesWriteDeletionVectors() throws Exception {
+    DeletionVectorTestTableFormat.clear();
+    Properties properties = new Properties();
+    properties.setProperty(HoodieTableConfig.TABLE_FORMAT.key(), DeletionVectorTestTableFormat.NAME);
+    metaClient = HoodieTestUtils.init(storageConf, basePath, getTableType(), properties);
+    Properties enabled = new Properties();
+    enabled.setProperty(HoodieTableConfig.DELETION_VECTORS_ENABLE.key(), "true");
+    HoodieTableConfig.update(metaClient.getStorage(), metaClient.getMetaPath(), enabled);
+    metaClient = HoodieTestUtils.createMetaClient(storageConf, basePath);
+    assertTrue(metaClient.getTableConfig().isDeletionVectorsEnabled());
+    HoodieJavaWriteClient client = getHoodieWriteClient(buildConfig(true));
+
+    String insertTime = WriteClientTestUtils.createNewInstantTime();
+    List<HoodieRecord> inserts = dataGen.generateInserts(insertTime, 100);
+    assertDeletesAndInserts(0, 100, writeAndCommit(client, insertTime, () -> client.insert(inserts, insertTime)));
+    // The second round also merges the deletion vectors of the first
+    String previousTime = insertTime;
+    for (int round = 0; round < 2; round++) {
+      String updateTime = WriteClientTestUtils.createNewInstantTime();
+      List<HoodieRecord> updates = dataGen.generateUniqueUpdates(updateTime, 60);
+      assertDeletesAndInserts(60, 60, writeAndCommit(client, updateTime, () -> client.upsert(updates, updateTime)));
+      assertEquals(previousTime, DeletionVectorTestTableFormat.committedStateIds().get(updateTime));
+      previousTime = updateTime;
+    }
+    String deleteTime = WriteClientTestUtils.createNewInstantTime();
+    List<HoodieKey> deletedKeys = inserts.stream().limit(10).map(HoodieRecord::getKey).collect(Collectors.toList());
+    assertDeletesAndInserts(10, 0, writeAndCommit(client, deleteTime, () -> client.delete(deletedKeys, deleteTime)));
+
+    List<String> expected = inserts.stream().skip(10).map(HoodieRecord::getRecordKey).sorted().collect(Collectors.toList());
+    assertEquals(expected, liveKeysOfBaseFiles());
+    DeletionVectorTestTableFormat.clear();
+  }
+
+  /**
+   * Returns the keys of the rows that the deletion vectors of the latest state do not delete, with duplicates.
+   */
+  private List<String> liveKeysOfBaseFiles() throws IOException {
+    metaClient.reloadActiveTimeline();
+    HoodieInstant latest = metaClient.getCommitsTimeline().filterCompletedInstants().lastInstant().get();
+    DeletionVectorSupport support = new DeletionVectorTestTableFormat().getDeletionVectorSupport().get();
+    List<String> keys = new ArrayList<>();
+    try (SyncableFileSystemView fsView = getFileSystemView(metaClient.getActiveTimeline())) {
+      for (String partition : dataGen.getPartitionPaths()) {
+        for (FileSlice slice : fsView.getLatestFileSlices(partition).collect(Collectors.toList())) {
+          assertFalse(slice.hasLogFiles(), "a write must not write log files: " + slice);
+          String path = slice.getBaseFile().get().getPath();
+          Option<DeletionVectorRef> ref = support.resolve(partition, Collections.singletonList(slice.getBaseFile().get()), latest).getRef(path);
+          Set<Long> deleted = ref.map(DeletionVectorTestTableFormat::positions).orElse(Collections.emptySet());
+          try (HoodieFileReader reader = HoodieIOFactory.getIOFactory(metaClient.getStorage())
+              .getReaderFactory(HoodieRecord.HoodieRecordType.AVRO)
+              .getFileReader(ConfigUtils.DEFAULT_HUDI_CONFIG_FOR_READER, new StoragePath(path));
+               ClosableIterator<String> recordKeys = reader.getRecordKeyIterator()) {
+            for (long position = 0; recordKeys.hasNext(); position++) {
+              String key = recordKeys.next();
+              if (!deleted.contains(position)) {
+                keys.add(key);
+              }
+            }
+          }
+        }
+      }
+    }
+    Collections.sort(keys);
+    return keys;
   }
 
   /**

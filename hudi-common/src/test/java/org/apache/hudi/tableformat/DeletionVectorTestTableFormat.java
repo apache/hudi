@@ -25,14 +25,17 @@ import org.apache.hudi.common.DeletionVectorWriteResult;
 import org.apache.hudi.common.DeletionVectorWriter;
 import org.apache.hudi.common.NativeTableFormat;
 import org.apache.hudi.common.ResolvedDeletionVectors;
+import org.apache.hudi.common.engine.HoodieEngineContext;
 import org.apache.hudi.common.fs.FSUtils;
 import org.apache.hudi.common.model.HoodieBaseFile;
 import org.apache.hudi.common.model.HoodieCommitMetadata;
+import org.apache.hudi.common.model.HoodieDeltaWriteStat;
 import org.apache.hudi.common.model.HoodieReplaceCommitMetadata;
 import org.apache.hudi.common.model.HoodieWriteStat;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.timeline.versioning.TimelineLayoutVersion;
+import org.apache.hudi.common.table.view.FileSystemViewManager;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieIOException;
@@ -123,6 +126,27 @@ public class DeletionVectorTestTableFormat extends NativeTableFormat {
             + ", which gained a deletion vector after state " + stateId);
       }
     });
+  }
+
+  /**
+   * Applies the deletion vectors a commit wrote, from its completion on.
+   */
+  @Override
+  public void commit(HoodieCommitMetadata commitMetadata, HoodieInstant completedInstant, HoodieEngineContext engineContext,
+                     HoodieTableMetaClient metaClient, FileSystemViewManager viewManager) {
+    HoodieInstant instant = metaClient.reloadActiveTimeline().filterCompletedInstants()
+        .filter(candidate -> candidate.requestedTime().equals(completedInstant.requestedTime())).lastInstant().get();
+    commit(instant);
+    commitMetadata.getWriteStats().stream().filter(HoodieDeltaWriteStat.class::isInstance)
+        .flatMap(stat -> ((HoodieDeltaWriteStat) stat).getDeletionVectors().stream())
+        .forEach(result -> delete(new StoragePath(result.dataFilePath()).getName(), instant, positions(result.ref())));
+  }
+
+  @Override
+  public void rollback(HoodieInstant instantToRollback, HoodieEngineContext engineContext, HoodieTableMetaClient metaClient,
+                       FileSystemViewManager viewManager) {
+    String completionTime = COMPLETION_TIMES.remove(instantToRollback.requestedTime());
+    DELETES.values().forEach(deletes -> deletes.remove(completionTime));
   }
 
   public static Map<String, String> committedStateIds() {
@@ -251,7 +275,7 @@ public class DeletionVectorTestTableFormat extends NativeTableFormat {
 
   @Value
   @Accessors(fluent = true)
-  private static class WriteResult implements DeletionVectorWriteResult {
+  public static class WriteResult implements DeletionVectorWriteResult {
     String dataFilePath;
     DeletionVectorRef ref;
     long sizeInBytes;

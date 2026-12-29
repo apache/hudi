@@ -32,13 +32,13 @@ import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.model.HoodieRecordLocation;
 import org.apache.hudi.common.model.HoodieWriteStat.RuntimeStats;
 import org.apache.hudi.common.schema.HoodieSchema;
-import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.exception.HoodieAppendException;
 import org.apache.hudi.exception.HoodieNotSupportedException;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.table.HoodieTable;
+import org.apache.hudi.table.action.DeletionVectorCommits;
 
 import org.roaringbitmap.longlong.Roaring64NavigableMap;
 
@@ -62,6 +62,7 @@ public class DeletionVectorAppendHandle<T, I, K, O> extends HoodieAppendHandle<T
   // The deletion vector the new one replaces
   private final Option<DeletionVectorRef> previous;
   private final DeletedPositions deletedBefore;
+  private final String stateId;
   private final Roaring64NavigableMap positions = new Roaring64NavigableMap();
   private boolean flushed = false;
 
@@ -81,6 +82,7 @@ public class DeletionVectorAppendHandle<T, I, K, O> extends HoodieAppendHandle<T
     this.baseFile = hoodieTable.getHoodieView().getLatestBaseFile(partitionPath, fileId)
         .orElseThrow(() -> new HoodieAppendException("File group " + fileId + " of partition " + partitionPath + " has no base file to delete rows from"));
     this.previous = deletionVectors.getRef(baseFile.getPath());
+    this.stateId = deletionVectors.getStateId();
     this.deletedBefore = previous.map(this::readPrevious).orElse(position -> false);
   }
 
@@ -158,8 +160,11 @@ public class DeletionVectorAppendHandle<T, I, K, O> extends HoodieAppendHandle<T
     flushed = true;
     HoodieDeltaWriteStat stat = (HoodieDeltaWriteStat) writeStatus.getStat();
     if (!positions.isEmpty()) {
-      DeletionVectorWriteResult result = writeDeletionVector();
+      StoragePath dvFile = new StoragePath(DeletionVectorCommits.getFolder(hoodieTable.getMetaClient(), instantTime), fileId + "_" + writeToken);
+      DeletionVectorWriteResult result = writeDeletionVector(dvFile);
       stat.getDeletionVectors().add(result);
+      stat.setDeletionVectorFile(dvFile.toString());
+      stat.setDeletionVectorStateId(stateId);
       stat.setTotalWriteBytes(result.sizeInBytes());
     }
     stat.setNumDeletes(positions.getLongCardinality());
@@ -169,9 +174,7 @@ public class DeletionVectorAppendHandle<T, I, K, O> extends HoodieAppendHandle<T
     statuses.add(writeStatus);
   }
 
-  private DeletionVectorWriteResult writeDeletionVector() {
-    StoragePath dvFile = new StoragePath(new StoragePath(new StoragePath(config.getBasePath(), HoodieTableMetaClient.DELETION_VECTORS_FOLDER_NAME),
-        instantTime), fileId + "_" + writeToken);
+  private DeletionVectorWriteResult writeDeletionVector(StoragePath dvFile) {
     List<DeletionVectorWriteResult> results;
     try (DeletionVectorWriter writer = deletionVectorSupport.newWriter(storage, dvFile)) {
       positions.forEach(position -> writer.delete(baseFile.getPath(), position, previous));

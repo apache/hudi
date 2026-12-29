@@ -46,6 +46,7 @@ import org.apache.hudi.metadata.HoodieTableMetadata;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.table.HoodieTable;
 import org.apache.hudi.table.action.BaseActionExecutor;
+import org.apache.hudi.table.action.DeletionVectorCommits;
 import org.apache.hudi.table.marker.WriteMarkersFactory;
 
 import lombok.extern.slf4j.Slf4j;
@@ -236,6 +237,10 @@ public abstract class BaseRollbackActionExecutor<T, I, K, O> extends BaseActionE
 
     try {
       List<HoodieRollbackStat> stats = executeRollback(hoodieRollbackPlan);
+      if (!instantToRollback.isCompleted()) {
+        // The table format, which rolled back a completed instant itself, can still refer to its deletion vector files
+        DeletionVectorCommits.deleteFiles(table.getMetaClient(), instantTimeToRollback);
+      }
       log.info("Rolled back inflight instant {}", instantTimeToRollback);
       if (!isPendingCompaction) {
         rollBackIndex();

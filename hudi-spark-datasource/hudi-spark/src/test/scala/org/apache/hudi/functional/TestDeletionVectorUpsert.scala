@@ -30,7 +30,7 @@ import org.apache.spark.SparkConf
 import org.junit.jupiter.api.{AfterEach, BeforeEach, Test}
 import org.junit.jupiter.api.Assertions.{assertEquals, assertTrue}
 import org.junit.jupiter.params.ParameterizedTest
-import org.junit.jupiter.params.provider.{CsvSource, ValueSource}
+import org.junit.jupiter.params.provider.CsvSource
 
 import scala.collection.JavaConverters._
 
@@ -56,51 +56,18 @@ class TestDeletionVectorUpsert extends SparkClientFunctionalTestHarness with Del
   }
 
   /**
-   * A global index reads the existing records of the incoming keys, to order them by event time and to move them to
-   * another partition. An incoming record older than the row a deletion vector deletes is a new record, inserted into
-   * its own partition, while one older than a live row loses to it. Only the partitions with such keys are resolved.
+   * In the mode that writes updates as positional deletes and inserts, which orders records by commit time, a global
+   * index moves a live row to the partition of the incoming record and inserts the key of a deleted row. When it is
+   * configured to keep partitions, it writes both to the partition it located the key in, without reading the row there,
+   * as it does when the deletes are in log files.
    */
   @ParameterizedTest
   @CsvSource(Array("true,true", "true,false", "false,true", "false,false"))
-  def testGlobalIndexInsertsKeyOfDeletedRow(avroRecords: Boolean, updatePartitionPath: Boolean): Unit = {
-    if (!avroRecords) {
-      assumeParquetRowIndex()
-    }
-    val options = Map(
-      HoodieIndexConfig.INDEX_TYPE.key -> "GLOBAL_SIMPLE",
-      HoodieIndexConfig.SIMPLE_INDEX_UPDATE_PARTITION_PATH_ENABLE.key -> updatePartitionPath.toString,
-      HoodieCompactionConfig.PARQUET_SMALL_FILE_LIMIT.key -> "0",
-      HoodieWriteConfig.RECORD_MERGE_IMPL_CLASSES.key -> (if (avroRecords) classOf[HoodieAvroRecordMerger] else classOf[DefaultSparkRecordMerger]).getName)
-    val commit = write("MERGE_ON_READ", rows(0 until 20), "insert", options)
-    enableDeletionVectors()
-    val deletedKey = deletePositions("a", commit, Set(5L)).head
-    val Seq(staleKey, movedKey) = rows(1 until 10).map(_._1).filterNot(_ == deletedKey).take(2)
-    registerCommits()
-
-    val incoming = Seq((deletedKey, "inserted", 0L, "b"), (movedKey, "moved", 100L, "b")) ++ (if (avroRecords) Seq((staleKey, "stale", 0L, "a")) else Nil)
-    write("MERGE_ON_READ", incoming, "upsert", options)
-
-    assertEquals(Seq("a"), DeletionVectorTestTableFormat.resolvedPartitions().asScala.toSeq)
-    if (avroRecords) {
-      // The snapshot read of the assertion below skips deleted rows by their Parquet row index
-      assumeParquetRowIndex()
-    }
-    val untouched = rows(0 until 20).filterNot(row => Set(deletedKey, movedKey).contains(row._1))
-    val expected = untouched ++ Seq((deletedKey, "inserted", 0L, "b"), (movedKey, "moved", 100L, if (updatePartitionPath) "b" else "a"))
-    assertEquals(expected.sortBy(_._1.toInt), readRows(spark.read.format("hudi").load(basePath)))
-  }
-
-  /**
-   * In the mode that writes updates as positional deletes and inserts, which orders records by commit time, a global
-   * index moves a live row to the partition of the incoming record and inserts the key of a deleted row.
-   */
-  @ParameterizedTest
-  @ValueSource(booleans = Array(true, false))
-  def testGlobalIndexWritingUpdatesAsDeletesAndInserts(avroRecords: Boolean): Unit = {
+  def testGlobalIndexWritingUpdatesAsDeletesAndInserts(avroRecords: Boolean, updatePartitionPath: Boolean): Unit = {
     assumeParquetRowIndex()
     val options = Map(
       HoodieIndexConfig.INDEX_TYPE.key -> "GLOBAL_SIMPLE",
-      HoodieIndexConfig.SIMPLE_INDEX_UPDATE_PARTITION_PATH_ENABLE.key -> "true",
+      HoodieIndexConfig.SIMPLE_INDEX_UPDATE_PARTITION_PATH_ENABLE.key -> updatePartitionPath.toString,
       HoodieWriteConfig.RECORD_MERGE_MODE.key -> "COMMIT_TIME_ORDERING",
       HoodieWriteConfig.WRITE_UPDATES_AS_DELETES_AND_INSERTS.key -> "true",
       HoodieWriteConfig.RECORD_MERGE_IMPL_CLASSES.key -> (if (avroRecords) classOf[HoodieAvroRecordMerger] else classOf[DefaultSparkRecordMerger]).getName)
@@ -120,7 +87,8 @@ class TestDeletionVectorUpsert extends SparkClientFunctionalTestHarness with Del
     val deletes = registerCommits().readCommitMetadata(upsert).getWriteStats.asScala.filter(_.getNumDeletes > 0)
       .map(stat => (stat.getPartitionPath, stat.getNumDeletes))
     assertEquals(Seq(("a", 2L)), deletes.toSeq)
-    val expected = rows(0 until 20).filterNot(row => incoming.exists(_._1 == row._1)) ++ incoming
+    val expected = rows(0 until 20).filterNot(row => incoming.exists(_._1 == row._1)) ++
+      incoming.map(row => if (updatePartitionPath) row else row.copy(_4 = "a"))
     assertEquals(expected.sortBy(_._1.toInt),
       readRows(spark.read.format("hudi").option(HoodieReaderConfig.MERGE_USE_RECORD_POSITIONS.key, "true").load(basePath)))
   }

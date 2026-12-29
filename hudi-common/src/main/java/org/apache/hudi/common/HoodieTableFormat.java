@@ -51,10 +51,11 @@ public interface HoodieTableFormat extends Serializable {
   }
 
   /**
-   * Called before a compaction or clustering commit is written to the metadata table and completed in the Hudi
-   * timeline, under the transaction lock. A table format with deletion vectors rejects the commit here when it rewrites
-   * a base file whose deletion vector changed after {@link HoodieCommitMetadata#getDeletionVectorStateId}, as the
-   * rewritten file would bring back the rows that deletion vector deletes. A commit rejected here stays inflight.
+   * Called before a compaction or clustering commit, or a delta commit with deletion vectors, is written to the
+   * metadata table and completed in the Hudi timeline, under the transaction lock. A table format with deletion vectors
+   * rejects the commit here when it rewrites, or replaces the deletion vector of, a base file that was removed or whose
+   * deletion vector changed after {@link HoodieCommitMetadata#getDeletionVectorStateId}, as that would bring back
+   * deleted rows. A commit rejected here stays inflight.
    *
    * @param commitMetadata the metadata of the commit, with the state of the table format its deletion vectors were
    *                       resolved against
