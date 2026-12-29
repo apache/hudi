@@ -425,6 +425,29 @@ public class TestExpressionEvaluators {
   }
 
   @Test
+  void testStringsAreOrderedByUtf8Bytes() {
+    // U+FF21 sorts before U+1F600 in UTF-8, but after it in UTF-16
+    String fullwidth = new String(Character.toChars(0xFF21));
+    String emoji = new String(Character.toChars(0x1F600));
+    FieldReferenceExpression ref = new FieldReferenceExpression("f_string", DataTypes.VARCHAR(10), 9, 9);
+    RowData indexRow = TestData.insertRow(
+        (RowType) DataTypes.ROW(
+            DataTypes.FIELD("file_name", DataTypes.STRING()),
+            DataTypes.FIELD("value_cnt", DataTypes.BIGINT()),
+            DataTypes.FIELD("f_string_min", DataTypes.VARCHAR(10)),
+            DataTypes.FIELD("f_string_max", DataTypes.VARCHAR(10)),
+            DataTypes.FIELD("f_string_null_cnt", DataTypes.BIGINT())).notNull().getLogicalType(),
+        StringData.fromString("f1"), 2L, StringData.fromString(fullwidth), StringData.fromString(emoji), 0L);
+    Map<String, ColumnStats> stats = convertColumnStats(indexRow, queryFields(9));
+
+    for (String value : Arrays.asList(fullwidth, emoji)) {
+      assertTrue(fromExpression(call(BuiltInFunctionDefinitions.EQUALS, ref, new ValueLiteralExpression(value))).eval(stats));
+    }
+    assertTrue(fromExpression(call(BuiltInFunctionDefinitions.GREATER_THAN, ref, new ValueLiteralExpression(fullwidth))).eval(stats));
+    assertFalse(fromExpression(call(BuiltInFunctionDefinitions.GREATER_THAN, ref, new ValueLiteralExpression(emoji))).eval(stats));
+  }
+
+  @Test
   void testFromExpressionBuildsCompositeEvaluators() {
     FieldReferenceExpression ref = new FieldReferenceExpression("f_int", DataTypes.INT(), 2, 2);
     ValueLiteralExpression twelve = new ValueLiteralExpression(12);

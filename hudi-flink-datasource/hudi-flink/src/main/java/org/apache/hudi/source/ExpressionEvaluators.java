@@ -18,6 +18,7 @@
 
 package org.apache.hudi.source;
 
+import org.apache.hudi.common.util.StringUtils;
 import org.apache.hudi.common.util.ValidationUtils;
 import org.apache.hudi.source.stats.ColumnStats;
 import org.apache.hudi.util.ExpressionUtils;
@@ -575,7 +576,8 @@ public class ExpressionEvaluators {
         return compareBytes((byte[]) val1, (byte[]) val2);
       case CHAR:
       case VARCHAR:
-        return ((String) val1).compareTo((String) val2);
+        // The statistics are ordered by UTF-8 bytes
+        return StringUtils.compareUtf8Bytes((String) val1, (String) val2);
       default:
         throw new UnsupportedOperationException("Unsupported type: " + logicalType);
     }
