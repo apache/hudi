@@ -28,51 +28,49 @@ import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
 import software.amazon.awssdk.services.sts.StsClient;
 import software.amazon.awssdk.services.sts.auth.StsAssumeRoleCredentialsProvider;
 import software.amazon.awssdk.services.sts.model.AssumeRoleRequest;
+import software.amazon.awssdk.utils.IoUtils;
+import software.amazon.awssdk.utils.SdkAutoCloseable;
 
-import java.util.Map;
 import java.util.Properties;
-import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Credentials provider which assumes AWS role from Hoodie config and fetches its credentials.
+ * It owns its {@link StsClient}, which is closed together with the provider, for example when
+ * the AWS client holding the credentials provider chain is closed.
  */
 @Slf4j
-public class HoodieConfigAWSAssumedRoleCredentialsProvider implements AwsCredentialsProvider {
+public class HoodieConfigAWSAssumedRoleCredentialsProvider implements AwsCredentialsProvider, SdkAutoCloseable {
 
-  /**
-   * Providers cached by roleArn|externalId|sessionName. Lock providers are rebuilt on every commit, so building
-   * a fresh StsClient each time would leak one client and its connection pool per commit. This wrapper is not
-   * SdkAutoCloseable, so closing the owning DynamoDB/S3 client never reaches the shared provider; providers live
-   * for the JVM lifetime and are intentionally never closed. The STS client region comes from the default region
-   * chain, as before.
-   */
-  private static final Map<String, StsAssumeRoleCredentialsProvider> ASSUME_ROLE_PROVIDERS = new ConcurrentHashMap<>();
-
+  private final StsClient stsClient;
   private final StsAssumeRoleCredentialsProvider credentialsProvider;
 
   public HoodieConfigAWSAssumedRoleCredentialsProvider(Properties props) {
-    final String roleArn = props.getProperty(HoodieAWSConfig.AWS_ASSUME_ROLE_ARN.key());
-    final String rawExternalId = props.getProperty(HoodieAWSConfig.AWS_ASSUME_ROLE_EXTERNAL_ID.key());
-    final String rawSessionName = props.getProperty(HoodieAWSConfig.AWS_ASSUME_ROLE_SESSION_NAME.key());
-    final String externalId = StringUtils.isNullOrEmpty(rawExternalId) ? null : rawExternalId;
-    final String sessionName = StringUtils.isNullOrEmpty(rawSessionName)
-          ? HoodieAWSConfig.AWS_ASSUME_ROLE_SESSION_NAME.defaultValue() : rawSessionName;
-    String cacheKey = String.join("|", roleArn, externalId == null ? "" : externalId, sessionName);
-
-    this.credentialsProvider = ASSUME_ROLE_PROVIDERS.computeIfAbsent(cacheKey,
-          ignored -> StsAssumeRoleCredentialsProvider.builder()
-                .stsClient(StsClient.builder().build())
-                .refreshRequest(AssumeRoleRequest.builder()
-                      .roleArn(roleArn)
-                      .roleSessionName(sessionName)
-                      .externalId(externalId)
-                      .build())
-                .build());
+    this(props, StsClient.builder().build());
   }
 
   @VisibleForTesting
-  StsAssumeRoleCredentialsProvider getCredentialsProvider() {
-    return credentialsProvider;
+  HoodieConfigAWSAssumedRoleCredentialsProvider(Properties props, StsClient stsClient) {
+    this.stsClient = stsClient;
+    try {
+      this.credentialsProvider = StsAssumeRoleCredentialsProvider.builder()
+            .stsClient(stsClient)
+            .refreshRequest(buildAssumeRoleRequest(props))
+            .build();
+    } catch (RuntimeException e) {
+      IoUtils.closeQuietly(stsClient, log);
+      throw e;
+    }
+  }
+
+  @VisibleForTesting
+  static AssumeRoleRequest buildAssumeRoleRequest(Properties props) {
+    String externalId = props.getProperty(HoodieAWSConfig.AWS_ASSUME_ROLE_EXTERNAL_ID.key());
+    String sessionName = props.getProperty(HoodieAWSConfig.AWS_ASSUME_ROLE_SESSION_NAME.key());
+    return AssumeRoleRequest.builder()
+          .roleArn(props.getProperty(HoodieAWSConfig.AWS_ASSUME_ROLE_ARN.key()))
+          .roleSessionName(isBlank(sessionName) ? HoodieAWSConfig.AWS_ASSUME_ROLE_SESSION_NAME.defaultValue() : sessionName)
+          .externalId(isBlank(externalId) ? null : externalId)
+          .build();
   }
 
   public static boolean validConf(Properties props) {
@@ -83,5 +81,15 @@ public class HoodieConfigAWSAssumedRoleCredentialsProvider implements AwsCredent
   @Override
   public AwsCredentials resolveCredentials() {
     return credentialsProvider.resolveCredentials();
+  }
+
+  @Override
+  public void close() {
+    IoUtils.closeQuietly(credentialsProvider, log);
+    IoUtils.closeQuietly(stsClient, log);
+  }
+
+  private static boolean isBlank(String value) {
+    return value == null || value.trim().isEmpty();
   }
 }
