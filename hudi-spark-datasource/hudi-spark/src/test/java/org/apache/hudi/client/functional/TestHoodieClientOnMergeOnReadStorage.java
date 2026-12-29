@@ -49,6 +49,7 @@ import org.apache.hudi.testutils.HoodieSparkWriteableTestTable;
 
 import org.apache.avro.generic.GenericRecord;
 import org.apache.spark.api.java.JavaRDD;
+import org.apache.spark.sql.Row;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -225,12 +226,21 @@ public class TestHoodieClientOnMergeOnReadStorage extends HoodieClientTestBase {
       prevCommitTime = newCommitTime;
     }
     String lastCommitBeforeLogCompaction = prevCommitTime;
+    List<Row> metadataBeforeLogCompaction = sparkSession.read().format("hudi").load(basePath)
+        .select("_hoodie_record_key", "_hoodie_commit_time", "_hoodie_commit_seqno")
+        .orderBy("_hoodie_record_key").collectAsList();
+    assertFalse(metadataBeforeLogCompaction.isEmpty());
 
     // Schedule and execute compaction.
     Option<String> logCompactionTimeStamp = client.scheduleLogCompaction(Option.empty());
     assertTrue(logCompactionTimeStamp.isPresent());
     result = client.logCompact(logCompactionTimeStamp.get());
     client.commitLogCompaction(logCompactionTimeStamp.get(), result, Option.empty());
+    // Log compaction is a physical rewrite, not a logical update.
+    List<Row> metadataAfterLogCompaction = sparkSession.read().format("hudi").load(basePath)
+        .select("_hoodie_record_key", "_hoodie_commit_time", "_hoodie_commit_seqno")
+        .orderBy("_hoodie_record_key").collectAsList();
+    assertEquals(metadataBeforeLogCompaction, metadataAfterLogCompaction);
     // Verify all the records.
     assertDataInMORTable(config, lastCommitBeforeLogCompaction, logCompactionTimeStamp.get(),
         storageConf, Arrays.asList(dataGen.getPartitionPaths()));
