@@ -18,15 +18,13 @@
 
 package org.apache.hudi.utilities.sources.blob;
 
+import org.apache.hudi.exception.HoodieException;
+
 /**
  * An invalid inline heap-fraction setting, with the message naming the key and its required range. It is checked on the driver
  * before fetching events and when a blob row builder is created.
- *
- * <p>Other source configuration checks in {@link BlobSourceSetup#validate} and {@link BlobSourceSetup#check} use their own
- * exception types. This exception remains an {@link IllegalArgumentException} so callers can catch configuration errors
- * together.
  */
-public class BlobSourceConfigException extends IllegalArgumentException {
+public class BlobSourceConfigException extends HoodieException {
 
   public BlobSourceConfigException(String message) {
     super(message);

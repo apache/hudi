@@ -18,6 +18,8 @@
 
 package org.apache.hudi.utilities.unstructured.embedding.text;
 
+import org.apache.hudi.exception.HoodieException;
+
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
@@ -117,7 +119,7 @@ class TestTokenBudget {
     return new String(chars);
   }
 
-  private static final class PackingFailure extends RuntimeException {
+  private static final class PackingFailure extends HoodieException {
     private final PackFailures.Kind kind;
 
     PackingFailure(PackFailures.Kind kind, String message) {

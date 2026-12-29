@@ -25,8 +25,6 @@ import org.apache.hudi.utilities.unstructured.embedding.source.fixtures.EtagStat
 import org.apache.hudi.utilities.unstructured.retry.TransientFailureRetryPolicy;
 
 import org.apache.hadoop.conf.Configuration;
-import org.apache.hadoop.fs.FileSystem;
-import org.apache.hadoop.fs.LocalFileSystem;
 import org.apache.spark.sql.Row;
 import org.apache.spark.sql.catalyst.expressions.GenericRowWithSchema;
 import org.apache.spark.sql.types.BlobType;
@@ -46,8 +44,6 @@ import java.util.Arrays;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -242,19 +238,6 @@ class TestBlobReaderKnownLength {
     assertThrows(IllegalArgumentException.class, () -> reader.openSeekable(ranged, file));
     Row unnamed = outOfLine("", null, null);
     assertThrows(BlobReferenceException.class, () -> reader.openSeekable(unnamed, file));
-  }
-
-  /** Only S3A is opened with a file status; any other file system, and this Hadoop without openFile, opens as before. */
-  @Test
-  void onlyS3aIsOpenedWithAFileStatus() throws IOException {
-    assertFalse(SourceObjectOpener.isS3A(LocalFileSystem.class));
-    assertFalse(SourceObjectOpener.isS3A(CountingObjectFileSystem.class));
-    Configuration conf = new Configuration();
-    CountingObjectFileSystem.installCounting(conf, temp.resolve("buckets"));
-    String path = object("plain.bin", sequence(10));
-    org.apache.hadoop.fs.Path hadoopPath = new org.apache.hadoop.fs.Path(path);
-    FileSystem fs = hadoopPath.getFileSystem(conf);
-    assertNull(SourceObjectOpener.openWithKnownLength(fs, hadoopPath, 10L, 4096));
   }
 
   @Test

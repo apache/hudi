@@ -25,12 +25,12 @@ import org.apache.hudi.io.SeekableDataInputStream;
 import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StorageConfiguration;
 import org.apache.hudi.storage.StoragePath;
+import org.apache.hudi.storage.StoragePathInfo;
 import org.apache.hudi.storage.StorageSchemes;
+import org.apache.hudi.storage.hadoop.HadoopStorageFailures;
 import org.apache.hudi.utilities.unstructured.retry.TransientFailureRetryPolicy;
 import org.apache.hudi.utilities.unstructured.storage.StorageReferenceRules;
 
-import org.apache.hadoop.fs.UnsupportedFileSystemException;
-import org.apache.hadoop.security.AccessControlException;
 import org.apache.spark.sql.Row;
 import org.apache.spark.sql.hudi.blob.BatchedBlobReader;
 
@@ -152,9 +152,9 @@ public class BlobReader implements Serializable {
   /**
    * Whether {@code failure} of an open is transient: a storage failure ({@link IOException} in its cause chain) that is neither the
    * file's own ({@link SourceFailures#isContentFailure}) nor an access denial ({@link SourceFailures#isAccessDenial}:
-   * {@link AccessDeniedException}, a 403 or a KMS denial; Hadoop's {@link AccessControlException}, an HDFS permission check; the
+   * {@link AccessDeniedException}, a 403 or a KMS denial; Hadoop's AccessControlException, an HDFS permission check; the
    * GCS connector's 403 response, except one that names a rate-limit reason) nor a served scheme's missing file system
-   * ({@link UnsupportedFileSystemException}, or a {@link ClassNotFoundException} of its configured implementation: a connector
+   * ({@link HadoopStorageFailures#isUnsupportedFileSystem}, or a {@link ClassNotFoundException} of its configured implementation: a connector
    * jar absent) — platform failures, which retrying in-commit cannot help.
    */
   public static boolean isTransient(Throwable failure) {
@@ -164,7 +164,7 @@ public class BlobReader implements Serializable {
     }
     boolean storageFailure = false;
     for (Throwable cause : ExceptionUtil.getCauses(failure)) {
-      if (SourceFailures.isAccessDenial(cause) || cause instanceof UnsupportedFileSystemException
+      if (SourceFailures.isAccessDenial(cause) || HadoopStorageFailures.isUnsupportedFileSystem(cause)
           || cause instanceof ClassNotFoundException || cause instanceof NoClassDefFoundError) {
         // a 403 / KMS denial (S3A or the GCS connector), an HDFS permission check or a missing file system: a platform failure,
         // never retried in the round
@@ -467,16 +467,19 @@ public class BlobReader implements Serializable {
   }
 
   /**
-   * Opens {@code path} ({@link SourceObjectOpener}: with the object's listed length when known, so S3A sends no HEAD, and this
-   * reader's read-ahead); a FileNotFoundException is the file's absence only when a re-check finds it absent (a local "Permission
+   * Opens {@code path} ({@link HoodieStorage#openSeekable(StoragePath, int, StoragePathInfo, long)}: with the object's listed
+   * length when known, so S3A sends no HEAD, and this reader's read-ahead); a FileNotFoundException is the file's absence only when a re-check finds it absent (a local "Permission
    * denied" is a FileNotFoundException of a file that is there: an access denial, a platform failure). An open with a known
    * length is lazy on S3A: a missing object is then reported at the first read or seek, which re-check it the same way.
    */
   private SeekableDataInputStream openChecked(HoodieStorage storage, StoragePath path, Long knownLength,
                                                SourceObjectVersion version) throws IOException {
     try {
-      return version == null ? SourceObjectOpener.open(storage, path, READ_BUFFER_BYTES, knownLength, readaheadBytes)
-          : version.open(storage, READ_BUFFER_BYTES, knownLength, readaheadBytes);
+      if (version != null) {
+        return version.open(storage, READ_BUFFER_BYTES, readaheadBytes);
+      }
+      StoragePathInfo knownInfo = knownLength == null ? null : new StoragePathInfo(path, knownLength, false, (short) 0, 0L, 0L);
+      return storage.openSeekable(path, READ_BUFFER_BYTES, knownInfo, readaheadBytes);
     } catch (IOException | RuntimeException e) {
       // the storage layer may wrap the FileNotFoundException (HoodieIOException "Exception creating input stream")
       throw classifyStorageFailure(storage, path, e);
@@ -489,7 +492,7 @@ public class BlobReader implements Serializable {
    */
   private static Exception classifyStorageFailureImpl(HoodieStorage storage, StoragePath path, Exception failure) {
     for (Throwable cause : ExceptionUtil.getCauses(failure)) {
-      if ("org.apache.hadoop.fs.s3a.RemoteFileChangedException".equals(cause.getClass().getName())) {
+      if (HadoopStorageFailures.isObjectChanged(cause)) {
         BlobSourceChangedException changed = new BlobSourceChangedException("Source object " + path + " changed during its pinned read");
         changed.initCause(failure);
         return changed;
@@ -635,7 +638,7 @@ public class BlobReader implements Serializable {
   private boolean isMalformedStorageReference(StoragePath path, RuntimeException failure) {
     URI uri = path.toUri();
     for (Throwable cause : ExceptionUtil.getCauses(failure)) {
-      if (cause instanceof UnsupportedFileSystemException) {
+      if (HadoopStorageFailures.isUnsupportedFileSystem(cause)) {
         // a scheme this deployment serves whose file system is missing is a platform fault (a connector jar absent on
         // the executor), never the reference's; a scheme outside that set is the reference's own fault
         String scheme = uri.getScheme();

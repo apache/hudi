@@ -18,63 +18,33 @@
 
 package org.apache.hudi.utilities.unstructured.embedding.text;
 
+import lombok.AccessLevel;
+import lombok.AllArgsConstructor;
+import lombok.Getter;
+import lombok.experimental.Accessors;
+
 /**
  * One chunk as cut by {@link ChunkPacker}: the text (chunk prefix + overlap + new text, the prefix empty for the PDF chunker,
  * so its text is an exact slice of the stream) and its bookkeeping. A mark is what the caller appended the text under: a
  * 1-based page for the PDF chunker.
  */
+@Getter
+@Accessors(fluent = true)
+@AllArgsConstructor(access = AccessLevel.PACKAGE)
 public final class PackedChunk {
 
-  final String text;
-  final int overlapChars;
-  final int prefixChars;
-  final int pageStart;
-  final int pageEnd;
-  final int tokenCount;
-  final int wordCount;
-
-  PackedChunk(String text, int overlapChars, int prefixChars, int pageStart, int pageEnd, int tokenCount, int wordCount) {
-    this.text = text;
-    this.overlapChars = overlapChars;
-    this.prefixChars = prefixChars;
-    this.pageStart = pageStart;
-    this.pageEnd = pageEnd;
-    this.tokenCount = tokenCount;
-    this.wordCount = wordCount;
-  }
-
   /** The chunk text: {@link #prefixChars()} chars of chunk prefix, then {@link #overlapChars()} chars of overlap, then new text. */
-  public String text() {
-    return text;
-  }
-
-  /** Chars of the chunk prefix at the start of {@link #text()}; 0 for the PDF chunker, which puts no prefix before a chunk. */
-  public int prefixChars() {
-    return prefixChars;
-  }
-
+  private final String text;
   /** Chars of overlap carried from the previous chunk, after the prefix. */
-  public int overlapChars() {
-    return overlapChars;
-  }
-
+  private final int overlapChars;
+  /** Chars of the chunk prefix at the start of {@link #text()}; 0 for the PDF chunker, which puts no prefix before a chunk. */
+  private final int prefixChars;
   /** The mark of the chunk's first stream char (its overlap's first char, else its first new char). */
-  public int firstMark() {
-    return pageStart;
-  }
-
+  private final int firstMark;
   /** The mark of the chunk's last char. */
-  public int lastMark() {
-    return pageEnd;
-  }
-
+  private final int lastMark;
   /** Tokens of {@link #text()} under the budget's tokenizer, re-counted after the cut. */
-  public int tokenCount() {
-    return tokenCount;
-  }
-
+  private final int tokenCount;
   /** Words of {@link #text()}. */
-  public int wordCount() {
-    return wordCount;
-  }
+  private final int wordCount;
 }
