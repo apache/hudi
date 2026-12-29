@@ -207,8 +207,14 @@ def table_path(value):
         value = value[len("file:"):]
     if re.match(r"[A-Za-z][A-Za-z0-9+.-]*://", value):
         stripped = value.rstrip("/")
-        return value if stripped.endswith(":") else stripped
-    return os.path.abspath(os.path.expanduser(value))
+        value = value if stripped.endswith(":") else stripped
+    else:
+        value = os.path.abspath(os.path.expanduser(value))
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise argparse.ArgumentTypeError("the table path is not valid UTF-8") from None
+    return value
 
 
 def positive_int(value):

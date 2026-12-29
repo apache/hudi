@@ -29,6 +29,7 @@ One row. The Hudi facts come from hudi-rs. For Iceberg, only the presence of Ice
 is checked here; the Iceberg tools read the rest.
 """
 
+import argparse
 import sys
 
 import catalog_client as cc
@@ -88,7 +89,13 @@ def resolve(args):
     if not table.location:
         raise lt.ToolError("TABLE_NOT_READABLE", "%s.%s has no location in the catalog."
                            % (database, name), "Pass the table's --path.")
-    return lt.table_path(table.location), "%s:%s.%s" % (args.catalog, database, table.name)
+    try:
+        location = lt.table_path(table.location)
+    except argparse.ArgumentTypeError as exc:
+        raise lt.ToolError("TABLE_NOT_READABLE", "The location of %s.%s in the catalog cannot be "
+                           "used: %s." % (database, name, exc),
+                           "Correct the registration, or pass the table's --path.") from None
+    return location, "%s:%s.%s" % (args.catalog, database, table.name)
 
 
 def execute(args):

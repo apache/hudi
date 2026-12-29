@@ -309,6 +309,18 @@ class EnvironmentCheckSafetyTest(unittest.TestCase):
             self.assertNotIn("SEKRET", (folder / "environment.json").read_text())
         self.assertIsNone(env.load_cache(Path("/nonexistent"), "k", 10))
 
+    def test_a_malformed_address_is_unreachable_and_keeps_the_other_rows(self):
+        for host in ("h:99999", "h:port", "[h:1", "a..b:1", "x" * 64 + ":1", "loc\udcff:1", ""):
+            with self.subTest(host=host), mock.patch.dict(os.environ, {
+                    "SPARK_REMOTE": "sc://" + host}):
+                out, code = call("environment_check", "--no-cache", "--metastore-uri",
+                                 "thrift://" + host)
+                self.assertEqual(code, 0, out)
+                status = {r[0]: r[1] for r in out["rows"]}
+                self.assertEqual((status["spark_connect"], status["hive_metastore"]),
+                                 ("unreachable", "unreachable"))
+                self.assertIn("python", status)
+
     def test_aws_credentials_are_found_without_being_resolved(self):
         env = importlib.import_module("environment_check")
         session = mock.Mock(profile_name="p")
@@ -374,6 +386,9 @@ class CatalogToolsTest(unittest.TestCase):
         self.assertEqual(out["rows"][0][7], True)
         out, _ = call("catalog_lookup", "--path", "s3://b/other", "--catalog", "hms")
         self.assertEqual(out["rows"][0][1], "not_registered")
+        self.catalog._tables["db.a"] = registration("a", "s3://[b/t", [])
+        out, _ = call("catalog_lookup", "--path", "s3://b/t", "--catalog", "hms")
+        self.assertEqual([r[3] for r in out["rows"]], ["t"])
         out, _ = call("catalog_lookup", "--table", "db.t", "--catalog", "hms", "--detail",
                       "columns")
         self.assertEqual([r[4] for r in out["rows"] if r[6]], ["region"])
@@ -418,6 +433,11 @@ class CatalogToolsTest(unittest.TestCase):
         self.assertEqual(got["columns"], ("MISMATCH", "not in the table schema: gone"))
         self.assertEqual(got["column_types"], ("MISMATCH", "id (string vs int)"))
 
+    def test_sync_validate_with_a_malformed_partition_location(self):
+        import sync_validate
+        self.assertIsNone(sync_validate.relative_partition("s3://[b/t/p=1", "s3://b/t"))
+        self.assertEqual(sync_validate.relative_partition("s3a://b/t/p=1", "s3://b/t"), "p=1")
+
     def test_sync_validate_with_no_registration_or_unreachable(self):
         import sync_validate
         with mock.patch.object(sync_validate, "Storage", FakeStorage):
@@ -437,6 +457,11 @@ class CatalogToolsTest(unittest.TestCase):
         self.assertEqual(error_code("table_detect", "--catalog", "hms"), "INVALID_ARGUMENT")
         self.assertEqual(error_code("table_detect", "--path", "/x", "--catalog", "hms",
                                     "--table", "db.t"), "INVALID_ARGUMENT")
+        for location in (None, " ", "s3://b/t\udcff"):
+            with self.subTest(location=location):
+                self.catalog._tables["db.t"].location = location
+                self.assertEqual(error_code("table_detect", "--catalog", "hms", "--table",
+                                            "db.t"), "TABLE_NOT_READABLE")
 
 
 class CatalogFactsTest(unittest.TestCase):
@@ -476,6 +501,7 @@ class CatalogClientTest(unittest.TestCase):
         self.assertTrue(cc.same_location("file:/tmp/t", "/tmp/t"))
         self.assertFalse(cc.same_location("s3://b/t", "s3://b/t2"))
         self.assertFalse(cc.same_location(None, "/t"))
+        self.assertFalse(cc.same_location("s3://[b/t", "s3://b/t"))
 
     def test_location_aliases_and_read_optimized_flag(self):
         self.assertTrue(cc.same_location("hdfs://nn:8020/t", "hdfs://nn/t/"))
@@ -554,6 +580,10 @@ class CatalogClientTest(unittest.TestCase):
     def test_metastore_uri_is_checked(self):
         with self.assertRaises(cc.lt.ToolError):
             cc.Hms("http://host:9083")
+        for uri in ("thrift://h:99999", "thrift://h:port", "thrift://[h:1"):
+            with self.subTest(uri=uri), self.assertRaises(cc.lt.ToolError) as raised:
+                cc.Hms(uri)
+            self.assertEqual(raised.exception.code, "INVALID_ARGUMENT")
         self.assertEqual(cc.Hms("thrift://h").where, "h:9083")
 
 

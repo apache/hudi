@@ -145,11 +145,15 @@ class Hms:
 
     def __init__(self, uri):
         self.uri = uri
-        parsed = urlparse(uri.split(",")[0].strip())
-        if parsed.scheme != "thrift" or not parsed.hostname:
+        try:
+            parsed = urlparse(uri.split(",")[0].strip())
+            valid = parsed.scheme == "thrift" and parsed.hostname
+            self.host, self.port = parsed.hostname, parsed.port or 9083
+        except ValueError:                      # a port or a bracket that is not one
+            valid = False
+        if not valid:
             raise lt.ToolError("INVALID_ARGUMENT", "The metastore URI is not thrift://host:port.",
                                "Pass --metastore-uri thrift://host:9083.")
-        self.host, self.port = parsed.hostname, parsed.port or 9083
         self._client = None
 
     @property
@@ -367,12 +371,15 @@ SCHEME_ALIASES = {"s3a": "s3", "s3n": "s3", "abfss": "abfs", "wasbs": "wasb", "g
 def same_location(a, b):
     """Whether two table locations name the same directory: scheme aliases (s3/s3a/s3n,
     abfs/abfss, wasb/wasbs), the default HDFS port and a trailing slash do not matter; file:
-    and a bare local path are the same."""
+    and a bare local path are the same. A malformed location matches nothing."""
     def norm(value):
         if not value:
             return None
         value = value.rstrip("/")
-        parsed = urlparse(value)
+        try:
+            parsed = urlparse(value)
+        except ValueError:
+            return None
         scheme = parsed.scheme.lower()
         if scheme in ("", "file"):
             return ("file", os.path.normpath(parsed.path or value))

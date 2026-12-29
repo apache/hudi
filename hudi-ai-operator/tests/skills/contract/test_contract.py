@@ -282,6 +282,17 @@ class HelperTest(unittest.TestCase):
         self.assertEqual(lt.table_path("file:/tmp/t"), "/tmp/t")
         self.assertTrue(lt.table_path("rel/dir").startswith("/"))
 
+    def test_a_table_path_that_is_not_utf8_is_an_invalid_argument(self):
+        parser = lt.Parser(prog="t")
+        parser.add_path()
+        for path in ("/t/p\udcff", "rel\udcff", "s3://b/t\udcff"):
+            with self.subTest(path=path), self.assertRaises(lt.ToolError) as raised:
+                parser.parse_args(["--path", path])
+            self.assertEqual(raised.exception.code, "INVALID_ARGUMENT")
+        with mock.patch.object(os, "getcwd", return_value="/cwd\udcff"), \
+                self.assertRaises(lt.ToolError):
+            parser.parse_args(["--path", "rel"])
+
     def test_instant_time(self):
         self.assertEqual(lt.instant_time("20240101123045678"), "20240101123045678")
         self.assertEqual(lt.instant_time("20240101123045"), "20240101123045")

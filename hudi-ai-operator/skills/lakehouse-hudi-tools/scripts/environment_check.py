@@ -87,11 +87,20 @@ def hudi_rs_row():
     return out
 
 
+def address(uri, default_port):
+    """``(host, port)`` of a URI; the host is None when the URI has none or is malformed."""
+    try:
+        parsed = urlparse(uri)
+        return parsed.hostname, parsed.port or default_port
+    except ValueError:
+        return None, default_port
+
+
 def tcp_reachable(host, port, timeout=2.0):
     try:
         with contextlib.closing(socket.create_connection((host, port), timeout=timeout)):
             return True
-    except OSError:
+    except (OSError, UnicodeError):             # UnicodeError: not a host name
         return False
 
 
@@ -156,11 +165,10 @@ def spark_rows():
                     "no spark-submit, spark-sql, spark-shell or pyspark on the PATH"))
     remote = os.environ.get("SPARK_REMOTE")
     if remote:
-        parsed = urlparse(remote)
-        host, port = parsed.hostname, parsed.port or 15002
+        host, port = address(remote, 15002)
         reachable = bool(host) and tcp_reachable(host, port)
         rows.append(row("spark_connect", "available" if reachable else "unreachable", None,
-                        "SPARK_REMOTE %s:%s" % (host, port)))
+                        "SPARK_REMOTE %s:%s" % (host or "?", port)))
     else:
         rows.append(row("spark_connect", "not_configured", None, "SPARK_REMOTE is not set"))
     defaults = spark_defaults(spark_home)
@@ -213,9 +221,9 @@ def catalog_rows(args):
     rows = []
     uri, source = metastore_uri(args.metastore_uri)
     if uri:
-        parsed = urlparse(uri.split(",")[0].strip())
-        reachable = bool(parsed.hostname) and tcp_reachable(parsed.hostname, parsed.port or 9083)
-        where = "%s:%s" % (parsed.hostname, parsed.port or 9083) if parsed.hostname else "?"
+        host, port = address(uri.split(",")[0].strip(), 9083)
+        reachable = bool(host) and tcp_reachable(host, port)
+        where = "%s:%s" % (host, port) if host else "?"
         rows.append(row("hive_metastore", "available" if reachable else "unreachable", None,
                         "%s from %s" % (where, source)))
     else:

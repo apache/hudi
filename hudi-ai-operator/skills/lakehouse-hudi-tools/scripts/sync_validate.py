@@ -119,7 +119,10 @@ def relative_partition(location, base):
     for prefix in (root, "file:" + root, "file://" + root):
         if loc.startswith(prefix + "/"):
             return loc[len(prefix) + 1:]
-    a, b = cc.urlparse(loc), cc.urlparse(root)
+    try:
+        a, b = cc.urlparse(loc), cc.urlparse(root)
+    except ValueError:
+        return None
     if a.netloc == b.netloc and a.path.startswith(b.path.rstrip("/") + "/") and \
             cc.same_location(loc[:len(loc) - len(a.path)] + b.path, root):
         return a.path[len(b.path.rstrip("/")) + 1:]
