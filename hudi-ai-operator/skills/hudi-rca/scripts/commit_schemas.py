@@ -22,6 +22,17 @@ from diagnostic_cli import DiagnosticError
 
 COLUMNS = ["from_instant", "to_instant", "column", "change", "before", "after", "compatible"]
 
+# ALTER_SCHEMA can introduce these top-level columns into recorded schemas.
+# Match HoodieRecord.HOODIE_META_COLUMNS_WITH_OPERATION, as HoodieSchemaUtils.removeMetadataFields does.
+HUDI_METADATA_FIELDS = {
+    "_hoodie_commit_time",
+    "_hoodie_commit_seqno",
+    "_hoodie_record_key",
+    "_hoodie_partition_path",
+    "_hoodie_file_name",
+    "_hoodie_operation",
+}
+
 
 def parse_schema(text):
     from avro.errors import AvroException
@@ -137,7 +148,7 @@ def changes(start, end, before, after):
 
     rows = []
     old, new = before.fields_dict, after.fields_dict
-    for name in sorted(old.keys() | new.keys()):
+    for name in sorted((old.keys() | new.keys()) - HUDI_METADATA_FIELDS):
         left = old[name].type.to_json() if name in old else None
         right = new[name].type.to_json() if name in new else None
         if left == right:

@@ -122,7 +122,10 @@ Use `--from` with `--incoming` to choose a different baseline.
 
 Read `from_instant`, `to_instant`, `column`, `change`, `before`, `after` and `compatible`.
 Rows describe top-level column additions, removals and type changes, with nested
-definitions in the types. The compatibility check flags dropped columns, additions
+definitions in the types. Both tools ignore the six top-level Hudi metadata fields,
+including `_hoodie_operation`, which can appear in recorded schemas after an
+`ALTER TABLE`. Other fields with a `_hoodie_` prefix are still compared.
+The compatibility check flags dropped columns, additions
 without defaults, changed logical types and types the new Avro reader cannot read
 from the old writer. Verify engine and writer policies separately before migration.
 

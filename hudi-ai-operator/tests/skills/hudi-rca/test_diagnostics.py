@@ -293,14 +293,13 @@ class TestDiagnostics(unittest.TestCase):
         self.assertEqual((folder / "driver").read_text(), log.read_text())
         self.assertEqual(data["rows"][2][2], "TABLE_NOT_FOUND")
 
-    def test_history_and_schema_directions(self):
+    def mock_commit_schemas(self, schemas):
         timeline = Mock()
         one, two, three = [SimpleNamespace(timestamp=t) for t in ["001", "002", "003"]]
         timeline.get_completed_commits.return_value = [one]
         timeline.get_completed_deltacommits.return_value = [two]
         timeline.get_completed_replacecommits.return_value = [three]
         timeline.get_completed_clustering_commits.return_value = [three]
-        schemas = {"001": record(id="int"), "002": record(id="int"), "003": record(id="long", name="string")}
         timeline.get_instant_metadata_in_json.side_effect = lambda t: json.dumps(
             {"extraMetadata": {"schema": schemas[t.timestamp]}}
         )
@@ -308,9 +307,38 @@ class TestDiagnostics(unittest.TestCase):
         table.hudi_options.return_value = {"hoodie.table.version": "9"}
         table.get_timeline.return_value = timeline
         fake = SimpleNamespace(HudiTable=lambda path: table, HudiCoreError=RuntimeError)
+        return patch.dict(sys.modules, hudi=fake)
+
+    def test_schema_changes_ignore_hudi_metadata_after_alter_table(self):
+        # ALTER_SCHEMA and subsequent writes can include metadata absent from the initial write.
+        altered = record(
+            _hoodie_commit_time="string",
+            _hoodie_commit_seqno="string",
+            _hoodie_record_key="string",
+            _hoodie_partition_path="string",
+            _hoodie_file_name="string",
+            _hoodie_operation="string",
+            id="int",
+            score="long",
+        )
+        schemas = {"001": record(id="int"), "002": altered, "003": altered}
+        with self.mock_commit_schemas(schemas):
+            expected = [["001", "002", "score", "added", None, "long", False]]
+            self.assertEqual(self.invoke("schema_history", "--path", self.base)["rows"], expected)
+            diff = ("schema_diff", "--path", self.base)
+            self.assertEqual(self.invoke(*diff, "--from", "001", "--to", "002")["rows"], expected)
+            incoming = self.root / "incoming.avsc"
+            incoming.write_text(record(id="int", score="long", _hoodie_custom="string"))
+            self.assertEqual(
+                self.invoke(*diff, "--incoming", incoming)["rows"],
+                [["003", "incoming", "_hoodie_custom", "added", None, "string", False]],
+            )
+
+    def test_history_and_schema_directions(self):
+        schemas = {"001": record(id="int"), "002": record(id="int"), "003": record(id="long", name="string")}
         history = ("schema_history", "--path", self.base)
         diff = ("schema_diff", "--path", self.base)
-        with patch.dict(sys.modules, hudi=fake):
+        with self.mock_commit_schemas(schemas):
             expected = [
                 ["002", "003", "id", "type_changed", "int", "long", True],
                 ["002", "003", "name", "added", None, "string", False],
