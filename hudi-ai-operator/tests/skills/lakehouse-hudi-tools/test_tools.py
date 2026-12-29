@@ -209,6 +209,8 @@ class CatalogToolsTest(unittest.TestCase):
         self.catalog._tables["db.a"] = registration("a", "s3://[b/t", [])
         out, _ = call("catalog_lookup", "--path", "s3://b/t", "--catalog", "hms")
         self.assertEqual([r[3] for r in out["rows"]], ["t"])
+        self.assertEqual(error_code("catalog_lookup", "--path", "s3://[b/t", "--catalog", "hms"),
+                         "INVALID_ARGUMENT")
         out, _ = call("catalog_lookup", "--table", "db.t", "--catalog", "hms", "--detail",
                       "columns")
         self.assertEqual([r[4] for r in out["rows"] if r[6]], ["region"])

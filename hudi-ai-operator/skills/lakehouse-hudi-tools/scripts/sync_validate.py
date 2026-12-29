@@ -220,8 +220,8 @@ def execute(args):
     if not answered:
         raise lt.ToolError("CATALOG_NOT_REACHABLE", "No catalog could be read, so no "
                            "registration of this table was checked.",
-                           "Check the catalog addresses and credentials; environment_check.py "
-                           "shows which catalogs this session reaches.")
+                           "Check the catalog addresses and credentials; catalog_lookup.py "
+                           "shows the status of each catalog.")
     if not checked:
         raise lt.ToolError("TABLE_NOT_FOUND", "No reachable catalog has a registration of this "
                            "table to compare.", "Check the catalog address and the table name; "

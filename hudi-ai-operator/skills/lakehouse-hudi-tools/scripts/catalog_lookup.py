@@ -98,6 +98,10 @@ def lookup(args):
     if bool(args.path) == bool(args.table):
         raise lt.ToolError("INVALID_ARGUMENT", "Pass exactly one of --path and --table.",
                            "Run catalog_lookup.py --help for usage.")
+    # A malformed location matches nothing, itself included.
+    if args.path and not cc.same_location(args.path, args.path):
+        raise lt.ToolError("INVALID_ARGUMENT", "The path is not a valid location.",
+                           "Pass a local path or a URI such as s3://bucket/table.")
     database, name = cc.split_name(args.table) if args.table else (None, None)
     wanted = cc.CATALOGS if args.catalog == "all" else (args.catalog,)
     warnings, found, rows, statuses = [], [], [], []
