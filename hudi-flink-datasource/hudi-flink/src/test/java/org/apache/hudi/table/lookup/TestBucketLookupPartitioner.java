@@ -56,6 +56,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
@@ -66,6 +67,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
+import static org.apache.hudi.adapter.Utils.ENABLE_UNALIGNED;
 import static org.apache.hudi.keygen.constant.KeyGeneratorOptions.KEYGENERATOR_CONSISTENT_LOGICAL_TIMESTAMP_ENABLED;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -196,18 +198,17 @@ class TestBucketLookupPartitioner {
   }
 
   @ParameterizedTest
-  @CsvSource({"CUSTOM_AVRO, 'partition,name'", "COMPLEX_AVRO, partition", "COMPLEX_AVRO, 'partition,name'"})
-  void testSingleKeyUsesDefaultEncoding(KeyGeneratorType type, String partitions) throws Exception {
-    conf.set(FlinkOptions.PARTITION_PATH_FIELD, partitions);
+  @EnumSource(value = KeyGeneratorType.class, names = {"CUSTOM_AVRO", "COMPLEX_AVRO"})
+  void testSingleKeyUsesDefaultEncoding(KeyGeneratorType type) throws Exception {
+    conf.set(FlinkOptions.PARTITION_PATH_FIELD, "partition,name");
     conf.set(FlinkOptions.KEYGEN_CLASS_NAME, type.getClassName());
-    StreamerUtil.checkKeygenGenerator(partitions.contains(","), conf);
-    // A single-field complex key defaults to FIELD_PREFIXED even when the lookup DDL omits the encoding.
+    StreamerUtil.checkKeygenGenerator(true, conf);
     assertEquals(BucketIdentifier.getBucketId("uuid:id1", "uuid", NUM_BUCKETS),
         create(0).partition(GenericRowData.of(StringData.fromString("id1")), NUM_BUCKETS));
   }
 
   @ParameterizedTest
-  @CsvSource({"partition, FIELD_PREFIXED", "partition, VALUE_ONLY",
+  @CsvSource({"partition, VALUE_ONLY",
       "'partition,name', FIELD_PREFIXED", "'partition,name', VALUE_ONLY"})
   void testExplicitSingleKeyEncoding(String partitions, ComplexKeyGenEncoding encoding) throws Exception {
     conf.set(FlinkOptions.KEYGEN_CLASS_NAME, KeyGeneratorType.COMPLEX_AVRO.getClassName());
@@ -223,16 +224,24 @@ class TestBucketLookupPartitioner {
     conf.set(FlinkOptions.PARTITION_PATH_FIELD, "partition,name");
     conf.setString(HoodieWriteConfig.COMPLEX_KEYGEN_NEW_ENCODING.key(), Boolean.toString(useNewEncoding));
     HoodieTableMetaClient metaClient = StreamerUtil.initTableIfNotExists(conf);
+    String writerKey = RowDataKeyGens.instance(conf, TestConfigurations.ROW_TYPE).getRecordKey(ROW);
     conf.setString(HoodieTableConfig.COMPLEX_KEYGEN_ENCODING.key(), "");
     RowType lookupType = (RowType) Projection.of(new int[] {0}).project(TestConfigurations.ROW_TYPE);
+    // Reordering the partition fields is safe. Changing the field count disables shuffle.
+    conf.set(FlinkOptions.PARTITION_PATH_FIELD, "name,partition");
     BucketKeyProjection lookup = BucketKeyProjection.create(conf, metaClient, lookupType, Collections.singletonList("uuid"));
-    String writerKey = RowDataKeyGens.instance(conf, TestConfigurations.ROW_TYPE).getRecordKey(ROW);
     assertEquals(writerKey, lookup.project(GenericRowData.of(ROW.getString(0))));
+    for (String fields : Arrays.asList("partition", "partition,name,age")) {
+      conf.set(FlinkOptions.PARTITION_PATH_FIELD, fields);
+      assertNull(BucketKeyProjection.create(conf, metaClient, lookupType, Collections.singletonList("uuid")));
+    }
   }
 
-  @Test
-  void testUnresolvedSingleKeyEncodingDisablesShuffle() throws Exception {
+  @ParameterizedTest
+  @ValueSource(strings = {"partition", "partition,name"})
+  void testUnresolvedSingleKeyEncodingDisablesShuffle(String partitions) throws Exception {
     conf.set(FlinkOptions.KEYGEN_CLASS_NAME, KeyGeneratorType.COMPLEX_AVRO.getClassName());
+    conf.set(FlinkOptions.PARTITION_PATH_FIELD, partitions);
     conf.set(FlinkOptions.WRITE_TABLE_VERSION, HoodieTableVersion.EIGHT.versionCode());
     conf.setString(HoodieTableConfig.META_FIELDS_MODE.key(), "NONE");
     assertNull(create(0));
@@ -258,6 +267,7 @@ class TestBucketLookupPartitioner {
     conf.set(ExecutionOptions.RUNTIME_MODE, RuntimeExecutionMode.BATCH);
     assertNull(create(0));
     conf.set(BatchExecutionOptions.ADAPTIVE_AUTO_PARALLELISM_ENABLED, false);
+    conf.set(ENABLE_UNALIGNED, true);
     assertMatchesWriter(ROW, 0);
   }
 

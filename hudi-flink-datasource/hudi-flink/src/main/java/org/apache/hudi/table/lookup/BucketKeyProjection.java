@@ -94,37 +94,45 @@ final class BucketKeyProjection implements Serializable {
   static BucketKeyProjection create(Configuration conf, HoodieTableMetaClient metaClient, RowType lookupType, List<String> hashFields) {
     HoodieTableConfig tableConfig = metaClient.getTableConfig();
     String[] recordKeys = tableConfig.getRecordKeyFields().orElse(new String[0]);
-    if (hashFields.isEmpty() || !Arrays.asList(recordKeys).containsAll(hashFields)) {
+    // A different SQL primary key can change both the inferred hash fields and the key encoding.
+    if (!Arrays.equals(recordKeys, OptionsResolver.getRecordKeys(conf))
+        || hashFields.isEmpty() || !Arrays.asList(recordKeys).containsAll(hashFields)) {
       return null;
     }
     // The writer extracts hash fields from the encoded record key. Separators in an omitted
     // field can change that extraction even when the join covers every hash field.
     int[] positions = RowDataRecordKeyEncoder.getFieldPositions(recordKeys, lookupType.getFieldNames());
     for (int pos : positions) {
-      if (pos < 0) {
-        return null;
-      }
-      // The writer stringifies key values. Binary and nested values can differ across Flink representations.
-      LogicalType type = lookupType.getTypeAt(pos);
-      if (!type.is(LogicalTypeRoot.BOOLEAN)
-          && !type.isAnyOf(LogicalTypeFamily.CHARACTER_STRING, LogicalTypeFamily.NUMERIC, LogicalTypeFamily.DATETIME)) {
+      if (pos < 0 || !hasStableKeyEncoding(lookupType.getTypeAt(pos))) {
         return null;
       }
     }
 
+    int partitionFieldCount = tableConfig.getPartitionFields().map(fields -> fields.length).orElse(0);
     Option<ComplexKeyGenEncoding> encoding;
     if (tableConfig.isComplexKeyGenWithSingleRecordKeyField()) {
+      // Without a stored record key, the table version can imply a prefix even when Flink wrote bare keys.
+      if (!tableConfig.isRecordKeyPopulated()) {
+        return null;
+      }
       encoding = KeyGenUtils.resolveComplexKeyGenEncoding(metaClient);
-      if (encoding.isEmpty()) {
+      // With one partition field, Flink can write bare keys even when the resolved encoding includes a prefix.
+      if (encoding.isEmpty() || (partitionFieldCount == 1 && encoding.get().encodesFieldName())) {
         return null;
       }
     } else {
-      // A composite SQL primary key can infer FIELD_PREFIXED for a simple physical key.
-      if (recordKeys.length == 1 && !Arrays.equals(recordKeys, OptionsResolver.getRecordKeys(conf))) {
+      // The lookup DDL can change the inferred single-key prefix by adding or removing partition fields.
+      if (recordKeys.length == 1 && partitionFieldCount != FilePathUtils.extractPartitionKeys(conf).length) {
         return null;
       }
       encoding = OptionsResolver.getComplexKeygenEncoding(conf);
     }
     return new BucketKeyProjection(conf, lookupType, recordKeys, positions, encoding);
+  }
+
+  private static boolean hasStableKeyEncoding(LogicalType type) {
+    // The writer stringifies key values. Binary and nested values can differ across Flink representations.
+    return type.is(LogicalTypeRoot.BOOLEAN)
+        || type.isAnyOf(LogicalTypeFamily.CHARACTER_STRING, LogicalTypeFamily.NUMERIC, LogicalTypeFamily.DATETIME);
   }
 }

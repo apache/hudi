@@ -43,12 +43,18 @@ import javax.annotation.Nullable;
 import java.util.ArrayList;
 import java.util.List;
 
+import static org.apache.hudi.adapter.Utils.ENABLE_UNALIGNED;
+
 /**
  * Routes lookup keys to the subtasks that cache their SIMPLE buckets. A lookup key can omit the
  * partition path, so the same bucket number in every table partition must have the same owners.
  *
- * <p>The lookup table's {@code hoodie.bucket.index.num.buckets} must match the writer's setting.
- * Hudi does not store the fixed bucket count in {@code hoodie.properties}.
+ * <p>The lookup table must explicitly set {@code hoodie.bucket.index.num.buckets} to the writer's value.
+ * Hudi does not store the fixed bucket count or hash fields in {@code hoodie.properties}.
+ *
+ * <p>Like bucket pruning, lookup defaults to hashing the entire record key. If the writer hashes
+ * only a subset, set {@code hoodie.bucket.index.hash.field} to the same fields in the lookup DDL.
+ * A mismatch can route probes to the wrong bucket and silently miss matches.
  *
  * <p>Cache refreshes reuse the bucket layout determined at planning time. After rescaling buckets
  * or changing partition-specific bucket rules, resubmit the lookup job with the updated settings
@@ -66,9 +72,10 @@ public final class BucketLookupPartitioner implements HoodieLookupShuffleSupport
     // AUTOMATIC can resolve to either mode, so both checks apply.
     RuntimeExecutionMode mode = conf.get(ExecutionOptions.RUNTIME_MODE);
 
-    // After rescaling, AsyncWaitOperator replays pending probes locally without shuffling them
-    // back to their bucket owners. Every streaming async lookup subtask needs the full cache.
-    if (mode != RuntimeExecutionMode.BATCH && conf.get(FlinkOptions.LOOKUP_ASYNC)) {
+    // After rescaling, pending async requests and in-flight records from unaligned checkpoints
+    // can replay on a subtask that no longer owns their bucket.
+    if (mode != RuntimeExecutionMode.BATCH
+        && (conf.get(FlinkOptions.LOOKUP_ASYNC) || conf.get(ENABLE_UNALIGNED))) {
       return false;
     }
 
@@ -79,7 +86,6 @@ public final class BucketLookupPartitioner implements HoodieLookupShuffleSupport
 
     return OptionsResolver.isSimpleBucketIndexType(conf)
         && FlinkOptions.QUERY_TYPE_SNAPSHOT.equals(conf.get(FlinkOptions.QUERY_TYPE))
-        && conf.get(FlinkOptions.BUCKET_INDEX_NUM_BUCKETS) > 1
         && StringUtils.isNullOrEmpty(conf.get(FlinkOptions.BUCKET_INDEX_PARTITION_EXPRESSIONS));
   }
 
@@ -90,13 +96,17 @@ public final class BucketLookupPartitioner implements HoodieLookupShuffleSupport
     if (metaClient == null || !supports(conf)) {
       return null;
     }
+    int numBuckets = conf.getOptional(FlinkOptions.BUCKET_INDEX_NUM_BUCKETS).orElse(0);
+    if (numBuckets <= 1) {
+      return null;
+    }
     List<String> hashFields = OptionsResolver.getIndexKeyFields(conf);
     BucketKeyProjection projection = BucketKeyProjection.create(conf, metaClient, lookupType, hashFields);
     if (projection == null || PartitionBucketIndexUtils.isPartitionSimpleBucketIndex(
         metaClient.getStorageConf(), metaClient.getBasePath().toString())) {
       return null;
     }
-    return new BucketLookupPartitioner(conf.get(FlinkOptions.BUCKET_INDEX_NUM_BUCKETS), hashFields, projection);
+    return new BucketLookupPartitioner(numBuckets, hashFields, projection);
   }
 
   /**

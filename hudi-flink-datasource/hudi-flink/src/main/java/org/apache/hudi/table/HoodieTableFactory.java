@@ -68,6 +68,7 @@ import static org.apache.flink.table.api.config.ExecutionConfigOptions.TABLE_EXE
 import static org.apache.flink.table.api.config.ExecutionConfigOptions.TABLE_EXEC_SORT_MAX_NUM_FILE_HANDLES;
 import static org.apache.flink.table.api.config.ExecutionConfigOptions.TABLE_EXEC_SPILL_COMPRESSION_BLOCK_SIZE;
 import static org.apache.flink.table.api.config.ExecutionConfigOptions.TABLE_EXEC_SPILL_COMPRESSION_ENABLED;
+import static org.apache.hudi.adapter.Utils.ENABLE_UNALIGNED;
 import static org.apache.hudi.common.config.TimestampKeyGeneratorConfig.INPUT_TIME_UNIT;
 import static org.apache.hudi.common.config.TimestampKeyGeneratorConfig.TIMESTAMP_INPUT_DATE_FORMAT;
 import static org.apache.hudi.common.config.TimestampKeyGeneratorConfig.TIMESTAMP_OUTPUT_DATE_FORMAT;
@@ -506,6 +507,7 @@ public class HoodieTableFactory implements DynamicTableSourceFactory, DynamicTab
   /** Copies the Flink runtime options used to decide whether to enable bucket shuffle for lookup joins. */
   private static void setupRuntimeOptions(Configuration conf, ReadableConfig contextConfig) {
     conf.set(ExecutionOptions.RUNTIME_MODE, contextConfig.get(ExecutionOptions.RUNTIME_MODE));
+    conf.set(ENABLE_UNALIGNED, contextConfig.get(ENABLE_UNALIGNED));
     conf.set(BatchExecutionOptions.ADAPTIVE_AUTO_PARALLELISM_ENABLED,
         contextConfig.get(BatchExecutionOptions.ADAPTIVE_AUTO_PARALLELISM_ENABLED));
   }

@@ -56,9 +56,12 @@ import org.apache.flink.api.common.RuntimeExecutionMode;
 import org.apache.flink.api.common.io.FileInputFormat;
 import org.apache.flink.api.common.io.InputFormat;
 import org.apache.flink.configuration.BatchExecutionOptions;
+import org.apache.flink.configuration.ConfigOption;
 import org.apache.flink.configuration.ConfigOptions;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.configuration.ExecutionOptions;
+import org.apache.flink.runtime.checkpoint.MappingBasedRepartitioner;
+import org.apache.flink.runtime.io.network.api.writer.SubtaskStateMapper;
 import org.apache.flink.runtime.plugable.SerializationDelegate;
 import org.apache.flink.streaming.api.datastream.DataStream;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
@@ -116,6 +119,7 @@ import java.util.List;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
+import static org.apache.hudi.adapter.Utils.ENABLE_UNALIGNED;
 import static org.apache.hudi.keygen.constant.KeyGeneratorOptions.KEYGENERATOR_CONSISTENT_LOGICAL_TIMESTAMP_ENABLED;
 import static org.hamcrest.CoreMatchers.instanceOf;
 import static org.hamcrest.MatcherAssert.assertThat;
@@ -469,6 +473,7 @@ public class TestHoodieTableSource {
     assumeTrue(FlinkVersion.current().toString().compareTo("2.0") >= 0);
     Configuration conf = TestConfigurations.getDefaultConf(tempFile.getAbsolutePath());
     conf.set(FlinkOptions.INDEX_TYPE, "BUCKET");
+    conf.set(FlinkOptions.BUCKET_INDEX_NUM_BUCKETS, 8);
     conf.set(FlinkOptions.LOOKUP_ASYNC, async);
     conf.set(ExecutionOptions.RUNTIME_MODE, RuntimeExecutionMode.BATCH);
     conf.set(BatchExecutionOptions.ADAPTIVE_AUTO_PARALLELISM_ENABLED, false);
@@ -494,20 +499,44 @@ public class TestHoodieTableSource {
     }
   }
 
-  @Test
-  void testAsyncLookupReplayAfterRescaling() throws Exception {
+  private LookupTableSource.LookupRuntimeProvider lookupProviderForReplay(ConfigOption<Boolean> option) throws Exception {
     assumeTrue(FlinkVersion.current().toString().compareTo("2.0") >= 0);
     Configuration conf = TestConfigurations.getDefaultConf(tempFile.getAbsolutePath());
     conf.set(FlinkOptions.INDEX_TYPE, "BUCKET");
     conf.set(FlinkOptions.BUCKET_INDEX_NUM_BUCKETS, 8);
-    conf.set(FlinkOptions.LOOKUP_ASYNC, true);
+    conf.set(option, true);
     conf.set(ExecutionOptions.RUNTIME_MODE, RuntimeExecutionMode.STREAMING);
     TestData.writeData(TestData.DATA_SET_SINGLE_INSERT, conf);
     ShuffleLookupContext context = mock(ShuffleLookupContext.class);
     when(context.getKeys()).thenReturn(new int[][] {{0}});
     when(context.preferCustomShuffle()).thenReturn(true);
-    HoodieTableSource source = createHoodieTableSource(conf);
-    AsyncLookupFunctionProvider provider = (AsyncLookupFunctionProvider) source.getLookupRuntimeProvider(context);
+    return createHoodieTableSource(conf).getLookupRuntimeProvider(context);
+  }
+
+  @Test
+  void testUnalignedLookupReplayAfterRescaling() throws Exception {
+    LookupFunctionProvider provider = (LookupFunctionProvider) lookupProviderForReplay(ENABLE_UNALIGNED);
+    // Flink's custom partitioner restores channel state with ARBITRARY. Scaling from 2 to 3
+    // leaves id1 on subtask 1 even though its bucket (5) moves to subtask 2.
+    RowData key = GenericRowData.of(StringData.fromString("id1"));
+    List<List<RowData>> pending = Arrays.asList(Collections.emptyList(), Collections.singletonList(key));
+    List<List<RowData>> restored = new MappingBasedRepartitioner<RowData>(
+        SubtaskStateMapper.ARBITRARY.getNewToOldSubtasksMapping(2, 3)).repartitionState(pending, 2, 3);
+    assertEquals(Collections.singletonList(key), restored.get(1));
+    LookupFunction function = provider.createLookupFunction();
+    function.open(new FunctionContext(new MockStreamingRuntimeContext(true, 3, 1)));
+    try {
+      Collection<RowData> matches = function.lookup(restored.get(1).get(0));
+      assertNotNull(matches);
+      assertEquals(1, matches.size());
+    } finally {
+      function.close();
+    }
+  }
+
+  @Test
+  void testAsyncLookupReplayAfterRescaling() throws Exception {
+    AsyncLookupFunctionProvider provider = (AsyncLookupFunctionProvider) lookupProviderForReplay(FlinkOptions.LOOKUP_ASYNC);
 
     // After rescaling from one to two subtasks, either subtask can replay id1 without a shuffle.
     // Only subtask 1 would own bucket 5 with a pruned cache.

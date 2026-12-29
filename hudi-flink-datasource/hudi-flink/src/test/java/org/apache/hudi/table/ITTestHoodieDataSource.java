@@ -23,6 +23,7 @@ import org.apache.hudi.common.config.HoodieStorageConfig;
 import org.apache.hudi.common.model.DefaultHoodieRecordPayload;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.model.HoodieTableType;
+import org.apache.hudi.common.model.MetaFieldsMode;
 import org.apache.hudi.common.model.WriteOperationType;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
@@ -135,6 +136,7 @@ import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
 import static java.util.Arrays.asList;
+import static org.apache.hudi.adapter.Utils.ENABLE_UNALIGNED;
 import static org.apache.hudi.common.model.HoodieTableType.COPY_ON_WRITE;
 import static org.apache.hudi.common.model.HoodieTableType.MERGE_ON_READ;
 import static org.apache.hudi.utils.TestConfigurations.catalog;
@@ -1446,34 +1448,83 @@ public class ITTestHoodieDataSource {
     assertLookupShuffleResult(streamTableEnv, query, fullKey, expected);
   }
 
+  @ParameterizedTest
+  @EnumSource(MetaFieldsMode.class)
+  void testLookupShuffleFallbackForAmbiguousEncoding(MetaFieldsMode mode) throws Exception {
+    assumeTrue(FlinkVersion.current().toString().compareTo("2.0") >= 0);
+    streamTableEnv.executeSql(sql("dim").option(FlinkOptions.PATH, new File(tempFile, "dim").getAbsolutePath())
+        .option(FlinkOptions.INDEX_TYPE, "BUCKET").option(FlinkOptions.BUCKET_INDEX_NUM_BUCKETS, 8)
+        .option(HoodieTableConfig.META_FIELDS_MODE.key(), mode.name())
+        .option(FlinkOptions.KEYGEN_CLASS_NAME, KeyGeneratorType.COMPLEX_AVRO.getClassName()).end());
+    // Flink writes id1 to bucket 5, but the stored or version-inferred prefix would route it to bucket 6.
+    streamTableEnv.executeSql("INSERT INTO dim VALUES ('id1', 'Danny', 23, TIMESTAMP '2020-01-01 00:00:00', 'par1')").await();
+    assertLookupShuffleResult(streamTableEnv, false);
+  }
+
+  @ParameterizedTest
+  @EnumSource(HoodieTableType.class)
+  void testLookupShuffleFallbackWithoutStoredRecordKey(HoodieTableType tableType) throws Exception {
+    assumeTrue(FlinkVersion.current().toString().compareTo("2.0") >= 0);
+    // With two partition fields, Flink can write id1 (bucket 5) while the table version implies uuid:id1 (bucket 6).
+    streamTableEnv.executeSql("CREATE TABLE dim (uuid VARCHAR(20), name VARCHAR(10), age INT, ts TIMESTAMP(3), "
+        + "`partition` VARCHAR(10), PRIMARY KEY (uuid) NOT ENFORCED) PARTITIONED BY (`partition`, name) "
+        + "WITH ('connector'='hudi', 'path'='" + new File(tempFile, "dim").getAbsolutePath() + "', "
+        + "'table.type'='" + tableType + "', 'index.type'='BUCKET', 'hoodie.bucket.index.num.buckets'='8', "
+        + "'hoodie.meta.fields.mode'='NONE', 'hoodie.table.complex.keygenerator.encoding'='VALUE_ONLY')");
+    streamTableEnv.executeSql("INSERT INTO dim VALUES ('id1', 'Danny', 23, TIMESTAMP '2020-01-01 00:00:00', 'par1')").await();
+    assertLookupShuffleResult(streamTableEnv, false);
+  }
+
+  @Test
+  void testLookupShuffleFallbackForConflictingPartitionFields() throws Exception {
+    assumeTrue(FlinkVersion.current().toString().compareTo("2.0") >= 0);
+    Configuration writer = bucketLookupConf("COPY_ON_WRITE");
+    TestData.writeData(TestData.DATA_SET_SINGLE_INSERT, writer);
+
+    // Both sides use uuid, but the extra partition field makes the lookup DDL infer a prefixed key.
+    streamTableEnv.executeSql("CREATE TABLE dim (uuid VARCHAR(20), name VARCHAR(10), age INT, ts TIMESTAMP(3), "
+        + "`partition` VARCHAR(10), PRIMARY KEY (uuid) NOT ENFORCED) PARTITIONED BY (`partition`, name) "
+        + "WITH ('connector'='hudi', 'path'='" + writer.get(FlinkOptions.PATH) + "', 'index.type'='BUCKET', "
+        + "'hoodie.bucket.index.num.buckets'='8')");
+    assertLookupShuffleResult(streamTableEnv, false);
+  }
+
   @Test
   void testBucketShuffleLookupUsesTableEncoding() throws Exception {
     assumeTrue(FlinkVersion.current().toString().compareTo("2.0") >= 0);
     Configuration writer = bucketLookupConf("COPY_ON_WRITE");
     writer.set(FlinkOptions.KEYGEN_CLASS_NAME, KeyGeneratorType.COMPLEX_AVRO.getClassName());
-    writer.setString(HoodieTableConfig.COMPLEX_KEYGEN_ENCODING.key(), ComplexKeyGenEncoding.FIELD_PREFIXED.name());
+    writer.setString(HoodieTableConfig.COMPLEX_KEYGEN_ENCODING.key(), ComplexKeyGenEncoding.VALUE_ONLY.name());
     TestData.writeData(TestData.DATA_SET_SINGLE_INSERT, writer);
 
-    // The lookup DDL omits the encoding. With eight buckets, uuid:id1 maps to 6 and id1 maps to 5.
+    // The table's VALUE_ONLY encoding (bucket 5) takes precedence over the DDL's prefix (bucket 6).
     streamTableEnv.executeSql(sql("dim").option(FlinkOptions.PATH, writer.get(FlinkOptions.PATH))
+        .option(HoodieTableConfig.COMPLEX_KEYGEN_ENCODING.key(), ComplexKeyGenEncoding.FIELD_PREFIXED.name())
         .option(FlinkOptions.INDEX_TYPE, "BUCKET").option(FlinkOptions.BUCKET_INDEX_NUM_BUCKETS, 8).end());
     assertLookupShuffleResult(streamTableEnv, true);
   }
 
-  @Test
-  void testLookupShuffleFallbackForConflictingPrimaryKey() throws Exception {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void testLookupShuffleFallbackForConflictingPrimaryKey(boolean compositeWriter) throws Exception {
     assumeTrue(FlinkVersion.current().toString().compareTo("2.0") >= 0);
     Configuration writer = bucketLookupConf("COPY_ON_WRITE");
+    if (compositeWriter) {
+      writer.set(FlinkOptions.RECORD_KEY_FIELD, "uuid,name");
+    }
     TestData.writeData(TestData.DATA_SET_SINGLE_INSERT, writer);
-    // The SQL primary key implies uuid:id1 (bucket 6), while the writer stored id1 (bucket 5).
-    streamTableEnv.executeSql(sql("dim").pkField("uuid, `partition`").option(FlinkOptions.PATH, writer.get(FlinkOptions.PATH))
-        .option(FlinkOptions.INDEX_TYPE, "BUCKET").option(FlinkOptions.BUCKET_INDEX_NUM_BUCKETS, 8)
-        .option(FlinkOptions.INDEX_KEY_FIELD, "uuid").end());
+    TestConfigurations.Sql lookup = sql("dim").option(FlinkOptions.PATH, writer.get(FlinkOptions.PATH))
+        .option(FlinkOptions.INDEX_TYPE, "BUCKET").option(FlinkOptions.BUCKET_INDEX_NUM_BUCKETS, 8);
+    if (!compositeWriter) {
+      lookup.pkField("uuid, `partition`").option(FlinkOptions.INDEX_KEY_FIELD, "uuid");
+    }
+    streamTableEnv.executeSql(lookup.end());
     streamTableEnv.executeSql("CREATE TABLE probes (i INT, pt AS PROCTIME()) WITH ("
         + "'connector'='datagen', 'fields.i.kind'='sequence', 'fields.i.start'='1', 'fields.i.end'='2')");
     String query = "SELECT /*+ LOOKUP('table'='d', 'shuffle'='true') */ f.i, d.age "
         + "FROM probes f LEFT JOIN dim FOR SYSTEM_TIME AS OF f.pt AS d "
-        + "ON CONCAT('id', CAST(f.i AS STRING)) = d.uuid AND d.`partition` = 'par1'";
+        + "ON CONCAT('id', CAST(f.i AS STRING)) = d.uuid AND "
+        + (compositeWriter ? "IF(f.i > 0, 'Danny', 'other') = d.name" : "d.`partition` = 'par1'");
     assertLookupShuffleResult(streamTableEnv, query, false, asList(Row.of(1, 23), Row.of(2, null)));
   }
 
@@ -1495,16 +1546,29 @@ public class ITTestHoodieDataSource {
   }
 
   @ParameterizedTest
-  @CsvSource({"STREAM, FLINK_STATE", "BATCH, BUCKET"})
-  void testLookupShuffleFallback(ExecMode mode, String indexType) throws Exception {
+  @CsvSource({"STREAM, FLINK_STATE, false", "BATCH, BUCKET, false", "STREAM, BUCKET, true"})
+  void testLookupShuffleFallback(ExecMode mode, String indexType, boolean unaligned) throws Exception {
     assumeTrue(FlinkVersion.current().toString().compareTo("2.0") >= 0);
     TableEnvironment tableEnv = mode == ExecMode.BATCH ? batchTableEnv : streamTableEnv;
-    String path = new File(tempFile, "dim").getAbsolutePath();
-    Configuration conf = TestConfigurations.getDefaultConf(path);
+    tableEnv.getConfig().set(ENABLE_UNALIGNED, unaligned);
+    Configuration conf = bucketLookupConf("COPY_ON_WRITE");
     conf.set(FlinkOptions.INDEX_TYPE, indexType);
     TestData.writeData(TestData.DATA_SET_SINGLE_INSERT, conf);
-    tableEnv.executeSql(sql("dim").option(FlinkOptions.PATH, path).option(FlinkOptions.INDEX_TYPE, indexType).end());
+    tableEnv.executeSql(sql("dim").option(FlinkOptions.PATH, conf.get(FlinkOptions.PATH)).option(FlinkOptions.INDEX_TYPE, indexType)
+        .option(FlinkOptions.BUCKET_INDEX_NUM_BUCKETS, 8).end());
     assertLookupShuffleResult(tableEnv, false);
+  }
+
+  @Test
+  void testLookupShuffleFallbackForMissingBucketCount() throws Exception {
+    assumeTrue(FlinkVersion.current().toString().compareTo("2.0") >= 0);
+    Configuration writer = bucketLookupConf("COPY_ON_WRITE");
+    writer.set(FlinkOptions.BUCKET_INDEX_NUM_BUCKETS, 2);
+    TestData.writeData(TestData.dataSetInsert(3), writer);
+    // id3 is in bucket 1 with two buckets, but hashes to bucket 3 with the default count of four.
+    streamTableEnv.executeSql(sql("dim").option(FlinkOptions.PATH, writer.get(FlinkOptions.PATH))
+        .option(FlinkOptions.INDEX_TYPE, "BUCKET").end());
+    assertLookupShuffleResult(streamTableEnv, false, 3);
   }
 
   @Test
@@ -1536,11 +1600,16 @@ public class ITTestHoodieDataSource {
   }
 
   private static void assertLookupShuffleResult(TableEnvironment tableEnv, boolean customShuffle) {
+    assertLookupShuffleResult(tableEnv, customShuffle, 1);
+  }
+
+  private static void assertLookupShuffleResult(TableEnvironment tableEnv, boolean customShuffle, int firstId) {
     tableEnv.executeSql("CREATE TABLE probes (i INT, pt AS PROCTIME()) WITH ("
-        + "'connector'='datagen', 'number-of-rows'='2', 'fields.i.kind'='sequence', 'fields.i.start'='1', 'fields.i.end'='2')");
+        + "'connector'='datagen', 'number-of-rows'='2', 'fields.i.kind'='sequence', "
+        + "'fields.i.start'='" + firstId + "', 'fields.i.end'='" + (firstId + 1) + "')");
     String query = "SELECT /*+ LOOKUP('table'='d', 'shuffle'='true') */ f.i, d.age "
         + "FROM probes f LEFT JOIN dim FOR SYSTEM_TIME AS OF f.pt AS d ON CONCAT('id', CAST(f.i AS STRING)) = d.uuid";
-    assertLookupShuffleResult(tableEnv, query, customShuffle, asList(Row.of(1, 23), Row.of(2, null)));
+    assertLookupShuffleResult(tableEnv, query, customShuffle, asList(Row.of(firstId, 23), Row.of(firstId + 1, null)));
   }
 
   private static void assertLookupShuffleResult(TableEnvironment tableEnv, String query, boolean customShuffle, List<Row> expected) {
