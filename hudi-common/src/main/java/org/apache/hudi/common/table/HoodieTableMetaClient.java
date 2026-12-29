@@ -577,7 +577,7 @@ public class HoodieTableMetaClient implements Serializable {
    * Reload the table config properties.
    */
   public synchronized void reloadTableConfig() {
-    this.tableConfig = HoodieTableConfig.loadFromHoodieProps(this.storage, metaPath);
+    this.tableConfig = HoodieTableConfig.loadFromHoodieProps(getStorage(), metaPath);
     reloadTimelineLayoutAndPath();
   }
 
