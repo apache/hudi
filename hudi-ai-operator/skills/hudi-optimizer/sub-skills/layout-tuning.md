@@ -1,0 +1,87 @@
+<!--
+Licensed to the Apache Software Foundation (ASF) under one
+or more contributor license agreements.  See the NOTICE file
+distributed with this work for additional information
+regarding copyright ownership.  The ASF licenses this file
+to you under the Apache License, Version 2.0 (the
+"License"); you may not use this file except in compliance
+with the License.  You may obtain a copy of the License at
+
+   http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+-->
+
+# layout-tuning
+
+Use to choose the table type, the file size and whether to cluster. Follow the
+[shared rules](README.md). Load `concepts/table-types` and `designing/by-workload`. For the
+partition column and its granularity use `partition-design`.
+
+## New table
+
+Needs `updatePattern`, `writers`, `freshnessSeconds`, `volumeBytes` and `queryPatterns`.
+
+### Table type
+
+| Workload | Table type |
+| --- | --- |
+| Records never change | `COPY_ON_WRITE` |
+| Updates hit a few recent partitions, or arrive in batches hours apart | `COPY_ON_WRITE` |
+| The table is small and updates are spread out | `COPY_ON_WRITE` |
+| The table is large and frequent updates are spread across it | `MERGE_ON_READ` |
+| Commits must finish within minutes and updates touch many files | `MERGE_ON_READ` |
+
+Merge-on-read makes writes cheaper and adds compaction, which must keep running or reads slow down
+without limit. Ask whether the team can run and watch it. If not, recommend copy-on-write and say
+when that would stop being enough.
+
+Check the readers in `engines`. One that reads only base files, such as BigQuery, sees
+merge-on-read data as of the last compaction.
+
+The type is fixed at creation. Ask the user to confirm it.
+
+### File size
+
+Keep the defaults: files grow to 120 MB (`hoodie.parquet.max.file.size`) and files under 100 MB
+(`hoodie.parquet.small.file.limit`) receive new records first. Change them only for a stated reason.
+
+The write operation decides whether small files are filled:
+
+| Workload | Operation | Small files |
+| --- | --- | --- |
+| Records change | `upsert` | Filled on write |
+| Append-only, many partitions in each batch | `insert` | Filled on write |
+| Append-only, write speed matters most | `bulk_insert` | Not filled. Plan clustering |
+| Large first load | `bulk_insert`, then the operation for the ongoing workload | Plan one clustering pass |
+
+`insert` and `bulk_insert` do not check for existing keys, so loading the same data twice creates
+duplicates.
+
+### Clustering
+
+Leave it off unless one of these holds:
+
+- `bulk_insert` is used and leaves small files.
+- Most queries filter on a column that is **not** the partition column. Sort by that column.
+
+Clustering rejects updates to the files it is rewriting. For a table with frequent updates, say
+this and prefer to add clustering later, from measurements. Sizes are given in bytes.
+
+## Return
+
+Add to the bundle only what differs from the default:
+
+```json
+{"bundle": {"writer": {
+  "hoodie.datasource.write.table.type": "MERGE_ON_READ",
+  "hoodie.datasource.write.operation": "upsert"}}}
+```
+
+Always state the table type, even when it is the default. Add to `durability` that changing it
+rewrites the table. Add to `revisit` what to measure, such as commit time against the commit
+interval for copy-on-write.

@@ -1,0 +1,97 @@
+<!--
+Licensed to the Apache Software Foundation (ASF) under one
+or more contributor license agreements.  See the NOTICE file
+distributed with this work for additional information
+regarding copyright ownership.  The ASF licenses this file
+to you under the Apache License, Version 2.0 (the
+"License"); you may not use this file except in compliance
+with the License.  You may obtain a copy of the License at
+
+   http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+-->
+
+# index-selection
+
+Use to choose the index a writer uses to find existing records. Follow the
+[shared rules](README.md). Load `indexes/write-side`.
+
+## New table
+
+Needs `updatePattern`, `volumeBytes`, the record key, the partitioning, and whether a record's
+partition value can change. Ask for the **number of records** expected in two to three years.
+
+### Choose
+
+Take the first row that fits:
+
+| Situation | `hoodie.index.type` |
+| --- | --- |
+| Records never change | Leave it out. The index is not used |
+| Fewer than about 100 million records, partition value is stable or there are no partitions | `SIMPLE`. This is the default |
+| Fewer than about 100 million records, partition value can change | `GLOBAL_SIMPLE` |
+| Partitioned, value is stable, keys grow over time, under about 1 to 2 TB | `BLOOM` |
+| Key count is known and bounded, partitions are similar in size, value is stable | `BUCKET` is an option. Ask first, see below |
+| Partitioned, and a key is unique only within its partition | `RECORD_LEVEL_INDEX` |
+| Anything else, including no partitions or a changing partition value | `GLOBAL_RECORD_LEVEL_INDEX` |
+
+- **A partition value that can change needs a global index.** Any other index leaves two copies.
+- **Starting small is safe.** `SIMPLE`, `BLOOM` and the record-level indexes can be swapped later.
+- **`BUCKET` cannot be changed later**, and its bucket count is fixed too. Offer it only when write
+  latency matters most, and ask the user to confirm.
+- **Every writer must use the same index type.** It is a writer setting and is not stored with the
+  table.
+- The record-level names need Hudi 1.1.0 or later. On 1.0.x only the global form exists, as
+  `RECORD_INDEX`.
+
+### Size a record-level index
+
+The number of index file groups is fixed when the index is first built. Built on a nearly empty
+table, it stays too small until it is dropped and rebuilt. Size it for the projected records. Set
+`$records` to the total for a global index, or to the records in one large partition otherwise.
+
+```sh
+python3 "$optimizer_dir/scripts/index_sizing.py" --records "$records" --growth-factor 1 --group-bytes 536870912 --max-groups 10000
+python3 "$optimizer_dir/scripts/index_sizing.py" --records "$records" --growth-factor 1 --group-bytes 536870912 --max-groups 10000 --partitioned
+```
+
+The projection already includes growth, so the factor is 1. The 512 MB target leaves room below
+Hudi's 1 GB limit for each file group. If the average key length is known, add `--key-bytes`.
+
+Read `estimatedGroups` and set the minimum **and** the maximum to that number, so that Hudi does not
+estimate its own:
+
+| Index | Settings |
+| --- | --- |
+| `GLOBAL_RECORD_LEVEL_INDEX` | `hoodie.metadata.global.record.level.index.min.filegroup.count` and `hoodie.metadata.global.record.level.index.max.filegroup.count` |
+| `RECORD_LEVEL_INDEX` | `hoodie.metadata.record.level.index.min.filegroup.count` and `hoodie.metadata.record.level.index.max.filegroup.count`, for **each partition** |
+
+If `bound` is `maximum`, the index would need more groups than allowed. Leave it open for review.
+
+If nobody can project the records, load the first data without the index and build it afterwards.
+See `table-services/indexing`.
+
+## Return
+
+A record-level index needs both the type and the switch that builds it. For 1 billion records:
+
+```json
+{"bundle": {"writer": {
+  "hoodie.index.type": "GLOBAL_RECORD_LEVEL_INDEX",
+  "hoodie.metadata.global.record.level.index.enable": "true",
+  "hoodie.metadata.global.record.level.index.min.filegroup.count": "89",
+  "hoodie.metadata.global.record.level.index.max.filegroup.count": "89"}}}
+```
+
+For `RECORD_LEVEL_INDEX` the switch is `hoodie.metadata.record.level.index.enable`.
+
+If the partition value can change, say what should happen to the old copy. The global record-level
+index keeps a record in its **old** partition unless
+`hoodie.record.index.update.partition.path` is `true`.
+
+Add to `revisit` the record count at which the index should be sized again.
