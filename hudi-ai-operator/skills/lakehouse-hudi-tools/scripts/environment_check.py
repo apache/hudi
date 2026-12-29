@@ -346,7 +346,7 @@ def load_cache(path, key, max_age):
         return None
     checked_at, rows = data.get("checked_at"), data.get("rows")
     if isinstance(checked_at, bool) or not isinstance(checked_at, (int, float)) or \
-            time.time() - checked_at > max_age:
+            not time.time() - max_age <= checked_at <= time.time():
         return None
     if not isinstance(rows, list) or not all(
             isinstance(r, list) and len(r) == len(COLUMNS) for r in rows):

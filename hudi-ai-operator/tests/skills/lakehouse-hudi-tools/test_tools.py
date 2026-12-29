@@ -308,6 +308,12 @@ class EnvironmentCheckSafetyTest(unittest.TestCase):
                 self.assertNotIn("SEKRET", json.dumps(out))
             self.assertNotIn("SEKRET", (folder / "environment.json").read_text())
         self.assertIsNone(env.load_cache(Path("/nonexistent"), "k", 10))
+        with tempfile.TemporaryDirectory() as folder:
+            for stamp in ("NaN", "Infinity", "-Infinity", "1" + "0" * 400):
+                path = Path(folder, "c.json")
+                path.write_text('{"key": "k", "checked_at": %s, "rows": []}' % stamp)
+                with self.subTest(stamp=stamp[:9]):
+                    self.assertIsNone(env.load_cache(path, "k", 10))
 
     def test_a_malformed_address_is_unreachable_and_keeps_the_other_rows(self):
         for host in ("h:99999", "h:port", "[h:1", "a..b:1", "x" * 64 + ":1", "loc\udcff:1", ""):
