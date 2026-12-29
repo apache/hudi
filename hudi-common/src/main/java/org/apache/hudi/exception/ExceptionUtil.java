@@ -24,8 +24,10 @@ import org.apache.hudi.common.util.StringUtils;
 import javax.annotation.Nonnull;
 
 import java.io.IOException;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Set;
@@ -84,6 +86,46 @@ public final class ExceptionUtil {
   public static Throwable getRootCause(Throwable failure) {
     List<Throwable> causes = getCauses(failure);
     return causes.isEmpty() ? null : causes.get(causes.size() - 1);
+  }
+
+  /**
+   * Whether {@code failure} itself is a JVM failure a fallback must not hide: a {@link VirtualMachineError} other than a
+   * stack overflow, or a {@link LinkageError}.
+   */
+  public static boolean isJvmFailure(Throwable failure) {
+    return (failure instanceof VirtualMachineError && !(failure instanceof StackOverflowError)) || failure instanceof LinkageError;
+  }
+
+  /** The first JVM failure ({@link #isJvmFailure}) in the cause or suppressed graph of {@code failure}, else null. */
+  public static Error getJvmFailure(Throwable failure) {
+    if (failure == null) {
+      return null;
+    }
+    Set<Throwable> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+    Deque<Throwable> pending = new ArrayDeque<>();
+    pending.add(failure);
+    while (!pending.isEmpty()) {
+      Throwable current = pending.removeFirst();
+      if (!visited.add(current)) {
+        continue;
+      }
+      if (isJvmFailure(current)) {
+        return (Error) current;
+      }
+      if (current.getCause() != null) {
+        pending.addLast(current.getCause());
+      }
+      Collections.addAll(pending, current.getSuppressed());
+    }
+    return null;
+  }
+
+  /** Rethrows the JVM failure in the cause or suppressed graph of {@code failure} ({@link #getJvmFailure}), if any. */
+  public static void rethrowJvmFailure(Throwable failure) {
+    Error jvmFailure = getJvmFailure(failure);
+    if (jvmFailure != null) {
+      throw jvmFailure;
+    }
   }
 
   /**

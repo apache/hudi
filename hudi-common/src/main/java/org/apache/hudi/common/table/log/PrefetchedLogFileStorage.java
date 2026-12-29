@@ -348,6 +348,11 @@ public final class PrefetchedLogFileStorage extends HoodieStorage {
   }
 
   @Override
+  public StoragePathInfo getVersionedPathInfo(StoragePath path) throws IOException {
+    return delegate.getVersionedPathInfo(path);
+  }
+
+  @Override
   public boolean createDirectory(StoragePath path) throws IOException {
     return delegate.createDirectory(path);
   }

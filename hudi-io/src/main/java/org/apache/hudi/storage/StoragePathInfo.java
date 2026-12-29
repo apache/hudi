@@ -33,6 +33,9 @@ import java.util.Arrays;
  */
 @PublicAPIClass(maturity = ApiMaturityLevel.EVOLVING)
 public class StoragePathInfo implements Serializable, Comparable<StoragePathInfo> {
+  // the value the class had before it declared one, so instances serialized by an earlier build still read
+  private static final long serialVersionUID = -2301157553043682877L;
+
   private final StoragePath path;
   private final long length;
   private final boolean isDirectory;
@@ -136,12 +139,21 @@ public class StoragePathInfo implements Serializable, Comparable<StoragePathInfo
     return this.getPath().compareTo(o.getPath());
   }
 
+  /**
+   * @return an opaque marker of the content this info describes (for example an object store's ETag, version or
+   * generation), to compare for equality only; {@code null} when the storage reports none.
+   */
+  @PublicAPIMethod(maturity = ApiMaturityLevel.EVOLVING)
+  public String getContentVersion() {
+    return null;
+  }
+
   @Override
   public boolean equals(Object o) {
     if (this == o) {
       return true;
     }
-    if (o == null || getClass() != o.getClass()) {
+    if (!(o instanceof StoragePathInfo)) {
       return false;
     }
     StoragePathInfo that = (StoragePathInfo) o;

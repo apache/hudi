@@ -19,16 +19,9 @@
 package org.apache.hudi.utilities.unstructured.embedding.source;
 
 import org.apache.hudi.exception.ExceptionUtil;
-
-import org.apache.hadoop.security.AccessControlException;
+import org.apache.hudi.storage.hadoop.HadoopStorageFailures;
 
 import java.io.FileNotFoundException;
-import java.nio.file.AccessDeniedException;
-import java.util.ArrayDeque;
-import java.util.Collections;
-import java.util.Deque;
-import java.util.IdentityHashMap;
-import java.util.Set;
 
 /**
  * Tells a storage failure that is a file's own fault from one a later run may not see: a
@@ -42,16 +35,6 @@ import java.util.Set;
  */
 public final class SourceFailures {
 
-  /** The simple name of the HTTP response exception the GCS connector's refused requests are caused by. */
-  private static final String GCS_HTTP_RESPONSE_EXCEPTION = "HttpResponseException";
-  /** The HTTP status of a refused request. */
-  private static final int HTTP_FORBIDDEN = 403;
-  /**
-   * The reasons of a GCS 403 that refuses a request for its rate, not its access: the JSON error names one of them
-   * ({@code "reason": "rateLimitExceeded"}), and a later attempt may pass.
-   */
-  private static final String[] GCS_RATE_LIMIT_REASONS = {"\"rateLimitExceeded\"", "\"userRateLimitExceeded\""};
-
   private SourceFailures() {
   }
 
@@ -60,44 +43,23 @@ public final class SourceFailures {
    * Rethrows that original failure; a stack overflow keeps its existing input-content treatment.
    */
   public static void rethrowJvmFailure(Throwable failure) {
-    Error jvmFailure = jvmFailure(failure);
-    if (jvmFailure != null) {
-      throw jvmFailure;
-    }
+    ExceptionUtil.rethrowJvmFailure(failure);
   }
 
   /** The shared node rule for JVM failures; a stack overflow retains input-content classification. */
   public static boolean isJvmFailure(Throwable failure) {
-    return (failure instanceof VirtualMachineError && !(failure instanceof StackOverflowError)) || failure instanceof LinkageError;
+    return ExceptionUtil.isJvmFailure(failure);
   }
 
   /** The first JVM failure in {@code failure}'s cause or suppressed graph ({@link #rethrowJvmFailure}'s rule), else null. */
   public static Error jvmFailure(Throwable failure) {
-    if (failure == null) {
-      return null;
-    }
-    Set<Throwable> visited = Collections.newSetFromMap(new IdentityHashMap<>());
-    Deque<Throwable> pending = new ArrayDeque<>();
-    pending.add(failure);
-    while (!pending.isEmpty()) {
-      Throwable current = pending.removeFirst();
-      if (!visited.add(current)) {
-        continue;
-      }
-      if (isJvmFailure(current)) {
-        return (Error) current;
-      }
-      if (current.getCause() != null) {
-        pending.addLast(current.getCause());
-      }
-      Collections.addAll(pending, current.getSuppressed());
-    }
-    return null;
+    return ExceptionUtil.getJvmFailure(failure);
   }
 
   /**
-   * Whether {@code cause} itself is an access denial: {@link AccessDeniedException} (how S3A reports a 403 or a KMS denial),
-   * Hadoop's {@link AccessControlException} (an HDFS permission check), or the GCS connector's HTTP 403 response unless it
+   * Whether {@code cause} itself is an access denial ({@link HadoopStorageFailures#isAccessDenied}): java.nio's
+   * AccessDeniedException (how S3A reports a 403 or a KMS denial),
+   * Hadoop's AccessControlException (an HDFS permission check), or the GCS connector's HTTP 403 response unless it
    * names a rate-limit reason ({@code rateLimitExceeded}, {@code userRateLimitExceeded}): such a 403 is a quota a later attempt
    * may pass, so it takes the retry path. The GCS connector raises an IOException caused by its JSON error response, whose
    * class is relocated under the connector's own package in the shaded connector jar, so it is recognized by its class's
@@ -105,25 +67,7 @@ public final class SourceFailures {
    * carries the JSON error with its reason.
    */
   public static boolean isAccessDenial(Throwable cause) {
-    if (cause instanceof AccessDeniedException || cause instanceof AccessControlException) {
-      return true;
-    }
-    for (Class<?> type = cause.getClass(); type != null; type = type.getSuperclass()) {
-      if (GCS_HTTP_RESPONSE_EXCEPTION.equals(type.getSimpleName())) {
-        String message = cause.getMessage();
-        return message != null && message.startsWith(HTTP_FORBIDDEN + " ") && !namesRateLimit(message);
-      }
-    }
-    return false;
-  }
-
-  private static boolean namesRateLimit(String message) {
-    for (String reason : GCS_RATE_LIMIT_REASONS) {
-      if (message.contains(reason)) {
-        return true;
-      }
-    }
-    return false;
+    return HadoopStorageFailures.isAccessDenied(cause);
   }
 
   /** Whether {@code failure} or any of its causes is an access denial ({@link #isAccessDenial}). */

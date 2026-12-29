@@ -18,13 +18,15 @@
 
 package org.apache.hudi.utilities.unstructured.embedding.source;
 
+import org.apache.hudi.exception.HoodieException;
+
 /**
  * A configuration error met while a file is prepared (e.g. a transcriber whose model is missing): never the file's failure, which
  * would advance the round past every file the same error hits. The framework lets it through (also from a cause or suppressed
  * chain, {@link org.apache.hudi.utilities.unstructured.embedding.prep.PrepFailures#roundFailure}), so the task fails, nothing of the round is committed and the next run resumes from the
  * same checkpoint, like a {@link org.apache.hudi.utilities.unstructured.embedding.prep.SourceReadException}.
  */
-public class PreprocessorConfigurationException extends RuntimeException {
+public class PreprocessorConfigurationException extends HoodieException {
 
   private static final long serialVersionUID = 1L;
 
