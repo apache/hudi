@@ -54,6 +54,17 @@ object SparkParsePartitionUtil extends Serializable {
                               userSpecifiedDataTypes: Map[String, DataType],
                               tz: TimeZone,
                               validatePartitionValues: Boolean = false): InternalRow = {
+    parsePartition(path, typeInference, basePaths, userSpecifiedDataTypes, tz,
+      validatePartitionValues, epochMicrosTimestampColumns = Set.empty)
+  }
+
+  def parsePartition(path: Path,
+                              typeInference: Boolean,
+                              basePaths: Set[Path],
+                              userSpecifiedDataTypes: Map[String, DataType],
+                              tz: TimeZone,
+                              validatePartitionValues: Boolean,
+                              epochMicrosTimestampColumns: Set[String]): InternalRow = {
     val (dateFormatter, timestampFormatter) = cache.computeIfAbsent(tz.toZoneId, zoneId => {
       val dateFormatter = ReflectUtil.getDateFormatter(zoneId)
       val timestampFormatter = TimestampFormatter(timestampPartitionPattern, zoneId, isParsing = true)
@@ -68,7 +79,11 @@ object SparkParsePartitionUtil extends Serializable {
       case PartitionValues(columnNames: Seq[String], typedValues: Seq[TypedPartValue]) =>
         val rowValues = columnNames.zip(typedValues).map { case (columnName, typedValue) =>
           try {
-            castPartValueToDesiredType(typedValue.dataType, typedValue.value, tz.toZoneId)
+            castPartValueToDesiredType(
+              typedValue.dataType,
+              typedValue.value,
+              tz.toZoneId,
+              epochMicrosTimestampColumns.contains(columnName))
           } catch {
             case NonFatal(_) =>
               if (validatePartitionValues) {
@@ -254,7 +269,14 @@ object SparkParsePartitionUtil extends Serializable {
   def castPartValueToDesiredType(
                                   desiredType: DataType,
                                   value: String,
-                                  zoneId: ZoneId): Any = desiredType match {
+                                  zoneId: ZoneId): Any =
+    castPartValueToDesiredType(desiredType, value, zoneId, parseEpochMicrosTimestamp = false)
+
+  def castPartValueToDesiredType(
+                                  desiredType: DataType,
+                                  value: String,
+                                  zoneId: ZoneId,
+                                  parseEpochMicrosTimestamp: Boolean): Any = desiredType match {
     case _ if value == DEFAULT_PARTITION_PATH => null
     case NullType => null
     case StringType => UTF8String.fromString(unescapePathName(value))
@@ -269,13 +291,14 @@ object SparkParsePartitionUtil extends Serializable {
       Cast(Literal(value), DateType, Some(zoneId.getId)).eval()
     // Timestamp types
     case dt: TimestampType =>
-      val unescaped = unescapePathName(value)
-      parseEpochMicros(unescaped).getOrElse {
-        Try {
+      Try {
+        val unescaped = unescapePathName(value)
+        val epochMicros = if (parseEpochMicrosTimestamp) parseEpochMicros(unescaped) else None
+        epochMicros.getOrElse {
           Cast(Literal(unescaped), dt, Some(zoneId.getId)).eval()
-        }.getOrElse {
-          Cast(Cast(Literal(value), DateType, Some(zoneId.getId)), dt).eval()
         }
+      }.getOrElse {
+        Cast(Cast(Literal(value), DateType, Some(zoneId.getId)), dt).eval()
       }
     case BinaryType => value.getBytes()
     case BooleanType => value.toBoolean
@@ -285,9 +308,9 @@ object SparkParsePartitionUtil extends Serializable {
   /**
    * Parses a canonical signed integer string written by Hudi's Avro key generators for
    * `timestamp-micros` partition columns (when consistent logical timestamps are disabled)
-   * directly as epoch microseconds. This runs before Spark's string-to-timestamp cast because
-   * Spark parses 4-to-6-digit integers such as `123456` as a year instead of failing, and
-   * rejects 7+-digit integers under ANSI mode.
+   * directly as epoch microseconds. Callers opt a column in only when the table's key generator
+   * writes raw values for that column rather than formatted timestamps, because Spark parses
+   * 4-to-6-digit integers such as `123456` or formatted year `2023` as a year.
    */
   private def parseEpochMicros(value: String): Option[Long] = {
     if (value.isEmpty) {
