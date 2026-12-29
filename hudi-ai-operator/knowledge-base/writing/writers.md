@@ -110,7 +110,10 @@ only when its clustering switch is set. See `table-services/clustering`.
 ### Kafka Connect sink
 
 - Runs on the Java engine inside Kafka Connect workers. One coordinator commits on an interval, `hoodie.kafka.commit.interval.secs` (default `60`).
-- The operation depends on the table type. Copy-on-write: each flush is a `bulk_insert` of the buffered records, so a key that arrives again is written again. Merge-on-read: each flush is an `upsert` of prepped records. There is no index lookup; each record is sent to a file id derived from its Kafka partition and its Hudi partition path. A key that arrives again through the same Kafka partition lands in the same file group and is merged. If the same key arrives through a different Kafka partition, it goes to a different file group and is duplicated. So keep the Kafka partitioning by record key stable.
+- The operation depends on the table type. Copy-on-write: each flush is a `bulk_insert` of the buffered records. Merge-on-read: each flush is an `upsert` of prepped records. There is no index lookup; each record is sent to a file id derived from its Kafka partition and its Hudi partition path. What happens to a key that arrives again depends on when:
+  - In the same flush of one writer (one Kafka partition), both table types: the buffer is keyed by record key alone, so the later record replaces the earlier one, even if its Hudi partition path differs.
+  - In a later flush, copy-on-write: written again, a duplicate.
+  - In a later flush, merge-on-read: merged only if both the Kafka partition and the Hudi partition path are the same as before. If either changed, the record goes to a different file group and the old row stays. So keep both stable for a record key.
 - The workers run no table services. The coordinator schedules compaction for a merge-on-read table (`hoodie.kafka.compaction.async.enable`, default `true`) and schedules clustering when `hoodie.clustering.async.enabled=true`. Nothing in the sink executes those plans. A separate Spark job or the CLI must.
 - Consumed Kafka offsets are stored in commit metadata under `kafka.commit.offsets`.
 

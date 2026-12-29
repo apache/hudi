@@ -38,7 +38,7 @@ limitations under the License.
 
 - There are two table types: `COPY_ON_WRITE` and `MERGE_ON_READ`. The type is the table property `hoodie.table.type` in `.hoodie/hoodie.properties`. Its default is `COPY_ON_WRITE`.
 - The type is fixed when the table is created. Changing it means rewriting the table.
-- A copy-on-write table has base files only. A merge-on-read table has base files plus log files.
+- A copy-on-write table keeps its records in base files only. A merge-on-read table keeps them in base files plus log files. With CDC enabled, either type can also have supplemental CDC log files, which snapshot reads do not use.
 - A write to a copy-on-write table completes as a `commit`. A write to a merge-on-read table completes as a `deltacommit`.
 - Only merge-on-read tables compact. Cleaning, clustering, archival and indexing apply to both.
 - Indexes, atomic commits, incremental queries and time travel work the same way on both types.
@@ -104,13 +104,14 @@ wins. What a writer does when it passes a different type than the stored one:
 
 ## What working looks like
 
-- Copy-on-write: the timeline shows `commit` instants for writes. Partition folders hold only base files.
+- Copy-on-write: the timeline shows `commit` instants for writes. Partition folders hold only base files, plus CDC log files if `hoodie.table.cdc.enabled` is `true`.
 - Merge-on-read: the timeline shows `deltacommit` instants for writes and a `commit` for each completed compaction. Partition folders hold base files and log files. Log file names contain `.log.`; up to table version 9 they start with a dot, and from version 10 they do not (`concepts/file-layout`).
 - On both: `replacecommit` for clustering and for overwrite operations, and `clean` instants.
 
 ## Looks wrong but is fine
 
 - A merge-on-read table with no log files. On Spark with the default index, inserts go to base files; log files appear only once there are updates or deletes.
+- Log files with `.cdc` in the name on a copy-on-write table with CDC enabled. Updates write them for CDC queries. They do not make the table merge-on-read and do not need compaction.
 - A `commit` instant on a merge-on-read table. That is a completed compaction, not a write.
 - A read-optimized query that returns older data than a snapshot query on the same merge-on-read table. It does not read log files.
 - A read-optimized query that mixes freshness across file groups. Each file group is as fresh as its own last compaction.

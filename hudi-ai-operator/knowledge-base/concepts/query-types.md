@@ -8,7 +8,7 @@ answers:
 applies_to: Hudi 1.x, table versions 8 and 9. Version 6 differs where noted (incremental ranges, fallback default)
 sources:
   - website/docs/sql_queries.md, querying_data.md, table_types.md @ asf-site ba7e6f79f7
-  - DataSourceOptions.scala (DataSourceReadOptions), DefaultSource.scala, MergeOnReadIncrementalRelationV2.scala, HoodieCDCFileIndex.scala, HoodieQuery.scala, HoodieTableChanges.scala, IncrementalRelationV1/V2.scala, MergeOnReadIncrementalRelationV1.scala, HoodieSqlCommonUtils.scala, TimelineUtils.java, HoodieTableConfig.java, HoodieReaderConfig.java, FlinkOptions.java, IncrementalInputSplits.java, HiveSyncTool.java @ master
+  - DataSourceOptions.scala (DataSourceReadOptions), DefaultSource.scala, MergeOnReadIncrementalRelationV2.scala, HoodieCDCFileIndex.scala, HoodieQuery.scala, HoodieTableChanges.scala, IncrementalRelationV1/V2.scala, MergeOnReadIncrementalRelationV1.scala, HoodieSqlCommonUtils.scala, TimelineUtils.java, HoodieTableConfig.java, HoodieReaderConfig.java, FlinkOptions.java, IncrementalInputSplits.java, HiveSyncTool.java, HoodieCDCExtractor.java, HoodieStreamSourceV2.scala, HoodieStreamingSourceSafety.scala @ master
   - hudi-ai-operator/skills/hudi-rca/references/failure-catalog.md (HUDI-RCA-009), workflow-catalog.md (Read paths); hudi-architect/references/decision-tables.md (Read behavior)
 used_by: [data-correctness-debugger, workload-classification, read-failure-debugger]
 last_verified: 2026-12-18 (items marked "to verify" are not yet checked)
@@ -59,14 +59,22 @@ are read and how they are combined. It does not change the table.
 | Time travel | Snapshot as of a past instant | Yes | Yes |
 | CDC | Every change in a time range: `op`, `ts_ms`, `before`, `after` | Yes | Yes |
 
-Incremental ranges on table version 8 and later are in completion time, and the end
-defaults to the latest completed commit. On version 6 the range is in requested
-instant time. Whether the start is included depends on the reader:
+Latest-state incremental ranges on table version 8 and later are in completion time, and
+the end defaults to the latest completed commit. On version 6 the range is in requested
+instant time. Spark CDC compares the start and end with each commit's requested time on
+every table version, so a write requested before the start and completed after it
+is skipped without an error. Flink CDC from an explicit start selects commits by
+completion time. See the cutover boundary in `changing/migration`. (to verify: a Spark
+CDC stream passes completion-time offsets to the same requested-time check, so by the
+code it can skip such writes too)
+
+Whether the start is included depends on the reader:
 
 - Spark (DataFrame, SQL, Structured Streaming): the start is exclusive and the end inclusive, `(start, end]`.
 - Flink batch, and the first scan of a Flink streaming read: an explicitly set `read.start-commit` is included, `[start, end]`. Once a streaming read has issued an offset, later scans start after it, `(offset, end]`.
 
-So the last consumed completion time can be passed as the start to Spark as is. Passed
+So for latest-state reads the last consumed completion time can be passed as the start to
+Spark as is. Passed
 to Flink as `read.start-commit`, it replays that commit; for a Flink streaming job,
 resume from the Flink checkpoint instead of resetting the start.
 
@@ -94,10 +102,12 @@ Notes:
 | Query | Bound | What happens past the bound |
 |---|---|---|
 | Time travel | The timestamp must be at or after the earliest commit the last clean retained, and before the first incomplete commit | Fails: `Cleaner cleaned up the timestamp of interest...` or `Time travel's timestamp ... must be earlier than the first incomplete commit timestamp` |
-| Incremental, Spark, table version 8 and later | File versions written in the range must still exist | By default falls back to a full table scan filtered by commit time (`hoodie.datasource.read.incr.fallback.fulltablescan.enable` = `true`). Also when the range starts in the archived timeline. Correct for latest state, but as slow as a full scan. With the fallback off it fails with `Path not found during incremental query` |
-| Incremental, Spark, table version 6 | Same | Fallback is off unless set, so it fails |
+| Incremental, Spark batch, table version 8 and later | File versions written in the range must still exist | By default falls back to a full table scan filtered by commit time (`hoodie.datasource.read.incr.fallback.fulltablescan.enable` = `true`). Also when the range starts in the archived timeline. Correct for latest state, but as slow as a full scan. With the fallback off it fails with `Path not found during incremental query` |
+| Incremental, Spark batch, table version 6 | Same | Fallback is off unless set, so it fails |
+| Incremental, Spark Structured Streaming, latest state, master (1.3.0) | The saved offset must still be on the active timeline and its unread history not cleaned | No full scan fallback after the initial offset, whatever the option says. The query stops with `Streaming source rebuild required`. An overwrite or `delete_partition` on the source after the offset also stops it. `hoodie.datasource.read.streaming.recovery.strategy` decides: `FAIL` (default), `READ_UPTO_LATEST_COMMIT` (replays a full snapshot; rows deleted meanwhile stay downstream) or `READ_LATEST` (skips the gap, losing its changes). Before 1.3.0 this option does not exist and a stream follows the batch rows above |
 | Incremental, Flink | Same | Batch read: falls back to a full table scan when the range starts in the archived timeline or files named in the commits are gone (log line `Found deleted files in metadata, falling back to full table scan.`). Streaming read: to verify |
-| CDC | Same as incremental, plus the CDC log files | To verify |
+| CDC, Spark | The start must not be older than the last archived instant, and the files must still exist | Fails when newer instants than the start are already archived: `Start instant time ... for CDC query has to be in the active timeline`. This includes the start `earliest` once anything is archived. No full scan fallback. When only the files were cleaned: to verify |
+| CDC, Flink | Same as incremental, plus the CDC log files | To verify |
 
 Consequences:
 
@@ -109,7 +119,7 @@ Consequences:
 ## What working looks like
 
 - On merge-on-read, snapshot and read-optimized return the same rows right after a compaction of every file group with no writes since. Between compactions they differ by what is in the log files.
-- A Spark incremental read from the last consumed completion time returns only keys written after it; `_hoodie_commit_time` of every row falls in the range. A Flink read with that time as `read.start-commit` also returns the commit at that time.
+- A Spark incremental read from the last consumed completion time returns only rows from commits completed after it. To check a row, look up its `_hoodie_commit_time` among the requested times of the commits whose completion time is in the range (table version 8 and later). Do not compare it with the range itself: a write requested at 09:03 and completed at 09:07 belongs to (09:05, 09:07], and its rows carry 09:03. A Flink read with that time as `read.start-commit` also returns the commit at that time.
 - A time travel read to an instant returns the count that a snapshot returned at that instant.
 
 ## Looks wrong but is fine
@@ -117,6 +127,7 @@ Consequences:
 - Read-optimized on merge-on-read returns older values, misses new updates, or still shows deleted rows. It reads base files only. The gap closes after compaction.
 - Only a `_ro` and a `_rt` table where one table was expected, or one table for copy-on-write where two were expected.
 - Incremental returns fewer rows than the number of writes in the range. It returns the latest value per key; use CDC to see each change.
+- `_hoodie_commit_time` earlier than the start of a Spark latest-state incremental range. It holds the requested time; the range is in completion time.
 - Incremental over a long range is as slow as a full scan. The fallback in the table above took effect.
 - An empty result from a Spark incremental query whose start is the latest completion time. The start is exclusive for Spark. (A Flink read with the same start returns that commit.)
 

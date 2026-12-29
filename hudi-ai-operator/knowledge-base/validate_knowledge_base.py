@@ -23,11 +23,11 @@ For every topic (each .md file except INDEX.md and TEMPLATE.md):
 - `topic` matches the file's path;
 - `topic`, `applies_to` and `last_verified` are strings;
 - `answers`, `sources` and `used_by` are lists of strings;
-- every backticked reference to a topic (`<folder>/<name>`, for a folder of
-  this knowledge base) names a topic that exists.
+- every backticked `<folder>/<name>` names a topic that exists. The only
+  exceptions are the maintained lists under `lists/` and the paths in
+  EXTERNAL_REFERENCES, which live outside this knowledge base.
 
-References under `lists/` are maintained outside this knowledge base and are
-not checked. Exits 1 and prints one line per problem when anything fails.
+Exits 1 and prints one line per problem when anything fails.
 
 Usage: python validate_knowledge_base.py [knowledge base root]
 """
@@ -43,6 +43,8 @@ import yaml
 SKIP = {"INDEX.md", "TEMPLATE.md"}
 STRING_FIELDS = ("topic", "applies_to", "last_verified")
 LIST_FIELDS = ("answers", "sources", "used_by")
+EXTERNAL_FOLDERS = {"lists"}
+EXTERNAL_REFERENCES = {"hudi-sync/hudi-adb-sync"}
 REFERENCE = re.compile(r"`([a-z][a-z-]*)/([a-z0-9][a-z0-9-]*)`")
 
 
@@ -80,7 +82,6 @@ def main() -> int:
     root = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parent
     files = topic_files(root)
     topics = {p.relative_to(root).with_suffix("").as_posix() for p in files}
-    folders = {t.split("/", 1)[0] for t in topics}
     problems: list[str] = []
     for path in files:
         name = path.relative_to(root).with_suffix("").as_posix()
@@ -88,7 +89,9 @@ def main() -> int:
         problems.extend(check_header(name, text))
         for folder, topic in REFERENCE.findall(text):
             ref = f"{folder}/{topic}"
-            if folder in folders and ref not in topics:
+            if folder in EXTERNAL_FOLDERS or ref in EXTERNAL_REFERENCES:
+                continue
+            if ref not in topics:
                 problems.append(f"{name}: reference to missing topic `{ref}`")
     for problem in problems:
         print(problem)
