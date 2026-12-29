@@ -23,8 +23,8 @@ Every output is checked against the contract. References:
   schema_show          the schema Spark reads the table with
   catalog_lookup       the metastore's own view, read through Spark's external catalog
   sync_validate        the same, and the partitions Spark lists from storage
-table_detect ports nothing; its facts are checked against the table's own properties and the
-fixture's construction.
+table_detect, environment_check and writer_props_read port nothing; their facts are checked
+against the table's own properties and the fixture's construction.
 """
 
 import contextlib
@@ -210,6 +210,14 @@ class FixtureTest(unittest.TestCase):
                     self.assertIn("not registered: region=apac", row[7])
                 else:
                     self.assertEqual(row[4], "MATCH")
+
+    def test_environment_check(self):
+        out = tool("environment_check.py", "--path", str(h.tables()[0]), "--no-cache",
+                   "--metastore-uri", h.HMS_URI)
+        rows = rows_by(out, "component")
+        self.assertEqual(rows["hudi"]["status"], "available")
+        self.assertEqual(rows["table_storage"]["status"], "available")
+        self.assertEqual(rows["hive_metastore"]["status"], "available")
 
 
 class UnsupportedVersionTest(unittest.TestCase):

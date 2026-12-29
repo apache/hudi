@@ -23,6 +23,8 @@ import contextlib
 import importlib
 import importlib.util
 import io
+import json
+import os
 import sys
 import tempfile
 import time
@@ -39,7 +41,8 @@ sys.path.insert(0, str(HERE.parent / "contract"))
 import catalog_client as cc  # noqa: E402
 from output_contract import assert_contract, parse_output  # noqa: E402
 
-TOOLS = ["table_detect", "table_desc", "schema_show", "catalog_lookup", "sync_validate"]
+TOOLS = ["table_detect", "environment_check", "table_desc", "writer_props_read", "schema_show",
+         "catalog_lookup", "sync_validate"]
 
 
 def call(tool, *argv, stdin=None):
@@ -122,6 +125,143 @@ class InstantNotFoundTest(unittest.TestCase):
             self.assertEqual(error_code("schema_show", "--path", "/t"), "INSTANT_NOT_FOUND")
 
 
+class WriterPropsTest(unittest.TestCase):
+
+    def rows(self, text, *argv):
+        out, code = call("writer_props_read", "--stdin", *argv, stdin=text)
+        self.assertEqual(code, 0, out)
+        return out, [dict(zip(out["columns"], r)) for r in out["rows"]]
+
+    def test_properties_file(self):
+        out, rows = self.rows("# c\nhoodie.table.name = t\nhoodie.cleaner.commits.retained 10\n"
+                              "hoodie.write.lock.zookeeper.password=pw\n"
+                              "hoodie.a=one\\\n  two\n")
+        self.assertEqual([(r["key"], r["value"], r["line"]) for r in rows], [
+            ("hoodie.table.name", "t", 2), ("hoodie.cleaner.commits.retained", "10", 3),
+            ("hoodie.write.lock.zookeeper.password", "***", 4), ("hoodie.a", "onetwo", 5)])
+        self.assertTrue(rows[2]["redacted"])
+        self.assertEqual(rows[0]["source_format"], "properties")
+
+    def test_spark_submit_and_duplicates(self):
+        out, rows = self.rows(
+            "spark-submit --class X \\\n --conf spark.hadoop.fs.s3a.secret.key=abc \\\n"
+            "  --conf \"spark.executor.memory=4g\" --hoodie-conf hoodie.index.type=BUCKET \\\n"
+            "  --hoodie-conf\n  hoodie.datasource.write.recordkey.field=id "
+            "--hoodie-conf hoodie.index.type=SIMPLE\n")
+        self.assertEqual([(r["key"], r["value"], r["scope"], r["line"], r["effective"])
+                          for r in rows], [
+            ("spark.hadoop.fs.s3a.secret.key", "***", "hadoop", 2, True),
+            ("spark.executor.memory", "4g", "spark", 3, True),
+            ("hoodie.index.type", "BUCKET", "hudi", 3, False),
+            ("hoodie.datasource.write.recordkey.field", "id", "hudi", 4, True),
+            ("hoodie.index.type", "SIMPLE", "hudi", 5, True)])
+        self.assertIn("hoodie.index.type is set 2 times", out["warnings"][0])
+
+    def test_flink_with_sql_set_and_json(self):
+        _, rows = self.rows("CREATE TABLE t (id INT) WITH (\n 'connector' = 'hudi',\n"
+                            " 'index.type' = 'BUCKET', 'path'='s3://b/t?sig=1'\n);\n")
+        self.assertEqual([(r["key"], r["value"], r["scope"]) for r in rows], [
+            ("connector", "hudi", "flink"), ("index.type", "BUCKET", "flink"),
+            ("path", "s3://b/t?sig=***", "flink")])
+        out, rows = self.rows("SET hoodie.a=1;\nset spark.sql.x = \"y\";\nselect 1;\n")
+        self.assertEqual([(r["key"], r["value"]) for r in rows],
+                         [("hoodie.a", "1"), ("spark.sql.x", "y")])
+        self.assertIn("line(s) not understood", out["warnings"][0])
+        _, rows = self.rows('{"hoodie": {"a": 1, "b": true}}')
+        self.assertEqual([(r["key"], r["value"], r["line"]) for r in rows],
+                         [("hoodie.a", "1", None), ("hoodie.b", "true", None)])
+
+    def test_input_errors(self):
+        self.assertEqual(error_code("writer_props_read", "--file", "/no/such/file"),
+                         "INVALID_ARGUMENT")
+        self.assertEqual(error_code("writer_props_read", "--stdin", "--format", "json",
+                                    stdin="[1]"), "INVALID_ARGUMENT")
+        self.assertEqual(error_code("writer_props_read", "--stdin", "--format", "spark-submit",
+                                    stdin="--conf 'a=b"), "INVALID_ARGUMENT")
+        self.assertEqual(error_code("writer_props_read"), "INVALID_ARGUMENT")
+        out, _ = call("writer_props_read", "--stdin", stdin="")
+        self.assertEqual(out["row_count"], 0)
+        with tempfile.NamedTemporaryFile("wb", suffix=".properties") as handle:
+            handle.write(b"\xff\xfe\x00bad")
+            handle.flush()
+            self.assertEqual(error_code("writer_props_read", "--file", handle.name),
+                             "INVALID_ARGUMENT")
+
+    def test_unparsed_lines_are_not_echoed(self):
+        out, _ = self.rows("SET a=1;\nmy secret line\n", "--format", "sql-set")
+        self.assertNotIn("secret line", json.dumps(out))
+
+
+class WriterPropsFormatsTest(unittest.TestCase):
+
+    rows = WriterPropsTest.rows
+
+    def test_sql_statements_quoted_keys_and_credential_keys(self):
+        _, rows = self.rows("SET hoodie.a=1; SET fs.s3a.secret.key=X;\n"
+                            "SET `fs.s3a.access.key`=AbCdSecret;\n")
+        self.assertEqual([(r["key"], r["value"]) for r in rows], [
+            ("hoodie.a", "1"), ("fs.s3a.secret.key", "***"), ("fs.s3a.access.key", "***")])
+        _, rows = self.rows("schema.registry.basic.auth.user.info=alice:S3cretPw\n")
+        self.assertEqual(rows[0]["value"], "***")
+
+    def test_quoted_values_across_lines_and_conf_inside_properties(self):
+        _, rows = self.rows("spark-submit --conf 'spark.a=x\ny' --conf spark.b=2\n")
+        self.assertEqual([(r["key"], r["value"]) for r in rows],
+                         [("spark.a", "x\ny"), ("spark.b", "2")])
+        _, rows = self.rows("hoodie.note=pass --conf or -c to spark\n")
+        self.assertEqual([(r["key"], r["source_format"]) for r in rows],
+                         [("hoodie.note", "properties")])
+        self.assertEqual(error_code("writer_props_read", "--stdin", "--format", "spark-submit",
+                                    stdin="spark-submit --conf 'a=1\n"), "INVALID_ARGUMENT")
+        out, rows = self.rows("#!/bin/bash\n# Don't change the bucket\nspark-submit \\\n"
+                              "  --conf fs.s3a.secret.key=X --conf hoodie.table.name=t app.jar\n")
+        self.assertEqual([(r["key"], r["value"], r["line"]) for r in rows],
+                         [("fs.s3a.secret.key", "***", 4), ("hoodie.table.name", "t", 4)])
+        out, rows = self.rows("# don't touch\nspark.x=-Dx --conf y\nfs.s3a.secret.key=S\n")
+        self.assertEqual([(r["key"], r["value"]) for r in rows],
+                         [("spark.x", "-Dx --conf y"), ("fs.s3a.secret.key", "***")])
+        _, rows = self.rows("spark-submit --conf \\\n  fs.s3a.secret.key=X \\\n"
+                            "  --conf a=x#y --conf=b=1#c\n--conf=c=2\n")
+        self.assertEqual([(r["key"], r["value"], r["line"]) for r in rows], [
+            ("fs.s3a.secret.key", "***", 1), ("a", "x#y", 3), ("b", "1#c", 3), ("c", "2", 4)])
+        wpr = importlib.import_module("writer_props_read")
+        for text, words in (('""\\\n#x --conf a=1', ["#x", "--conf", "a=1"]),
+                            ('--conf ""\\\n a=1', ["--conf", "", "a=1"]),
+                            ("spark-submit \\\r\n  --conf \\\r\n  a.b=1",
+                             ["spark-submit", "--conf", "a.b=1"]),
+                            ("a \\", ["a"])):
+            with self.subTest(text=text):
+                self.assertEqual([w for _, w in wpr._command_tokens(text)], words)
+        _, rows = self.rows("spark-submit --conf $'fs.s3a.secret.key=SEKRET' app.jar\n")
+        self.assertNotIn("SEKRET", json.dumps(rows))
+        started = time.monotonic()
+        self.rows("spark-submit --conf a='open " + "--conf k=v \\\n" * 20000)
+        self.rows("spark-submit --conf a=" + "x" * 1000000)
+        self.assertLess(time.monotonic() - started, 5)
+
+
+class EnvironmentCheckTest(unittest.TestCase):
+
+    def test_probe_and_cache(self):
+        with tempfile.TemporaryDirectory() as cache, mock.patch.dict(os.environ, {
+                "XDG_CACHE_HOME": cache, "SPARK_HOME": "", "SPARK_REMOTE": "sc://localhost:1",
+                "HIVE_METASTORE_URIS": "thrift://localhost:1"}):
+            os.environ.pop("SPARK_HOME")
+            out, code = call("environment_check")
+            rows = {r[0]: r for r in out["rows"]}
+            self.assertEqual(rows["spark_home"][1], "not_configured")
+            self.assertEqual(rows["spark_connect"][1], "unreachable")
+            self.assertEqual(rows["hive_metastore"][1], "unreachable")
+            self.assertNotIn("table_storage", rows)
+            cached, _ = call("environment_check")
+            self.assertIn("From the cache", cached["warnings"][0])
+            self.assertEqual(cached["rows"], out["rows"])
+            fresh, _ = call("environment_check", "--refresh")
+            self.assertNotIn("warnings", fresh)
+            self.assertEqual(oct(os.stat(Path(cache, "hudi-lakehouse-skills",
+                                              "environment.json")).st_mode & 0o777), "0o600")
+
+
 class FakeCatalog:
     """A catalog_client catalog over a dict of tables."""
 
@@ -150,6 +290,46 @@ class FakeCatalog:
 
     def close(self):
         pass
+
+
+class EnvironmentCheckSafetyTest(unittest.TestCase):
+
+    def test_metastore_credentials_are_not_shown_and_bad_caches_are_ignored(self):
+        env = importlib.import_module("environment_check")
+        with tempfile.TemporaryDirectory() as cache, mock.patch.dict(os.environ, {
+                "XDG_CACHE_HOME": cache,
+                "HIVE_METASTORE_URIS": "thrift://admin:SEKRET@127.0.0.1:1"}):
+            folder = Path(cache, "hudi-lakehouse-skills")
+            folder.mkdir()
+            for bad in ("[1, 2]", '{"key": "x", "checked_at": "soon"}', "{"):
+                (folder / "environment.json").write_text(bad)
+                out, code = call("environment_check")
+                self.assertEqual(code, 0, out)
+                self.assertNotIn("SEKRET", json.dumps(out))
+            self.assertNotIn("SEKRET", (folder / "environment.json").read_text())
+        self.assertIsNone(env.load_cache(Path("/nonexistent"), "k", 10))
+
+    def test_a_malformed_address_is_unreachable_and_keeps_the_other_rows(self):
+        for host in ("h:99999", "h:port", "[h:1", "a..b:1", "x" * 64 + ":1", "loc\udcff:1", ""):
+            with self.subTest(host=host), mock.patch.dict(os.environ, {
+                    "SPARK_REMOTE": "sc://" + host}):
+                out, code = call("environment_check", "--no-cache", "--metastore-uri",
+                                 "thrift://" + host)
+                self.assertEqual(code, 0, out)
+                status = {r[0]: r[1] for r in out["rows"]}
+                self.assertEqual((status["spark_connect"], status["hive_metastore"]),
+                                 ("unreachable", "unreachable"))
+                self.assertIn("python", status)
+
+    def test_aws_credentials_are_found_without_being_resolved(self):
+        env = importlib.import_module("environment_check")
+        session = mock.Mock(profile_name="p")
+        session._session.full_config = {"profiles": {"p": {"credential_process": "run-me"}}}
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(env.aws_credential_source(session), "profile p")
+            session._session.full_config = {"profiles": {}}
+            self.assertIsNone(env.aws_credential_source(session))
+        session.get_credentials.assert_not_called()
 
 
 def registration(name, location, columns, keys=(), synced="002", input_format=None):

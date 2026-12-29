@@ -36,7 +36,9 @@ Every tool prints one JSON object (see the [README](../README.md)). In all of th
 | Tool | Called by | Answers |
 |---|---|---|
 | `table_detect.py` | `table-format-detection`, `source-table-assessment` | Which format, which version, is it supported |
+| `environment_check.py` | `environment-check` | What this session can reach |
 | `table_desc.py` | `table-config`, `engine-compatibility-analysis`, `feature-recommendation`, `design-review` | The table's stored configuration |
+| `writer_props_read.py` | `writer-properties`, `concurrency-check`, `concurrency-debugger`, `storage-cost-analysis`, `config-review` | What a writer was configured with |
 | `schema_show.py` | `schema-summary`, `schema-evolution-debugger` | The current schema |
 | `catalog_lookup.py` | `catalog-info`, `catalog-sync-debugger`, `catalog-design`, `source-table-assessment`, `migration-validation` | What each catalog has registered |
 | `sync_validate.py` | `catalog-sync-debugger` | Where the catalog and storage disagree |
@@ -64,6 +66,29 @@ SQL procedure. `table_desc.py` still works. For `iceberg`, `supported` is null: 
 Iceberg tools, which read the format version. `TABLE_NOT_FOUND` means neither format is at the
 path. Never infer the format from a name.
 
+## environment_check.py
+
+**When.** Once per session, and before an operation that may need Spark or a catalog.
+
+```sh
+uv run "$HUDI/environment_check.py" [--path "$path"] [--metastore-uri thrift://host:9083] [--refresh]
+```
+
+**Returns** one row per component: `component`, `status` (`available`, `missing`,
+`unreachable`, `not_configured`, `error`), `version`, `detail`. Components: `python`, `hudi`,
+`pyarrow`, `pyiceberg`, `hive-metastore-client`, `boto3`, `java`, `jcmd`, `jstack`, `jmap`,
+`spark_home`, `spark_launchers`, `spark_connect`, `spark_master`, `hudi_spark_extension`,
+`hive_metastore`, `glue`, and with `--path`, `table_storage`.
+
+**Reading it.** The result is cached for 12 hours per user and configuration; a warning says
+when it came from the cache. Pass `--refresh` after the user changes the environment. A
+detected Spark is one of the options of the Spark choice; this tool does not choose. `glue`
+`available` means a credential source and a region are configured. The credentials are not
+resolved (no credential process runs) and an instance or container role is not probed, so
+`not_configured` on such a host leaves Glue unknown: `catalog_lookup.py` is what checks that
+Glue answers.
+The cache is refreshed by itself when the Spark, Hive or AWS configuration files change.
+
 ## table_desc.py
 
 **When.** For persisted table identity, keys and write semantics. Port of hudi-cli `desc`.
@@ -86,6 +111,29 @@ unpartitioned table). A null `value` means the table does not record it: never f
 default. On table version 6 `merge_mode` is null with a gap: Java derives it from the payload
 class and ordering fields, and the tools do not. A warning says when the table version is not
 read by `hudi-rs`; the properties are still right.
+
+## writer_props_read.py
+
+**When.** The user pastes or points to a writer's settings. Never ask for credentials or for
+the table's stored configuration (use `table_desc.py`).
+
+```sh
+uv run "$HUDI/writer_props_read.py" --file "$file"
+uv run "$HUDI/writer_props_read.py" --stdin < pasted.txt
+```
+
+Pasted text goes on standard input, never as an argument. `--format` (`properties`,
+`spark-submit`, `sql-set`, `flink-with`, `json`) overrides the detection.
+
+**Returns** `key`, `value`, `scope` (`hudi`, `spark`, `hadoop`, `flink`, `other`),
+`source_format`, `line`, `effective`, `redacted`: one row per entry, in input order.
+
+**Reading it.** Use rows with `effective: true`; when a key is set twice, a warning names the
+lines and the last one wins, as in Spark and in Java properties. `redacted: true` means the
+value was changed before it was shown: all of it is `***` when the key names a secret or a
+credential (such as `basic.auth.user.info`), or a credential inside it was replaced by `***`
+(as in `https://***@host`). A warning lists lines that were not understood,
+without their text. These are what the writer was given, not what it ran with.
 
 ## schema_show.py
 
