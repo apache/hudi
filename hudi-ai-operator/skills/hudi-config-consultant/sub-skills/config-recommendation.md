@@ -37,6 +37,10 @@ python3 "$skill_dir/scripts/config_lookup.py" --catalog "$catalog" --engine "$en
 - Load `designing/by-workload` for a workload trade-off, `writing/writers` for how the
   target writer applies settings, or the relevant feature topic such as
   `table-services/compaction` or `table-services/cleaning`.
+- Verify which key controls the requested operation. For a new Spark table's
+  base file format, compare `hoodie.table.base.file.format` with `hoodie.base.file.format`.
+  `HoodieSparkSqlWriter` persists the table setting. `CommonClientUtils.getBaseFileFormat`
+  uses the writer override only when `hoodie.table.multiple.base.file.formats.enable=true`.
 - Check each proposed value against any listed `validValues`. Verify units and behavior
   using `documentation`, `effectiveDefault` and release information. Resolve differences
   in meaning, such as counting commits since a request versus a completed compaction.

@@ -104,12 +104,23 @@ class TestConfigSubskills(unittest.TestCase):
                     self.assertEqual([row["requestedKey"] for row in pair["rows"]], [first, second])
                     self.assertEqual(pair["rows"][0], single)
 
-    def test_recommendation_distinguishes_allowed_values_from_enum_documentation(self):
-        base, = self.invoke("config-recommendation", "--key", key="hoodie.base.file.format")["rows"]
-        self.assertIn("ORC", base["validValues"])
-        self.assertIn("HOODIE_LOG", [item["value"] for item in base["enumDocumentation"]["values"]])
-        self.assertNotIn("HOODIE_LOG", base["validValues"])
+    def test_spark_base_file_format_recommendation(self):
+        table, writer = self.invoke("config-recommendation", "--compare", engine="spark",
+                                    first="hoodie.table.base.file.format", second="hoodie.base.file.format")["rows"]
+        self.assertIn(table["effectiveDefault"]["value"], ("HoodieFileFormat.PARQUET", "PARQUET"))
+        self.assertIn("HoodieSparkSqlWriter", [site["class"] for site in table["readSites"]])
+        self.assertIn("ORC", writer["validValues"])
+        self.assertIn("HOODIE_LOG", [item["value"] for item in writer["enumDocumentation"]["values"]])
+        self.assertNotIn("HOODIE_LOG", writer["validValues"])
 
+        gate, = self.invoke("config-recommendation", "--key", engine="spark",
+                            key="hoodie.table.multiple.base.file.formats.enable")["rows"]
+        self.assertEqual(gate["effectiveDefault"]["value"], "false")
+        for row in (writer, gate):
+            self.assertIn(("CommonClientUtils", "getBaseFileFormat"),
+                          [(site["class"], site["method"]) for site in row["readSites"]])
+
+    def test_unresolved_allowed_values_keep_enum_evidence(self):
         key = "hoodie.example"
         catalog = self.catalog([{"key": key, "validValues": ["Example.values()"],
                                  "enumDocumentation": {"values": [{"value": "A"}]}}])
