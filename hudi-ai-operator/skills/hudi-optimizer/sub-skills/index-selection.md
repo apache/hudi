@@ -24,7 +24,8 @@ Use to choose the index a writer uses to find existing records. Follow the
 ## New table
 
 Needs `updatePattern`, `volumeBytes`, the record key, the partitioning, and whether a record's
-partition value can change. Ask for the **number of records** expected in two to three years.
+partition value can change. Ask roughly how many records, or how much data, the table will hold in
+two to three years. A rough answer is enough. If the user does not know, estimate it as shown below.
 
 ### Choose
 
@@ -52,8 +53,18 @@ Take the first row that fits:
 ### Size a record-level index
 
 The number of index file groups is fixed when the index is first built. Built on a nearly empty
-table, it stays too small until it is dropped and rebuilt. Size it for the projected records. Set
-`$records` to the total for a global index, or to the records in one large partition otherwise.
+table, it stays too small until it is dropped and rebuilt. Size it for the records expected in two to
+three years. Take the first row the user can answer:
+
+| Known | Records to plan for |
+| --- | --- |
+| Expected record count | That count |
+| Expected table size | Size divided by the average stored size of a record |
+| Records today and **new** records per day | Today's count plus 1,000 days of new records. Updates do not count |
+| Only today's record count or table size | Twice today's records. This is a weak estimate |
+
+Show the calculation and record an estimate as an assumption. Set `$records` to the total for a
+global index, or to the records in one large partition otherwise.
 
 ```sh
 python3 "$optimizer_dir/scripts/index_sizing.py" --records "$records" --growth-factor 1 --group-bytes 536870912 --max-groups 10000
@@ -73,8 +84,15 @@ estimate its own:
 
 If `bound` is `maximum`, the index would need more groups than allowed. Leave it open for review.
 
-If nobody can project the records, load the first data without the index and build it afterwards.
-See `table-services/indexing`.
+If none of these is known, load the first data without the index, then size it from the real count
+and build it. See `table-services/indexing`.
+
+### Check the size regularly
+
+Always recommend this, above all when the count is an estimate. Run `index-check` from the health
+check every month, and after a large backfill. It compares the file groups with the current size
+of the index. If they are too few, the index must be dropped and rebuilt with a higher count, so
+plan that before writes slow down.
 
 ## Return
 
@@ -94,4 +112,5 @@ If the partition value can change, say what should happen to the old copy. The g
 index keeps a record in its **old** partition unless
 `hoodie.record.index.update.partition.path` is `true`.
 
-Add to `revisit` the record count at which the index should be sized again.
+For a record-level index, add to `revisit` the record count it was sized for, and to `operations`
+the regular `index-check`.

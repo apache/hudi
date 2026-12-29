@@ -44,7 +44,9 @@ python3 -B -m unittest discover -s hudi-ai-operator/tests/skills/hudi-optimizer 
 | index-selection | Append-only table | Leaves the index out |
 | index-selection | 1 billion orders, partitioned by a status that changes | Global record-level index, 89 file groups for minimum and maximum. Asks what happens to the old copy |
 | index-selection | 20 million records, stable date partitions | `SIMPLE`. Says a record-level index can be added later |
-| index-selection | Record count unknown, large table | Loads the first data without the index and builds it afterwards |
+| index-selection | Future size unknown. 200 million records today, 1 million new ones per day | Plans for about 1.2 billion records, marks it as an estimate and recommends a regular `index-check` |
+| index-selection | 4 TB expected in three years, about 1 KB stored per record | Plans for about 4 billion records and shows the calculation |
+| index-selection | Large table, and no size, count or growth is known | Loads the first data without the index, then sizes it from the real count |
 | index-selection | The user asks for `BUCKET`, orders grow every day | Advises against it, because the bucket count is fixed |
 | table-service-tuning | 2 TB merge-on-read, Hudi Streamer, commits every 10 minutes, 3-day lookback | Compaction stays in the job, `hoodie.compaction.target.io` raised, 72 hours retained, about 432 commits |
 | table-service-tuning | Commits every minute, 7-day lookback | About 10,080 commits is far above 500. Offers a shorter lookback or a longer interval |
