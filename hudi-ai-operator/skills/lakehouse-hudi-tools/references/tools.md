@@ -16,7 +16,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 -->
 
-# Foundation and table information tools
+# Foundation, table information and timeline tools
 
 How a sub-skill calls each tool and reads what it returns. `$HUDI` is this skill's `scripts`
 directory. Run a tool with `uv run "$HUDI/<tool>.py" ...` (which installs its pinned
@@ -42,6 +42,11 @@ Every tool prints one JSON object (see the [README](../README.md)). In all of th
 | `schema_show.py` | `schema-summary`, `schema-evolution-debugger` | The current schema |
 | `catalog_lookup.py` | `catalog-info`, `catalog-sync-debugger`, `catalog-design`, `source-table-assessment`, `migration-validation` | What each catalog has registered |
 | `sync_validate.py` | `catalog-sync-debugger` | Where the catalog and storage disagree |
+| `commits_show.py` | `write-activity` | What each completed commit wrote |
+
+The tools from `commits_show.py` on read the timeline through `hudi-rs` calls that no release has
+yet. With `hudi-rs` 0.7.0 they return `CAPABILITY_NOT_AVAILABLE`: offer the Spark SQL procedure
+that each entry names.
 
 ## table_detect.py
 
@@ -206,3 +211,28 @@ default. Names are compared ignoring case, as the catalogs store them in lower c
 `TABLE_NOT_FOUND` means the catalogs answered and none has a registration of the table. Storage partitions are read from the latest file slices, which lists the table:
 expect it to take longer on a table with many partitions. Hand the mismatches to
 `catalog-sync-debugger`; never sync or repair from this tool.
+
+## commits_show.py
+
+**When.** For recent write activity, or for the commits that two copies of a table do not share.
+Port of hudi-cli `commits show`, `commits showarchived` and `commits compare`; the procedures are
+`show_commits` and `show_archived_commits`.
+
+```sh
+uv run "$HUDI/commits_show.py" --path "$path" [--limit N] [--start T] [--end T] [--action deltacommit]
+uv run "$HUDI/commits_show.py" --path "$path" --include-archived|--archived-only
+uv run "$HUDI/commits_show.py" --path "$path" --compare-path "$other"
+```
+
+**Returns** one row per completed commit, delta commit or replace commit, newest first:
+`instant`, `completion_time`, `action`, `timeline` (`active` or `archived`), `operation_type`,
+`total_bytes_written`, `total_files_added`, `total_files_updated`, `total_partitions_written`,
+`total_records_written`, `total_inserts`, `total_update_records_written`, `total_deletes`,
+`total_errors`. `--compare-path` returns `instant`, `action`, `in_this_table`, `in_other_table`
+for the commits that only one of the two tables has.
+
+**Reading it.** A completed compaction is a `commit` and a completed clustering a
+`replacecommit`. Instant times are in the table's timeline timezone; `--start` and `--end` are
+both included. Null totals mean that the commit's metadata could not be read, with a warning; an
+empty metadata file counts as zero, also with a warning. On table version 6 `completion_time` is
+null with a gap. No row in a comparison means the two tables have the same commits.

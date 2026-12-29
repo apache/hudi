@@ -160,3 +160,17 @@ if __name__ == "__main__":
   become the fixed error codes.
 - A tool that picks its back end at run time passes `engine=` to `result()` or `ToolError`.
 - Test every output with `output_contract.assert_contract(out, exit_code)`.
+
+## Timeline and commit tools
+
+| Tool | Returns | Replaces |
+|---|---|---|
+| `commits_show.py` | Totals of each completed commit; `--compare-path` lists the commits only one of two tables has | `commits show`, `commits showarchived`, `commits compare`; `show_commits`, `show_archived_commits` |
+
+`timeline_support.py` is the module they share. The listings take `--start`/`--end` (both
+included), `--include-archived` (its completed entries) and `--limit`, and list newest first. Tests:
+`tests/skills/lakehouse-hudi-tools/test_timeline_tools.py`.
+
+The timeline tools use hudi-rs calls that no hudi-rs release has yet (apache/hudi-rs#1411,
+apache/hudi-rs#1412, apache/hudi-rs#1413, apache/hudi-rs#1403). With hudi-rs 0.7.0 they return
+`CAPABILITY_NOT_AVAILABLE`, so CI runs their unit tests with hudi-rs replaced by a fake.
