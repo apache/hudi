@@ -171,6 +171,7 @@ if __name__ == "__main__":
 | `commit_showfiles.py` | One row per file a commit wrote | `commit showfiles`; `show_commit_files` |
 | `commit_write_stats.py` | The totals of one commit, with average record size and writer time | `commit show_write_stats`; `show_commit_write_stats` |
 | `write_amplification.py` | Records written over records updated, per commit and in total | `stats wa`; `stats_wa` |
+| `timeline_copy.py` | Copies `.hoodie`, without data or write markers (`.hoodie/.temp`), to a local folder; `--export-json` writes each instant's contents | `export instants`; `export_instants` |
 
 `timeline_support.py` is the module they share. The listings take `--start`/`--end` (both
 included), `--include-archived` (its completed entries) and `--limit`, and list newest first. Tests:
@@ -180,5 +181,6 @@ and 9, compared with the Spark SQL procedures; `build_timeline_fixtures.py` buil
 
 The timeline tools use hudi-rs calls that no hudi-rs release has yet (apache/hudi-rs#1411,
 apache/hudi-rs#1412, apache/hudi-rs#1413, apache/hudi-rs#1403). With hudi-rs 0.7.0 they return
-`CAPABILITY_NOT_AVAILABLE`, so CI runs their unit tests only; the Spark comparison runs against a
-hudi-rs build that has those calls, and joins the CI integration job once a release has them.
+`CAPABILITY_NOT_AVAILABLE` (`timeline_copy.py` only for `--export-json`), so CI runs their unit
+tests only; the Spark comparison runs against a hudi-rs build that has those calls, and joins the
+CI integration job once a release has them.

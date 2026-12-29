@@ -48,6 +48,7 @@ Every tool prints one JSON object (see the [README](../README.md)). In all of th
 | `commit_write_stats.py` | `commit-detail` | The totals of one commit |
 | `write_amplification.py` | `write-activity`, `write-performance-analysis`, `layout-tuning` | How much is rewritten per updated record |
 | `timeline_inspect.py` | `write-activity`, `table-service-activity`, `pending-actions`, `metadata-table-activity` and others | What is on the timeline, and what one instant holds |
+| `timeline_copy.py` | `evidence-collection` | A local copy of the timeline |
 
 The tools from `commits_show.py` on read the timeline through `hudi-rs` calls that no release has
 yet. With `hudi-rs` 0.7.0 they return `CAPABILITY_NOT_AVAILABLE`: offer the Spark SQL procedure
@@ -364,3 +365,32 @@ empty file and any other says why the metadata could not be read. `--file` finds
 the slices the latest snapshot retains: `INVALID_ARGUMENT` for one the cleaner removed, whose
 history `--file-group` still shows. `INSTANT_NOT_FOUND` means the timeline read has no such
 instant; `TABLE_NOT_FOUND` with `--metadata-table`, that the table has no metadata table.
+
+## timeline_copy.py
+
+**When.** To examine a timeline offline or attach it to a report. Port of hudi-cli
+`export instants`; the procedure is `export_instants`.
+
+```sh
+uv run "$HUDI/timeline_copy.py" --path "$path" --dest "$folder" [--include-metadata-table] [--max-bytes N]
+uv run "$HUDI/timeline_copy.py" --path "$path" --dest "$folder" --export-json [--action commit]
+```
+
+`--dest` is a local folder outside any table, new or empty. Remote storage is read through
+PyArrow, with the credentials it finds.
+
+**Returns** one row per file written: `relative_path`, `size_bytes`, `source` (`storage` for a file
+copied as it is, `hudi-rs` for the JSON of an instant). `--export-json` writes
+`instants/<instant>.<action>.<state>.json` for the active and archived timelines.
+
+**Reading it.** The copy holds `.hoodie` without the metadata table and without `.hoodie/.temp`,
+the markers of writes in progress; `--include-metadata-table` adds the metadata table's timeline.
+Point the other tools at `--dest` to read it. Warnings give the number of files and bytes, the
+links and special files left out, and a table that `hudi-rs` cannot open, which is copied as it
+is. `TABLE_NOT_READABLE` saying that the table changed means a writer removed a file during the
+copy: run it again. When it says that a file cannot be copied, follow the remedy it gives.
+Instants added after the copy began can be missing from it. `TABLE_NOT_READABLE` also refuses a `.hoodie` that is a link, and `--export-json`
+when `.hoodie` holds links. `INVALID_ARGUMENT` covers a `--dest` in use and a timeline larger than
+`--max-bytes` (1 GiB by default). A failed copy keeps nothing. Without `--export-json` the copy
+works with `hudi-rs` 0.7.0 too. The files can hold paths, schemas and user names: say so before
+the user shares them.

@@ -142,7 +142,9 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - name: Install
-        run: pip install 'jsonschema>=4.18,<5' 'ruff==0.8.6' 'hudi==0.7.0' 'hive-metastore-client==1.0.9'
+        run: >-
+          pip install 'jsonschema>=4.18,<5' 'ruff==0.8.6' 'hudi==0.7.0'
+          'hive-metastore-client==1.0.9' 'pyarrow>=14'
       - name: Check tool headers and shared helper copies
         run: python hudi-ai-operator/tests/skills/contract/check_tool_headers.py
       - name: Lint
@@ -190,7 +192,7 @@ jobs:
       - name: Install
         run: >-
           pip install 'jsonschema>=4.18,<5' 'hudi==0.7.0'
-          'hive-metastore-client==1.0.9' 'boto3'
+          'hive-metastore-client==1.0.9' 'boto3' 'pyarrow>=14'
       - name: Write the fixtures with Spark and sync them to a local Hive metastore
         run: python hudi-ai-operator/tests/skills/lakehouse-hudi-tools/integration/build_fixtures.py
       - name: Compare the tools with Spark and the metastore

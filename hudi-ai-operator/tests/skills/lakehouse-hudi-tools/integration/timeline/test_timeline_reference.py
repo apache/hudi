@@ -23,9 +23,11 @@ the matching procedure returned on the same table. Every tool output is checked 
 contract as it is read. Expected differences are stated where they are allowed.
 """
 
+import tempfile
 import unittest
 from collections import Counter
 from decimal import Decimal
+from pathlib import Path
 
 import timeline_harness as h
 
@@ -226,6 +228,24 @@ class ReferenceTest(unittest.TestCase):
                 found = h.records(h.ok("timeline_inspect.py", "--path", table, "--file", path))
                 self.assertEqual([(r["file_id"], r["partition"]) for r in found],
                                  [(ref["file_id"], ref["partition_path"])])
+
+    def test_timeline_copy_reads_the_same(self):
+        for table in h.tables():
+            with self.subTest(table.name):
+                with tempfile.TemporaryDirectory() as tmp:
+                    dest = Path(tmp) / "copy"
+                    out = h.ok("timeline_copy.py", "--path", table, "--dest", dest,
+                               "--include-metadata-table", "--export-json")
+                    # nothing outside .hoodie, and none of the metadata table's index data
+                    copied = [r[0] for r in out["rows"] if r[2] == "storage"]
+                    self.assertTrue(all(p.startswith(".hoodie/") for p in copied))
+                    self.assertFalse([p for p in copied if p.startswith(".hoodie/metadata/")
+                                      and not p.startswith(".hoodie/metadata/.hoodie/")])
+                    for args in (["commits_show.py", "--include-archived"],
+                                 ["timeline_inspect.py"],
+                                 ["timeline_inspect.py", "--metadata-table"]):
+                        self.assertEqual(h.ok(args[0], "--path", dest, *args[1:])["rows"],
+                                         h.ok(args[0], "--path", table, *args[1:])["rows"], args)
 
     def test_errors_on_real_tables(self):
         table = h.tables()[0]

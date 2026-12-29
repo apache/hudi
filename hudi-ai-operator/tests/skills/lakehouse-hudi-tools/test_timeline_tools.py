@@ -28,6 +28,7 @@ import importlib
 import io
 import json
 import os
+import shutil
 import sys
 import tempfile
 import time
@@ -386,7 +387,7 @@ class ErrorKindsTest(ToolCase):
              ("write_amplification", []), ("timeline_inspect", [])]
 
     def test_table_not_found(self):
-        for name, extra in self.TOOLS:
+        for name, extra in self.TOOLS + [("timeline_copy", ["--dest", "/nonexistent/x"])]:
             with self.subTest(name):
                 self.error(name, "TABLE_NOT_FOUND", "--path", "/t/missing", *extra)
 
@@ -796,9 +797,391 @@ class TimelineInspectTest(ToolCase):
                 self.error("timeline_inspect", "INVALID_ARGUMENT", "--path", "/t/cow", *argv)
 
 
+class TimelineCopyTest(ToolCase):
+
+    def setUp(self):
+        super().setUp()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.table = self.root / "table"
+        files = {".hoodie/hoodie.properties": "hoodie.table.version=8\n",
+                 ".hoodie/timeline/%s_%s.commit" % (T1, T1): "{}",
+                 ".hoodie/timeline/history/manifest_1": "m",
+                 ".hoodie/metadata/files/files-0000_0-1-1_x.hfile": "index data",
+                 ".hoodie/metadata/.hoodie/hoodie.properties": "hoodie.table.version=8\n",
+                 "p=a/f1_0-1-2_%s.parquet" % T1: "table data"}
+        for relative, text in files.items():
+            target = self.table / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text)
+        spec = sample_table(8)
+        self.tables[str(self.table)] = spec
+        self.tables[str(self.table / ".hoodie" / "metadata")] = FakeSpec(version=8)
+
+    def test_copies_the_timeline_without_data(self):
+        dest = self.root / "copy"
+        out = self.ok("timeline_copy", "--path", str(self.table), "--dest", str(dest))
+        self.assertEqual([r[0] for r in out["rows"]],
+                         [".hoodie/hoodie.properties", ".hoodie/timeline/%s_%s.commit" % (T1, T1),
+                          ".hoodie/timeline/history/manifest_1"])
+        self.assertEqual((dest / ".hoodie/hoodie.properties").read_text(),
+                         "hoodie.table.version=8\n")
+        self.assertFalse((dest / "p=a").exists())
+        self.assertFalse((dest / ".hoodie/metadata").exists())
+
+    def test_metadata_table_timeline_and_json(self):
+        dest = self.root / "copy"
+        out = self.ok("timeline_copy", "--path", str(self.table), "--dest", str(dest),
+                      "--include-metadata-table", "--export-json", "--action", "commit")
+        paths = [r[0] for r in out["rows"]]
+        self.assertIn(".hoodie/metadata/.hoodie/hoodie.properties", paths)
+        self.assertNotIn(".hoodie/metadata/files/files-0000_0-1-1_x.hfile", paths)
+        exported = sorted(p for p in paths if p.startswith("instants/"))
+        self.assertEqual(exported, sorted(
+            "instants/%s.commit.%s.json" % (t, s)
+            for t, s in [(T1, "completed"), (T2, "completed"), (T6, "inflight"),
+                         (A1, "requested"), (A1, "inflight"), (A1, "completed"),
+                         (A2, "completed")]))
+        body = json.loads((dest / ("instants/%s.commit.completed.json" % T1)).read_text())
+        self.assertEqual((body["timeline"], body["metadata"]["operationType"]),
+                         ("active", "UPSERT"))
+
+    def test_refusals(self):
+        busy = self.root / "busy"
+        busy.mkdir()
+        (busy / "x").write_text("x")
+        self.error("timeline_copy", "INVALID_ARGUMENT", "--path", str(self.table), "--dest",
+                   str(busy))
+        self.error("timeline_copy", "INVALID_ARGUMENT", "--path", str(self.table), "--dest",
+                   str(self.table / "inside"))
+        self.error("timeline_copy", "INVALID_ARGUMENT", "--path", str(self.table), "--dest",
+                   str(self.root / "c"), "--max-bytes", "3")
+        self.error("timeline_copy", "INVALID_ARGUMENT", "--path", str(self.table), "--dest",
+                   "s3://bucket/copy")
+        self.error("timeline_copy", "INVALID_ARGUMENT", "--path", str(self.table), "--dest", "")
+        self.error("timeline_copy", "INVALID_ARGUMENT", "--path", str(self.table), "--dest",
+                   "file:" + str(self.root / "c"))
+        self.assertFalse((self.root / "c").exists())
+        blocker = self.root / "file"
+        blocker.write_text("x")
+        self.error("timeline_copy", "INVALID_ARGUMENT", "--path", str(self.table), "--dest",
+                   str(blocker / "sub"))
+
+    def test_a_file_uri_cannot_copy_into_the_table(self):
+        uri = "file://" + str(self.table)
+        self.tables[uri] = self.tables[str(self.table)]
+        err = self.error("timeline_copy", "INVALID_ARGUMENT", "--path", uri, "--dest",
+                         str(self.table / ".hoodie" / "inside"))
+        self.assertIn("inside the table", err["message"])
+        self.assertFalse((self.table / ".hoodie" / "inside").exists())
+
+    def test_dest_inside_the_table_in_other_case(self):
+        probe = self.root / "CaseProbe"
+        probe.mkdir()
+        if not (self.root / "caseprobe").exists():
+            self.skipTest("the file system here is case-sensitive")
+        for dest in (str(self.table).upper() + "/inside",
+                     str(self.table) + "/.HOODIE/x"):
+            with self.subTest(dest):
+                self.error("timeline_copy", "INVALID_ARGUMENT", "--path", str(self.table),
+                           "--dest", dest)
+        self.assertFalse((self.table / "inside").exists())
+        self.assertFalse((self.table / ".hoodie" / "x").exists())
+
+    def test_export_counts_against_max_bytes(self):
+        dest = self.root / "copy"
+        err = self.error("timeline_copy", "INVALID_ARGUMENT", "--path", str(self.table), "--dest",
+                         str(dest), "--export-json", "--max-bytes", "60")
+        self.assertIn("exported", err["message"])
+        self.assertFalse(dest.exists())
+
+    def test_export_reports_archive_gap(self):
+        out = self.ok("timeline_copy", "--path", str(self.table), "--dest",
+                      str(self.root / "copy"), "--export-json")
+        self.assertTrue(any("archived timeline" in g["capability"] for g in out["gaps"]))
+
+    def test_links_are_not_followed(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "secret.txt").write_text("s")
+        os.symlink(str(self.table), str(self.table / ".hoodie" / "up"))
+        os.symlink(str(outside), str(self.table / ".hoodie" / "linkdir"))
+        os.symlink(str(outside / "secret.txt"), str(self.table / ".hoodie" / "secret"))
+        os.symlink(str(self.root / "gone"), str(self.table / ".hoodie" / "dangling"))
+        dest = self.root / "copy"
+        out = self.ok("timeline_copy", "--path", str(self.table), "--dest", str(dest))
+        self.assertEqual([r[0] for r in out["rows"]],
+                         [".hoodie/hoodie.properties", ".hoodie/timeline/%s_%s.commit" % (T1, T1),
+                          ".hoodie/timeline/history/manifest_1"])
+        self.assertTrue(any("links" in w for w in out["warnings"]))
+
+    def test_keys_that_leave_the_folder_are_skipped(self):
+        import timeline_copy as tc
+        self.assertIsNone(tc._safe_relative(".hoodie/../../evil.txt"))
+        self.assertIsNone(tc._safe_relative("/abs"))
+        self.assertEqual(tc._safe_relative(".hoodie/a/b"), ".hoodie/a/b")
+        self.assertFalse((self.root / "c").exists())
+        self.error("timeline_copy", "INVALID_ARGUMENT", "--path", str(self.table), "--dest",
+                   str(self.root / "c"), "--action", "commit")
+        self.error("timeline_copy", "INVALID_ARGUMENT", "--path", str(self.table))
+
+    def test_an_unreadable_instant_is_exported_with_a_warning(self):
+        dest = self.root / "copy"
+        spec = self.tables[str(self.table)]
+        spec.contents[(T1, "commit", "")] = HudiCoreError("boom")
+        spec.contents[(T2, "commit", "")] = '{"extraMetadata": {"x": NaN}}'
+        out = self.ok("timeline_copy", "--path", str(self.table), "--dest", str(dest),
+                      "--export-json")
+        self.assertTrue(any(T1 in w and "HudiCoreError" in w for w in out["warnings"]))
+        body = json.loads((dest / ("instants/%s.commit.completed.json" % T1)).read_text())
+        self.assertIsNone(body["metadata"])
+        text = (dest / ("instants/%s.commit.completed.json" % T2)).read_text()
+        self.assertIn("NaN", text)
+
+    def test_a_failed_copy_leaves_nothing(self):
+        dest = self.root / "copy"
+        with mock.patch("json.dump", side_effect=OSError("disk full")):
+            self.error("timeline_copy", "INVALID_ARGUMENT", "--path", str(self.table),
+                       "--dest", str(dest), "--export-json")
+        self.assertFalse(dest.exists())
+        dest.mkdir()
+        with mock.patch("json.dump", side_effect=OSError("disk full")):
+            self.error("timeline_copy", "INVALID_ARGUMENT", "--path", str(self.table),
+                       "--dest", str(dest), "--export-json")
+        self.assertEqual(os.listdir(dest), [])
+
+    def test_export_is_refused_when_hoodie_holds_links(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "secret.txt").write_text("s")
+        os.symlink(str(outside / "secret.txt"),
+                   str(self.table / ".hoodie" / ("%s.commit.requested" % T6)))
+        dest = self.root / "copy"
+        err = self.error("timeline_copy", "TABLE_NOT_READABLE", "--path", str(self.table),
+                         "--dest", str(dest), "--export-json")
+        self.assertIn("links", err["message"])
+        self.assertFalse(dest.exists())
+        self.ok("timeline_copy", "--path", str(self.table), "--dest", str(dest))
+
+    def test_a_table_hudi_rs_cannot_open_is_still_copied(self):
+        with mock.patch.object(ts, "open_table", side_effect=lt.ToolError(
+                "UNSUPPORTED_TABLE_VERSION", "version 5", "use Spark")):
+            out = self.ok("timeline_copy", "--path", str(self.table), "--dest",
+                          str(self.root / "copy"))
+            self.assertNotIn("table", out)
+            self.assertTrue(any("cannot open" in w for w in out["warnings"]))
+            self.error("timeline_copy", "UNSUPPORTED_TABLE_VERSION", "--path", str(self.table),
+                       "--dest", str(self.root / "copy2"), "--export-json")
+        with mock.patch.object(ts, "open_table", side_effect=lt.ToolError(
+                "TABLE_NOT_FOUND", "none", "check")):
+            # such as a table left with only hoodie.properties.backup after a crash
+            out = self.ok("timeline_copy", "--path", str(self.table), "--dest",
+                          str(self.root / "copy3"))
+            self.assertTrue(any("TABLE_NOT_FOUND" in w for w in out["warnings"]))
+        self.error("timeline_copy", "TABLE_NOT_FOUND", "--path", str(self.root), "--dest",
+                   str(self.root.parent / (self.root.name + "-copy4")))
+
+    def test_a_damaged_metadata_table_keeps_the_data_table(self):
+        with mock.patch.object(ts, "open_metadata_table", side_effect=lt.ToolError(
+                "UNSUPPORTED_TABLE_VERSION", "version 99", "use Spark")):
+            out = self.ok("timeline_copy", "--path", str(self.table), "--dest",
+                          str(self.root / "copy"), "--include-metadata-table")
+        self.assertEqual(out["table"]["name"], "sample")
+        self.assertTrue(any("metadata table" in w for w in out["warnings"]))
+
+    def test_a_linked_properties_file_is_not_read(self):
+        props = self.table / ".hoodie" / "hoodie.properties"
+        outside = self.root / "outside.properties"
+        props.rename(outside)
+        os.symlink(str(outside), str(props))
+        with mock.patch.object(ts, "open_table") as opened:
+            out = self.ok("timeline_copy", "--path", str(self.table), "--dest",
+                          str(self.root / "copy"))
+        opened.assert_not_called()
+        self.assertNotIn("table", out)
+        self.assertNotIn(".hoodie/hoodie.properties", [r[0] for r in out["rows"]])
+
+    def test_a_pipe_under_hoodie_is_never_read(self):
+        props = self.table / ".hoodie" / "hoodie.properties"
+        props.unlink()
+        os.mkfifo(str(props))
+        with mock.patch.object(ts, "open_table") as opened:
+            out = self.ok("timeline_copy", "--path", str(self.table), "--dest",
+                          str(self.root / "copy"))
+            self.error("timeline_copy", "TABLE_NOT_READABLE", "--path", str(self.table),
+                       "--dest", str(self.root / "copy2"), "--export-json")
+        opened.assert_not_called()
+        self.assertTrue(any("not opened" in w for w in out["warnings"]))
+
+    def test_metadata_table_presence_comes_from_the_files(self):
+        shutil.rmtree(str(self.table / ".hoodie" / "metadata" / ".hoodie"))
+        self.error("timeline_copy", "TABLE_NOT_FOUND", "--path", str(self.table), "--dest",
+                   str(self.root / "copy"), "--include-metadata-table")
+        (self.table / ".hoodie" / "metadata" / ".hoodie").mkdir()
+        (self.table / ".hoodie" / "metadata" / ".hoodie" / "hoodie.properties.backup") \
+            .write_text("hoodie.table.version=8\n")
+        with mock.patch.object(ts, "open_metadata_table", side_effect=lt.ToolError(
+                "TABLE_NOT_FOUND", "none", "check")):
+            out = self.ok("timeline_copy", "--path", str(self.table), "--dest",
+                          str(self.root / "copy"), "--include-metadata-table")
+        self.assertIn(".hoodie/metadata/.hoodie/hoodie.properties.backup",
+                      [r[0] for r in out["rows"]])
+
+    def remove_while_listing(self, folder, gone):
+        """Patches os.walk so that a writer removes ``gone`` once ``folder`` has been listed."""
+        real = os.walk
+
+        def walk(top, **kwargs):
+            for entry in real(top, **kwargs):
+                if entry[0] == os.path.realpath(folder):
+                    shutil.rmtree(gone) if gone.is_dir() else gone.unlink()
+                yield entry
+        return mock.patch("os.walk", walk)
+
+    def test_a_table_that_changes_during_the_listing(self):
+        meta = self.table / ".hoodie"
+        # the file first: the folder that holds it goes next
+        for folder, gone in ((meta / "timeline", meta / "timeline" / ("%s_%s.commit" % (T1, T1))),
+                             (meta, meta / "timeline")):
+            dest = self.root / ("copy-" + gone.name)
+            with self.subTest(gone.name), self.remove_while_listing(folder, gone):
+                err = self.error("timeline_copy", "TABLE_NOT_READABLE", "--path", str(self.table),
+                                 "--dest", str(dest))
+                self.assertIn("changed", err["message"])
+                self.assertIn("again", err["remedy"])
+                self.assertFalse(gone.exists())
+                self.assertFalse(dest.exists())
+
+    def test_write_markers_are_left_out(self):
+        import timeline_copy as tc
+        from pyarrow import fs as pafs
+        for base in (".hoodie", ".hoodie/metadata/.hoodie"):
+            marker = self.table / base / ".temp" / T6 / "MARKERS0"
+            marker.parent.mkdir(parents=True)
+            marker.write_text("m")
+        # a storage listing gives the same files as a local one
+        remote = tc.timeline_files(pafs.LocalFileSystem(), str(self.table), None, True)
+        self.assertEqual(remote, tc.timeline_files(pafs.LocalFileSystem(), str(self.table),
+                                                   str(self.table), True))
+        self.assertEqual(len(remote[0]), 4)
+        self.assertFalse([f for f, _ in remote[0] if ".temp" in f])
+        temp = self.table / ".hoodie" / ".temp"
+        with self.remove_while_listing(self.table / ".hoodie", temp):
+            self.ok("timeline_copy", "--path", str(self.table), "--dest", str(self.root / "copy"))
+        self.assertFalse(temp.exists())
+
+    def test_a_linked_hoodie_folder_is_refused(self):
+        (self.table / ".hoodie").rename(self.root / "elsewhere")
+        os.symlink(str(self.root / "elsewhere"), str(self.table / ".hoodie"))
+        err = self.error("timeline_copy", "TABLE_NOT_READABLE", "--path", str(self.table),
+                         "--dest", str(self.root / "copy"))
+        self.assertIn("is a link", err["message"])
+        self.assertFalse((self.root / "copy").exists())
+
+    def test_a_storage_listing_that_finds_nothing(self):
+        import timeline_copy as tc
+        from pyarrow import fs as pafs
+
+        def code(fs, root):
+            with self.assertRaises(lt.ToolError) as caught:
+                tc.timeline_files(fs, root, None, False)
+            return caught.exception.code
+        self.assertEqual(code(pafs.LocalFileSystem(), str(self.root / "none")), "TABLE_NOT_FOUND")
+
+        class Changing:
+            """A folder below .hoodie went away: the listing fails, .hoodie is still there."""
+            answer = pafs.FileInfo("bucket/t/.hoodie", pafs.FileType.Directory)
+
+            def get_file_info(self, what):
+                if isinstance(what, pafs.FileSelector):
+                    raise FileNotFoundError(what.base_dir)
+                if isinstance(self.answer, Exception):
+                    raise self.answer
+                return self.answer
+        fs = Changing()
+        self.assertEqual(code(fs, "bucket/t"), "TABLE_NOT_READABLE")
+        fs.answer = PermissionError("denied")
+        self.assertEqual(code(fs, "bucket/t"), "TABLE_NOT_READABLE")
+
+    def test_a_table_root_that_cannot_be_read(self):
+        parent = self.root / "closed"
+        (parent / "t" / ".hoodie").mkdir(parents=True)
+        os.chmod(str(parent), 0)
+        self.addCleanup(os.chmod, str(parent), 0o755)
+        import timeline_copy as tc
+        with self.assertRaises(lt.ToolError) as caught:
+            tc.check_local_table(str(parent / "t"), "t")
+        self.assertEqual(caught.exception.code, "TABLE_NOT_READABLE")
+
+    def test_a_path_that_is_not_utf8(self):
+        self.error("timeline_copy", "INVALID_ARGUMENT", "--path", "/t/p\udcff", "--dest",
+                   str(self.root / "copy"))
+
+    def test_dest_that_cannot_be_read(self):
+        locked = self.root / "locked"
+        locked.mkdir()
+        os.chmod(str(locked), 0)
+        self.addCleanup(os.chmod, str(locked), 0o755)
+        self.error("timeline_copy", "INVALID_ARGUMENT", "--path", str(self.table), "--dest",
+                   str(locked))
+
+    def test_a_failed_copy_removes_the_folders_it_made(self):
+        dest = self.root / "new" / "a" / "b"
+        with mock.patch("json.dump", side_effect=OSError("disk full")):
+            self.error("timeline_copy", "INVALID_ARGUMENT", "--path", str(self.table),
+                       "--dest", str(dest), "--export-json")
+        self.assertFalse((self.root / "new").exists())
+
+    def test_paths_that_differ_only_in_case(self):
+        import timeline_copy as tc
+        files = [(".hoodie/A", 1), (".hoodie/a", 1)]
+        with mock.patch.object(tc, "_ignores_case", return_value=True):
+            with self.assertRaises(lt.ToolError):
+                tc._check_case_collisions(files, str(self.root / "copy"))
+        with mock.patch.object(tc, "_ignores_case", return_value=False):
+            tc._check_case_collisions(files, str(self.root / "copy"))
+        clash = [(".hoodie/.aux/A", 1), (".hoodie/.aux/a/x", 1)]
+        with mock.patch.object(tc, "_ignores_case", return_value=True):
+            with self.assertRaises(lt.ToolError):
+                tc._check_case_collisions(clash, str(self.root / "copy"))
+        forms = [(".hoodie/.aux/\u00e9", 1), (".hoodie/.aux/e\u0301", 1)]
+        with mock.patch.object(tc, "_ignores_case", return_value=False):
+            with self.assertRaises(lt.ToolError):
+                tc._check_case_collisions(forms, str(self.root / "copy"))
+        self.assertTrue(tc._ignores_case(str(self.root)) in (True, False))
+
+    def test_special_files_and_metadata_table_folders(self):
+        os.mkfifo(str(self.table / ".hoodie" / "pipe"))
+        os.symlink("/etc", str(self.table / ".hoodie" / "metadata" / "files" / "etc"))
+        out = self.ok("timeline_copy", "--path", str(self.table), "--dest",
+                      str(self.root / "copy"))
+        self.assertFalse(any(w.startswith("Skipped") and "links" in w for w in out["warnings"]))
+        self.assertTrue(any("not regular files" in w for w in out["warnings"]))
+
+    def test_dest_inside_an_enclosing_table(self):
+        mdt = str(self.table / ".hoodie" / "metadata")
+        for dest in (self.table / ".hoodie" / "copy", self.table / "newdir"):
+            with self.subTest(str(dest)):
+                err = self.error("timeline_copy", "INVALID_ARGUMENT", "--path", mdt, "--dest",
+                                 str(dest))
+                self.assertIn("inside the table", err["message"])
+                self.assertFalse(dest.exists())
+
+    def test_linked_folders_are_not_listed(self):
+        unreadable = self.root / "unreadable"
+        (unreadable / "deep").mkdir(parents=True)
+        os.chmod(str(unreadable / "deep"), 0)
+        self.addCleanup(os.chmod, str(unreadable / "deep"), 0o755)
+        os.symlink(str(unreadable), str(self.table / ".hoodie" / "aux2"))
+        out = self.ok("timeline_copy", "--path", str(self.table), "--dest",
+                      str(self.root / "copy"))
+        self.assertTrue(any("links" in w for w in out["warnings"]))
+
+
 class HeaderTest(unittest.TestCase):
     NAMES = ["commits_show", "commit_showfiles", "commit_showpartitions", "commit_write_stats",
-             "write_amplification", "timeline_inspect"]
+             "write_amplification", "timeline_inspect", "timeline_copy"]
 
     def test_every_tool_has_a_metadata_header(self):
         import check_tool_headers as headers
