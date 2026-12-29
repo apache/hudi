@@ -148,13 +148,18 @@ public class TestParquetDecimalVector {
 
   @Test
   void testWideAndEmptyDecimalSlices() {
-    HeapBytesVector bytes = new HeapBytesVector(2);
+    HeapBytesVector bytes = new HeapBytesVector(4);
     bytes.appendBytes(0, new byte[] {1, 0, 0, 0, 0, 0, 0, 0, 1}, 0, 9);
-    bytes.appendBytes(1, new byte[0], 0, 0);
+    // Nine-byte sign extensions of 255 and -255 still fit DECIMAL(18, 2).
+    bytes.appendBytes(1, new byte[] {0, 0, 0, 0, 0, 0, 0, 0, -1}, 0, 9);
+    bytes.appendBytes(2, new byte[] {-1, -1, -1, -1, -1, -1, -1, -1, 1}, 0, 9);
+    bytes.appendBytes(3, new byte[0], 0, 0);
     ParquetDecimalVector vector = new ParquetDecimalVector(bytes);
 
     assertNull(vector.getDecimal(0, 18, 2));
-    assertThrows(NumberFormatException.class, () -> vector.getDecimal(1, 18, 2));
+    assertEquals(new BigDecimal("2.55"), vector.getDecimal(1, 18, 2).toBigDecimal());
+    assertEquals(new BigDecimal("-2.55"), vector.getDecimal(2, 18, 2).toBigDecimal());
+    assertThrows(NumberFormatException.class, () -> vector.getDecimal(3, 18, 2));
   }
 
   @Test
