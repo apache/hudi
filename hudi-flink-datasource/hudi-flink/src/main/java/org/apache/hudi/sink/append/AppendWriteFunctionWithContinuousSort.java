@@ -135,7 +135,7 @@ public class AppendWriteFunctionWithContinuousSort<T> extends AppendWriteFunctio
     // Initialize TreeMap with comparator that uses normalized keys for fast comparison
     // and falls back to RecordComparator for full comparison when normalized keys are equal
     this.sortedRecords = new TreeMap<>((k1, k2) -> {
-      int cmp = normalizedKeyComputer.compareKey(k1.keySegment, 0, k2.keySegment, 0);
+      int cmp = SortKey.compare(k1, k2, normalizedKeySize);
       if (cmp != 0) {
         return cmp;
       }
@@ -196,8 +196,8 @@ public class AppendWriteFunctionWithContinuousSort<T> extends AppendWriteFunctio
     // Compute normalized key into reusable segment
     normalizedKeyComputer.putKey(data, reusableKeySegment, 0);
 
-    // Create sort key (copies the normalized key from reusable segment)
-    SortKey key = new SortKey(reusableKeySegment, normalizedKeySize, data, insertionSequence++);
+    // Create sort key (stores the normalized key inline when it fits in 16 bytes)
+    SortKey key = SortKey.create(reusableKeySegment, normalizedKeySize, data, insertionSequence++);
 
     // Store the RowData and track memory usage
     sortedRecords.put(key, data);
@@ -288,24 +288,69 @@ public class AppendWriteFunctionWithContinuousSort<T> extends AppendWriteFunctio
   }
 
   /**
-   * Sort key with normalized key stored as a pre-wrapped MemorySegment to avoid
-   * repeated allocation during TreeMap comparisons.
-   * Holds a reference to the original record for full comparison fallback.
-   * Comparison is done via TreeMap comparator.
+   * Sort key with normalized key stored inline to avoid per-entry byte array and
+   * MemorySegment allocations. Prefixes of at most 16 bytes are kept as two big-endian
+   * longs and compared as unsigned values in sequence, matching the generated normalized
+   * key byte order. Longer prefixes (if the generator ever exceeds 16 bytes) fall back to
+   * a copied byte array wrapped in a MemorySegment. Holds a reference to the original
+   * record for full comparison fallback.
    */
-  private static class SortKey {
+  static final class SortKey {
+    static final int INLINE_PREFIX_BYTES = Long.BYTES * 2;
+
     final MemorySegment keySegment;
+    final long prefixHigh;
+    final long prefixLow;
     final RowData record;
     final long insertionOrder;
 
-    SortKey(MemorySegment sourceSegment, int keySize, RowData record, long insertionOrder) {
+    private SortKey(MemorySegment keySegment, long prefixHigh, long prefixLow,
+                    RowData record, long insertionOrder) {
+      this.keySegment = keySegment;
+      this.prefixHigh = prefixHigh;
+      this.prefixLow = prefixLow;
       this.record = record;
       this.insertionOrder = insertionOrder;
+    }
 
-      // Copy normalized key and wrap as MemorySegment once to avoid per-comparison allocation
+    static boolean isInline(int keySize) {
+      return keySize <= INLINE_PREFIX_BYTES;
+    }
+
+    static SortKey create(MemorySegment sourceSegment, int keySize, RowData record, long insertionOrder) {
+      if (isInline(keySize)) {
+        long high = 0L;
+        long low = 0L;
+        for (int i = 0; i < Long.BYTES; i++) {
+          high = (high << 8) | (i < keySize ? (sourceSegment.get(i) & 0xFFL) : 0L);
+          int lowIndex = Long.BYTES + i;
+          low = (low << 8) | (lowIndex < keySize ? (sourceSegment.get(lowIndex) & 0xFFL) : 0L);
+        }
+        return new SortKey(null, high, low, record, insertionOrder);
+      }
+
       byte[] keyBytes = new byte[keySize];
       sourceSegment.get(0, keyBytes, 0, keySize);
-      this.keySegment = MemorySegmentFactory.wrap(keyBytes);
+      return new SortKey(MemorySegmentFactory.wrap(keyBytes), 0L, 0L, record, insertionOrder);
+    }
+
+    static int compare(SortKey first, SortKey second, int keySize) {
+      if (isInline(keySize)) {
+        int cmp = Long.compareUnsigned(first.prefixHigh, second.prefixHigh);
+        if (cmp != 0) {
+          return cmp;
+        }
+        return Long.compareUnsigned(first.prefixLow, second.prefixLow);
+      }
+
+      for (int i = 0; i < keySize; i++) {
+        int cmp = Byte.toUnsignedInt(first.keySegment.get(i))
+            - Byte.toUnsignedInt(second.keySegment.get(i));
+        if (cmp != 0) {
+          return cmp;
+        }
+      }
+      return 0;
     }
 
     @Override

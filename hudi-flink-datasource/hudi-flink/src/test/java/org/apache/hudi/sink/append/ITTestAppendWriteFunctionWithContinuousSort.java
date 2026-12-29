@@ -20,16 +20,24 @@ package org.apache.hudi.sink.append;
 
 import org.apache.hudi.configuration.FlinkOptions;
 import org.apache.hudi.sink.buffer.BufferType;
+import org.apache.hudi.sink.bulk.sort.SortOperatorGen;
 import org.apache.hudi.sink.utils.TestWriteBase;
 import org.apache.hudi.utils.TestConfigurations;
 import org.apache.hudi.utils.TestData;
 
 import org.apache.avro.generic.GenericRecord;
 import org.apache.flink.configuration.Configuration;
+import org.apache.flink.core.memory.MemorySegment;
+import org.apache.flink.core.memory.MemorySegmentFactory;
 import org.apache.flink.table.data.GenericRowData;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.data.StringData;
 import org.apache.flink.table.data.TimestampData;
+import org.apache.flink.table.runtime.generated.GeneratedNormalizedKeyComputer;
+import org.apache.flink.table.runtime.generated.GeneratedRecordComparator;
+import org.apache.flink.table.runtime.generated.NormalizedKeyComputer;
+import org.apache.flink.table.runtime.generated.RecordComparator;
+import org.apache.flink.table.types.logical.BigIntType;
 import org.apache.flink.table.types.logical.IntType;
 import org.apache.flink.table.types.logical.RowType;
 import org.apache.flink.table.types.logical.TimestampType;
@@ -45,11 +53,17 @@ import java.sql.Timestamp;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
 import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * Test cases for {@link AppendWriteFunctionWithContinuousSort}.
@@ -416,6 +430,249 @@ public class ITTestAppendWriteFunctionWithContinuousSort extends TestWriteBase {
     assertThrows(IllegalArgumentException.class, () -> {
       function.open(conf);
     });
+  }
+
+  @Test
+  public void testGeneratedPrefixOrderingWithInlineStorage() throws Exception {
+    RowType sortRowType = new RowType(Arrays.asList(
+        new RowType.RowField("id", VarCharType.STRING_TYPE),
+        new RowType.RowField("name", VarCharType.STRING_TYPE),
+        new RowType.RowField("age", new IntType()),
+        new RowType.RowField("b1", new BigIntType()),
+        new RowType.RowField("b2", new BigIntType())));
+
+    List<RowData> rows = Arrays.asList(
+        inlineRow("uuid1", "customer_prefix_B", 10, Long.MIN_VALUE, 1L),
+        inlineRow("uuid2", "customer_prefix_A", 10, 0L, 1L),
+        inlineRow("uuid3", "customer_prefix_A", 10, 0L, 1L),
+        inlineRow("uuid4", null, 10, 0L, 1L),
+        inlineRow("uuid5", "customer_prefix_AA", 20, Long.MAX_VALUE, 1L),
+        inlineRow("uuid6", "customer_prefix_A", 5, -5L, 7L),
+        inlineRow("uuid7", "custom", 1, 5L, 7L));
+
+    // Variable-length string prefix (short, truncated prefixes).
+    assertEquals(
+        Arrays.asList("uuid7", "uuid2", "uuid3", "uuid6", "uuid5", "uuid1", "uuid4"),
+        sortWithGeneratedKeys(sortRowType, new String[] {"name"}, rows));
+
+    // Short fixed-length INT prefix with nulls and ties.
+    assertEquals(
+        Arrays.asList("uuid7", "uuid6", "uuid1", "uuid2", "uuid3", "uuid4", "uuid5"),
+        sortWithGeneratedKeys(sortRowType, new String[] {"age"}, rows));
+
+    // Full 16-byte prefix (two BIGINT fields) with signed extremes and truncated second key.
+    assertEquals(
+        Arrays.asList("uuid1", "uuid6", "uuid2", "uuid3", "uuid4", "uuid7", "uuid5"),
+        sortWithGeneratedKeys(sortRowType, new String[] {"b1", "b2"}, rows));
+  }
+
+  private List<String> sortWithGeneratedKeys(RowType sortRowType, String[] sortKeys, List<RowData> rows)
+      throws Exception {
+    SortOperatorGen gen = new SortOperatorGen(sortRowType, sortKeys);
+    GeneratedNormalizedKeyComputer generatedComputer = gen.generateNormalizedKeyComputer("InlineKeyComputer");
+    NormalizedKeyComputer keyComputer = generatedComputer.newInstance(
+        Thread.currentThread().getContextClassLoader());
+    GeneratedRecordComparator generatedComparator = gen.generateRecordComparator("InlineComparator");
+    RecordComparator recordComparator = generatedComparator.newInstance(
+        Thread.currentThread().getContextClassLoader());
+    int keySize = keyComputer.getNumKeyBytes();
+    assertTrue(AppendWriteFunctionWithContinuousSort.SortKey.isInline(keySize));
+
+    MemorySegment scratch = MemorySegmentFactory.wrap(new byte[keySize]);
+    TreeMap<AppendWriteFunctionWithContinuousSort.SortKey, RowData> sorted = new TreeMap<>((first, second) -> {
+      int cmp = AppendWriteFunctionWithContinuousSort.SortKey.compare(first, second, keySize);
+      if (cmp != 0) {
+        return cmp;
+      }
+      cmp = recordComparator.compare(first.record, second.record);
+      if (cmp != 0) {
+        return cmp;
+      }
+      return Long.compare(first.insertionOrder, second.insertionOrder);
+    });
+    long insertionOrder = 0L;
+    for (RowData row : rows) {
+      keyComputer.putKey(row, scratch, 0);
+      sorted.put(AppendWriteFunctionWithContinuousSort.SortKey.create(
+          scratch, keySize, row, insertionOrder++), row);
+    }
+    assertNull(sorted.firstEntry().getKey().keySegment);
+    List<String> ordered = new ArrayList<>();
+    while (!sorted.isEmpty()) {
+      Map.Entry<AppendWriteFunctionWithContinuousSort.SortKey, RowData> entry = sorted.pollFirstEntry();
+      ordered.add(entry.getKey().record.getString(0).toString());
+    }
+    return ordered;
+  }
+
+  private GenericRowData inlineRow(String id, String name, int age, long b1, long b2) {
+    GenericRowData row = new GenericRowData(5);
+    row.setField(0, StringData.fromString(id));
+    row.setField(1, name == null ? null : StringData.fromString(name));
+    row.setField(2, age);
+    row.setField(3, b1);
+    row.setField(4, b2);
+    return row;
+  }
+
+  @Test
+  public void testInlinePrefixKeyStorageAndComparison() {
+    RowData record = createRowData("uuid", "name", 1, "1970-01-01 00:00:01.123", "p1");
+    AppendWriteFunctionWithContinuousSort.SortKey zeroLength =
+        AppendWriteFunctionWithContinuousSort.SortKey.create(
+            MemorySegmentFactory.wrap(new byte[16]), 0, record, 0L);
+    AppendWriteFunctionWithContinuousSort.SortKey zeroLengthOther =
+        AppendWriteFunctionWithContinuousSort.SortKey.create(
+            MemorySegmentFactory.wrap(new byte[16]), 0, record, 1L);
+    assertEquals(0, AppendWriteFunctionWithContinuousSort.SortKey.compare(zeroLength, zeroLengthOther, 0));
+    assertNull(zeroLength.keySegment);
+
+    // Short prefix (5 bytes) compared as unsigned values.
+    byte[] low = new byte[16];
+    low[0] = (byte) 0x7F;
+    low[4] = (byte) 0x01;
+    byte[] high = new byte[16];
+    high[0] = (byte) 0x80;
+    AppendWriteFunctionWithContinuousSort.SortKey shortLow =
+        AppendWriteFunctionWithContinuousSort.SortKey.create(MemorySegmentFactory.wrap(low), 5, record, 0L);
+    AppendWriteFunctionWithContinuousSort.SortKey shortHigh =
+        AppendWriteFunctionWithContinuousSort.SortKey.create(MemorySegmentFactory.wrap(high), 5, record, 1L);
+    assertTrue(AppendWriteFunctionWithContinuousSort.SortKey.isInline(5));
+    assertTrue(AppendWriteFunctionWithContinuousSort.SortKey.compare(shortLow, shortHigh, 5) < 0);
+    assertTrue(AppendWriteFunctionWithContinuousSort.SortKey.compare(shortHigh, shortLow, 5) > 0);
+
+    // Full 16-byte prefix: first 8 bytes equal, compare the second long.
+    byte[] fullA = new byte[16];
+    byte[] fullB = new byte[16];
+    for (int i = 0; i < 8; i++) {
+      fullA[i] = (byte) 0xFF;
+      fullB[i] = (byte) 0xFF;
+    }
+    fullA[8] = 0x7F;
+    fullB[8] = (byte) 0x80;
+    AppendWriteFunctionWithContinuousSort.SortKey keyA =
+        AppendWriteFunctionWithContinuousSort.SortKey.create(MemorySegmentFactory.wrap(fullA), 16, record, 0L);
+    AppendWriteFunctionWithContinuousSort.SortKey keyB =
+        AppendWriteFunctionWithContinuousSort.SortKey.create(MemorySegmentFactory.wrap(fullB), 16, record, 1L);
+    assertTrue(AppendWriteFunctionWithContinuousSort.SortKey.compare(keyA, keyB, 16) < 0);
+
+    // Truncated prefixes that are equal: the full row comparator resolves the tie later.
+    byte[] samePrefix = new byte[16];
+    Arrays.fill(samePrefix, (byte) 0x11);
+    AppendWriteFunctionWithContinuousSort.SortKey truncatedA =
+        AppendWriteFunctionWithContinuousSort.SortKey.create(
+            MemorySegmentFactory.wrap(samePrefix.clone()), 16, record, 2L);
+    AppendWriteFunctionWithContinuousSort.SortKey truncatedB =
+        AppendWriteFunctionWithContinuousSort.SortKey.create(
+            MemorySegmentFactory.wrap(samePrefix.clone()), 16, record, 3L);
+    assertEquals(0, AppendWriteFunctionWithContinuousSort.SortKey.compare(truncatedA, truncatedB, 16));
+
+    // Keys longer than 16 bytes keep the copied byte-array fallback.
+    assertFalse(AppendWriteFunctionWithContinuousSort.SortKey.isInline(17));
+    byte[] longA = new byte[17];
+    byte[] longB = new byte[17];
+    longA[16] = 0x01;
+    longB[16] = 0x02;
+    AppendWriteFunctionWithContinuousSort.SortKey fallbackA =
+        AppendWriteFunctionWithContinuousSort.SortKey.create(MemorySegmentFactory.wrap(longA), 17, record, 0L);
+    AppendWriteFunctionWithContinuousSort.SortKey fallbackB =
+        AppendWriteFunctionWithContinuousSort.SortKey.create(MemorySegmentFactory.wrap(longB), 17, record, 1L);
+    assertNotNull(fallbackA.keySegment);
+    assertTrue(AppendWriteFunctionWithContinuousSort.SortKey.compare(fallbackA, fallbackB, 17) < 0);
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  public void testEqualPrefixesNullsAndTies(boolean objectReuse) throws Exception {
+    this.conf.set(FlinkOptions.WRITE_BUFFER_SORT_KEYS, "name");
+    this.conf.set(FlinkOptions.WRITE_BUFFER_SIZE, 5L);
+    this.conf.set(FlinkOptions.WRITE_BUFFER_SORT_CONTINUOUS_DRAIN_SIZE, 2);
+
+    List<RowData> inputData = Arrays.asList(
+        createRowData("uuid1", "customer_prefix_B", 10, "1970-01-01 00:00:01.123", "p1"),
+        createRowData("uuid2", "customer_prefix_A", 10, "1970-01-01 00:00:01.124", "p1"),
+        createRowData("uuid3", "customer_prefix_A", 10, "1970-01-01 00:00:01.125", "p1"),
+        createNullableRowData("uuid4", null, 10, "1970-01-01 00:00:01.126", "p1"),
+        createRowData("uuid5", "customer_prefix_AA", 20, "1970-01-01 00:00:01.127", "p1"),
+        createRowData("uuid6", "customer_prefix_A", 5, "1970-01-01 00:00:01.128", "p1"),
+        createRowData("uuid7", "custom", 1, "1970-01-01 00:00:01.129", "p1"));
+
+    writeAndCommit(objectReuse, inputData);
+
+    List<GenericRecord> result = TestData.readAllData(new File(conf.get(FlinkOptions.PATH)), rowType, 1);
+    assertEquals(7, result.size());
+    List<String> actualUuids = result.stream().map(record -> record.get("uuid").toString())
+        .collect(Collectors.toList());
+    List<String> expectedUuids = Arrays.asList(
+        "uuid7", "uuid2", "uuid3", "uuid6", "uuid5", "uuid1", "uuid4");
+    assertEquals(expectedUuids, actualUuids);
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  public void testShortPrefixWithNullsAndTies(boolean objectReuse) throws Exception {
+    this.conf.set(FlinkOptions.WRITE_BUFFER_SORT_KEYS, "age");
+    this.conf.set(FlinkOptions.WRITE_BUFFER_SIZE, 4L);
+    this.conf.set(FlinkOptions.WRITE_BUFFER_SORT_CONTINUOUS_DRAIN_SIZE, 2);
+
+    List<RowData> inputData = Arrays.asList(
+        createRowData("uuid1", "Name1", 5, "1970-01-01 00:00:01.123", "p1"),
+        createNullableAgeRowData("uuid2", "Name2", null, "1970-01-01 00:00:01.124", "p1"),
+        createRowData("uuid3", "Name3", 3, "1970-01-01 00:00:01.125", "p1"),
+        createRowData("uuid4", "Name4", 5, "1970-01-01 00:00:01.126", "p1"),
+        createRowData("uuid5", "Name5", 3, "1970-01-01 00:00:01.127", "p1"),
+        createRowData("uuid6", "Name6", 1, "1970-01-01 00:00:01.128", "p1"));
+
+    writeAndCommit(objectReuse, inputData);
+
+    List<GenericRecord> result = TestData.readAllData(new File(conf.get(FlinkOptions.PATH)), rowType, 1);
+    assertEquals(6, result.size());
+    List<String> actualUuids = result.stream().map(record -> record.get("uuid").toString())
+        .collect(Collectors.toList());
+    List<String> expectedUuids = Arrays.asList(
+        "uuid6", "uuid3", "uuid5", "uuid1", "uuid4", "uuid2");
+    assertEquals(expectedUuids, actualUuids);
+  }
+
+  private void writeAndCommit(boolean objectReuse, List<RowData> inputData) throws Exception {
+    TestWriteBase.TestHarness harness = objectReuse
+        ? TestWriteBase.TestHarness.instance().preparePipelineWithObjectReuse(tempFile, conf)
+        : TestWriteBase.TestHarness.instance().preparePipeline(tempFile, conf);
+    if (objectReuse) {
+      GenericRowData reusableRow = new GenericRowData(rowType.getFieldCount());
+      for (RowData row : inputData) {
+        for (int i = 0; i < row.getArity(); i++) {
+          RowData.FieldGetter getter = RowData.createFieldGetter(rowType.getTypeAt(i), i);
+          reusableRow.setField(i, getter.getFieldOrNull(row));
+        }
+        harness.consume(Arrays.asList(reusableRow));
+      }
+    } else {
+      harness.consume(inputData);
+    }
+    harness.checkpoint(1).endInput();
+  }
+
+  private GenericRowData createNullableRowData(
+      String uuid, String name, int age, String timestamp, String partition) {
+    GenericRowData row = new GenericRowData(5);
+    row.setField(0, StringData.fromString(uuid));
+    row.setField(1, name == null ? null : StringData.fromString(name));
+    row.setField(2, age);
+    row.setField(3, TimestampData.fromTimestamp(Timestamp.valueOf(timestamp)));
+    row.setField(4, StringData.fromString(partition));
+    return row;
+  }
+
+  private GenericRowData createNullableAgeRowData(
+      String uuid, String name, Integer age, String timestamp, String partition) {
+    GenericRowData row = new GenericRowData(5);
+    row.setField(0, StringData.fromString(uuid));
+    row.setField(1, StringData.fromString(name));
+    row.setField(2, age);
+    row.setField(3, TimestampData.fromTimestamp(Timestamp.valueOf(timestamp)));
+    row.setField(4, StringData.fromString(partition));
+    return row;
   }
 
   private GenericRowData createRowData(String uuid, String name, int age, String timestamp, String partition) {
