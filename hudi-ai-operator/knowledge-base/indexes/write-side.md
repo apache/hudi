@@ -89,8 +89,9 @@ Bucket index engines (`hoodie.index.bucket.engine`, default `SIMPLE`):
 | Java client | `SIMPLE` | `hoodie.index.type` |
 | Flink | `FLINK_STATE` (the `index.type` option default). The write-client fallback for Flink is `INMEMORY`, which maps to the same state-backed implementation | `index.type` |
 
-Flink streaming writes support `FLINK_STATE`, `BUCKET`, `GLOBAL_RECORD_LEVEL_INDEX`
-and `RECORD_LEVEL_INDEX`. `INMEMORY` on Spark and Java is for tests. On master
+Flink streaming writes support `FLINK_STATE` and `BUCKET`, and from 1.2.0 also
+`GLOBAL_RECORD_LEVEL_INDEX` and `RECORD_LEVEL_INDEX`. In 1.1.x only Spark supports the
+two record-level types; Flink fails with `Unsupported index type`. `INMEMORY` on Spark and Java is for tests. On master
 (1.3.0) the Spark writers default to `GLOBAL_SIMPLE` for a partitioned table with a
 record key whose table format is not the native one.
 
@@ -102,14 +103,14 @@ Record-level index:
   table partition is built and maintained, and set `hoodie.index.type` to the
   matching type so the writer uses it. Both flags default to `false`. No logic was
   found that turns the flag on from the index type on Spark, so set both.
-- Flink: setting `index.type` to either record-level type turns the matching enable
+- Flink (1.2.0 and later): setting `index.type` to either record-level type turns the matching enable
   flag on. The global form requires `metadata.enabled=true` and a single writer; the
   partitioned form supports only streaming upsert and insert overwrite, a single
   writer, and not non-blocking concurrency control.
 - If the index type is the global record-level index and the `record_index` partition
   is not built yet, the Spark writer logs `Record index not initialized. Falling back
   to GLOBAL_SIMPLE for tagging records` and tags with that index, so writes stay
-  correct but slow.
+  correct but slow. The partitioned form falls back to `SIMPLE` in the same way.
 
 Partition changes on update, global types only:
 `hoodie.bloom.index.update.partition.path` (default `true`),

@@ -7,7 +7,7 @@ answers:
 applies_to: Hudi 1.x, table versions 8 and 9 (bootstrap dates from 0.6.0 and is used the same way)
 sources:
   - website/docs/migration_guide.md @ asf-site ba7e6f79f7
-  - HoodieBootstrapConfig.java, BootstrapMode.java, SparkBootstrapCommitActionExecutor.java, BootstrapExecutorUtils.java, RunBootstrapProcedure.scala, ShowBootstrapMappingProcedure.scala, CopyToTableProcedure.scala, BootstrapCommand.java (CLI), HoodieStreamer.java, HoodieTimeline.java, HoodieWriterUtils.scala, HoodieSparkSqlWriter.scala @ master
+  - HoodieBootstrapConfig.java, BootstrapMode.java, SparkBootstrapCommitActionExecutor.java, BootstrapExecutorUtils.java, RunBootstrapProcedure.scala, ShowBootstrapMappingProcedure.scala, CopyToTableProcedure.scala, BootstrapCommand.java (CLI), HoodieStreamer.java, HoodieTimeline.java, HoodieWriterUtils.scala, HoodieSparkSqlWriter.scala, IncrementalQueryAnalyzer.java, HoodieCDCExtractor.java, HoodieCDCFileIndex.scala @ master
 used_by: [migration-strategy, table-change-classification, design-review, data-correctness-debugger, source-table-assessment, migration-validation, cutover-planning]
 last_verified: 2026-12-18 (items marked "to verify" are not yet checked)
 ---
@@ -125,21 +125,37 @@ into or out of the bucket index.
 
 ## Validation after migration
 
-- Counts: total rows, and rows per partition, source against target, read at a fixed point of the source.
-- Keys: `count(distinct record key)` equals the row count in the target. Any difference is duplicates from the load.
+- Counts: total rows, and rows per partition, source against target, read at a fixed point of the source. If the target has a new partition scheme or a coarser key, count the source after applying the target's partitioning and deduplication rules; raw source counts will not match.
+- Keys: the target's row count equals its distinct keys. With a global index, count distinct record keys. With a partition-scoped index (`SIMPLE`, `BLOOM`, `BUCKET`, `RECORD_LEVEL_INDEX`), count distinct (partition path, record key) pairs: the same key in two partitions is valid there. Any difference is duplicates from the load. See `indexes/write-side`.
 - Samples: pick keys across old and new partitions and compare every column. Add aggregate checks (sum, min, max) on a few numeric and timestamp columns.
 - Partition values: compare the list of partition paths with what was intended (date format, hive-style or not).
 - Behaviour: run one `upsert` of known keys and confirm rows are updated, not added. For metadata-only bootstrap, confirm reads return the data columns and check `show_bootstrap_mapping`.
 
 ## Cutover
 
-- Backfill, then catch up. Record the point of the source the backfill read (a commit time for a Hudi source, an offset or snapshot for others). Apply changes after that point until the new table is close behind.
-- Catching up with `upsert` alone is correct only when the source has no deletes. From a Hudi source, an incremental query from the recorded commit time returns the latest value of each changed key, as long as the source's cleaner retention covers the gap (`table-services/cleaning`). It does not return keys that were hard deleted: a commit that only deletes returns zero rows. The target keeps those rows.
-- When the source has deletes, replay them as well: read the gap as CDC (`concepts/query-types`; the source must have CDC enabled) and apply deletes as deletes. Without CDC, reconcile against a final snapshot of the source after the old writer stops: delete target keys that are not in the source, then validate.
+- Backfill, then catch up. Record the point of the source the backfill read (an offset or snapshot; for a Hudi source, see the boundary table below). Apply changes after that point until the new table is close behind.
+- Catching up with `upsert` alone is correct only when the source has no deletes. From a Hudi source, an incremental query from the recorded completion time returns the latest value of each changed key, as long as the source's cleaner retention covers the gap (`table-services/cleaning`). It does not return keys that were hard deleted: a commit that only deletes returns zero rows. The target keeps those rows.
+- When the source has deletes, replay them as well: read the gap as CDC (`concepts/query-types`; the source must have CDC enabled). Applying a CDC delete directly as a delete on the target is correct only when source and target keys map one to one. If the target key is coarser, a source delete may remove only one of several rows behind a target key. Example: the source key is `(device_id, timestamp)` and the target keeps the latest reading per `device_id`; deleting an old reading must not delete the device. In that case recompute each affected target key from the source rows that remain: upsert the winning row, and delete the key only when no source row is left.
+- Without CDC, or when a write may straddle the CDC boundary (below), reconcile against a final snapshot of the source after the old writer stops. Apply the target's key, partitioning and deduplication rules to that snapshot, delete target keys that are not in it, upsert rows that are missing or differ, then validate.
 - Stop the old writer, apply the last changes, validate, then start the new writer. Two writers to two tables from the same input, run in parallel for a period, is a safer check when the pipeline can afford it.
 - Switch readers after the writer. Readers by path need a config change; readers by catalog name can be moved by registering the new table (`changing/catalog-sync`). Merge-on-read registers `_ro` and `_rt` tables, and by default the plain table name as the snapshot table; a move from copy-on-write changes the names readers see.
 - Incremental and streaming readers must restart from a new checkpoint on the new table. Old commit times mean nothing there.
 - Keep a way back: leave the old table untouched and read-only until the new one has run through a full cycle of writes, table services and reader checks. Do not let retention jobs delete it early. With metadata-only bootstrap the source can never be removed while the table exists.
+
+Boundary of the catch-up read, for a Hudi source on table version 8 and later. The
+readers do not compare the start with the same time:
+
+| Catch-up reader | Selects commits by | Record at backfill |
+|---|---|---|
+| Spark latest-state incremental; Flink incremental and CDC from an explicit start | Completion time | Completion time of the last commit the backfill read |
+| Spark CDC | Requested time, start exclusive | A time before the requested time of every write still pending when the backfill read the source |
+
+Passing a completion time to Spark CDC can skip changes without an error. Example: the
+backfill reads a commit that ran 09:00 to 09:05, while a delete runs 09:03 to 09:07.
+CDC from 09:05 skips the delete, because it was requested at 09:03; CDC from 09:00
+returns it. An earlier start replays changes the backfill already holds, so apply
+changes in commit order and let the last change per key win. If the pending writes at
+backfill time are not known, use the final snapshot reconciliation above.
 
 ## What goes wrong
 
