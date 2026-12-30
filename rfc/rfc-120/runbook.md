@@ -24,6 +24,9 @@ take partitions out again. Design: [rfc-120.md](rfc-120.md).
 - The table is copy-on-write, partitioned, with parquet base files, at table version 6 or later; the source partitions
   hold parquet files directly in the partition directory (no subdirectories) and use the same partition path layout
   (for example `datestr=2022-01-01`).
+- The partition columns, one or more, are strings that the partition path holds as is: a simple or complex key generator,
+  and no partition column that is also an ordering field. The table schema must list them, although the files of a Hive
+  table do not hold them.
 - All partitions to register live under one source root. It becomes the table's `hoodie.bootstrap.base.path`.
 - Turn off metadata indexes other than `files` for every writer of the table, including Spark writers, which enable
   column stats by default:
@@ -146,6 +149,9 @@ Time travel to an instant before the unregistration fails, whichever partitions 
 |---|---|---|
 | "supports only the files partition of the metadata table. Disable these metadata indexes" | The writer enables a metadata index other than `files` | Turn the index off for every writer (section 1) |
 | "supports only the files partition of the metadata table, but the table has" | The table already has another metadata index | Write to the table once with the index off, which removes it. If a bootstrap mixing modes never completed, there is nothing to write to yet: run `call delete_metadata_table(table => 'db.t')` and bootstrap again with the index off |
+| "supports only partition values that are the column values as is" / "supports only string partition columns" / "is also an ordering field" | The table's partitioning is not supported | Rewrite the partitions instead of registering them |
+| "The schema has no partition column" | The schema was taken from the files, which do not hold the partition columns | Add them to `hoodie.avro.schema` as strings |
+| "filters on its value ... would not find it" | The partition directory is escaped unlike the table writes it, e.g. `p=a%23b` without URL encoding | For a new table, set `hoodie.datasource.write.partitionpath.urlencode=true`; otherwise rewrite the partition |
 | "does not support the bucket index" | A writer uses `hoodie.index.type=BUCKET` | Use another index while the table has registered partitions |
 | "Failed insert schema compatibility check" | Registering with a schema older than the table's | Pass the table's current schema |
 | "the schema must be provided in the write config" | Register-only bootstrap with no schema | Set `hoodie.avro.schema` |
@@ -162,6 +168,6 @@ Time travel to an instant before the unregistration fails, whichever partitions 
 
 ## Limits
 
-Copy-on-write, partitioned, parquet tables, Spark reads only; read-only registered partitions; metadata table `files`
+Copy-on-write, parquet tables partitioned by plain string columns, Spark reads only; read-only registered partitions; metadata table `files`
 partition only; one source root per table; no schema-on-read evolution; no time travel before an unregistration; registered rows are not in incremental or streaming reads; readers from earlier Hudi releases
 do not see registered partitions, and other engines fail on the table.
