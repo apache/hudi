@@ -110,7 +110,9 @@ import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 import java.util.stream.LongStream;
 import java.util.stream.Stream;
 
@@ -878,8 +880,16 @@ public abstract class TestHoodieFileGroupReaderBase<T> {
 
       List<HoodieTestDataGenerator.RecordIdentifier> actual = readWithDeletionVector(metaClient, schema, projectedSchema, props, fileSlice, ref, shouldUseRecordPosition,
           internalSchema);
-      // The batch read applies the deletion vector through the row read rather than read the base file as raw batches
-      assertEquals(actual, readBatchesWithDeletionVector(metaClient, schema, projectedSchema, props, fileSlice, ref, shouldUseRecordPosition));
+      // The batch read leaves the deleted rows out of the base file batches where it can tell the position of a row
+      assertEquals(new HashSet<>(actual), new HashSet<>(readBatchesWithDeletionVector(metaClient, schema, projectedSchema, props, fileSlice, ref,
+          shouldUseRecordPosition, internalSchema, supportsRowIndex && !withInternalSchema)));
+      if (withLogFiles) {
+        // Too many log records for the batch merge fall back to the row-based one
+        TypedProperties rowMergeProps = TypedProperties.copy(props);
+        rowMergeProps.setProperty(HoodieReaderConfig.VECTORIZED_MOR_READ_MAX_LOG_RECORDS.key(), "0");
+        assertEquals(new HashSet<>(actual), new HashSet<>(readBatchesWithDeletionVector(metaClient, schema, projectedSchema, rowMergeProps, fileSlice, ref,
+            shouldUseRecordPosition, internalSchema, false)));
+      }
       // The deletion vector is read before the base file is opened, so a failed read leaves no open file behind
       FileSlice withMissingBaseFile = new FileSlice(fileSlice.getFileGroupId(), fileSlice.getBaseInstantTime(),
           new HoodieBaseFile(getBasePath() + "/missing/" + fileSlice.getBaseFile().get().getFileName()), fileSlice.getLogFiles().collect(Collectors.toList()));
@@ -985,6 +995,8 @@ public abstract class TestHoodieFileGroupReaderBase<T> {
           Option.of(new TestDeletionVectorRef(Collections.emptySet(), true)), false);
       assertEquals(logKeys, actual.stream().map(HoodieTestDataGenerator.RecordIdentifier::getRecordKey).collect(Collectors.toSet()));
       assertEquals(logKeys.size(), actual.size());
+      assertEquals(new HashSet<>(actual), new HashSet<>(readBatchesWithDeletionVector(metaClient, schema, schema, props, withMissingBaseFile,
+          Option.of(new TestDeletionVectorRef(Collections.emptySet(), true)), false, Option.empty(), false)));
     }
   }
 
@@ -1083,17 +1095,22 @@ public abstract class TestHoodieFileGroupReaderBase<T> {
   private List<HoodieTestDataGenerator.RecordIdentifier> readBatchesWithDeletionVector(HoodieTableMetaClient metaClient, HoodieSchema dataSchema,
                                                                                        HoodieSchema requestedSchema, TypedProperties props, FileSlice fileSlice,
                                                                                        Option<DeletionVectorRef> deletionVector,
-                                                                                       boolean shouldUseRecordPosition) throws IOException {
+                                                                                       boolean shouldUseRecordPosition,
+                                                                                       Option<InternalSchema> internalSchema,
+                                                                                       boolean readsBaseFileBatches) throws IOException {
     HoodieReaderContext<T> readerContext = getHoodieReaderContext(getBasePath(), dataSchema, getStorageConf(), metaClient);
-    readerContext.setBatchSupport(Option.of(new RowListBatchSupport<>()));
+    RowListBatchSupport<T> batchSupport = new RowListBatchSupport<>(readerContext, metaClient.getStorage(), dataSchema, requestedSchema);
+    readerContext.setBatchSupport(Option.of(batchSupport));
     List<HoodieTestDataGenerator.RecordIdentifier> rows = new ArrayList<>();
     try (HoodieFileGroupReader<T> reader = newDeletionVectorReader(readerContext, metaClient, dataSchema, requestedSchema, props, fileSlice.getBaseFile(),
-        fileSlice, deletionVector, new TestDeletionVectorSupport(), shouldUseRecordPosition, Option.empty());
+        fileSlice, deletionVector, new TestDeletionVectorSupport(), shouldUseRecordPosition, internalSchema);
          ClosableIterator<List<T>> batches = reader.getClosableBatchIterator()) {
       while (batches.hasNext()) {
         rows.addAll(convertEngineRecords(batches.next(), requestedSchema, readerContext, Collections.singletonList(ORDERING_FIELD_NAME)));
       }
     }
+    assertEquals(readsBaseFileBatches, batchSupport.readSchema != null);
+    assertEquals(rows.size(), new HashSet<>(rows).size());
     return rows;
   }
 
@@ -1150,12 +1167,54 @@ public abstract class TestHoodieFileGroupReaderBase<T> {
   protected abstract int getFieldCount(T record);
 
   /**
-   * Batches that are lists of sealed rows. Reading a base file as batches fails, so a read that reaches it fails.
+   * Batches that are lists of sealed rows, which records whether the base file was read as batches.
    */
   private static final class RowListBatchSupport<T> implements BatchSupport<T, List<T>> {
+    private static final int ROWS_PER_BATCH = 7;
+
+    private final HoodieReaderContext<T> readerContext;
+    private final HoodieStorage storage;
+    private final HoodieSchema dataSchema;
+    private final HoodieSchema outputSchema;
+    // The schema the base file was read with, or null if it was not read as batches
+    private HoodieSchema readSchema;
+
+    private RowListBatchSupport(HoodieReaderContext<T> readerContext, HoodieStorage storage, HoodieSchema dataSchema, HoodieSchema outputSchema) {
+      this.readerContext = readerContext;
+      this.storage = storage;
+      this.dataSchema = dataSchema;
+      this.outputSchema = outputSchema;
+    }
+
     @Override
-    public ClosableIterator<List<T>> readBaseFile(HoodieBaseFile baseFile, HoodieSchema readSchema, boolean applyFilters) {
-      throw new IllegalStateException("The base file is read as raw batches: " + baseFile.getPath());
+    public ClosableIterator<List<T>> readBaseFile(HoodieBaseFile baseFile, HoodieSchema readSchema, boolean applyFilters) throws IOException {
+      this.readSchema = readSchema;
+      ClosableIterator<T> rows = readerContext.getFileRecordIterator(baseFile.getStoragePath(), 0, storage.getPathInfo(baseFile.getStoragePath()).getLength(),
+          dataSchema, readSchema, storage);
+      return new ClosableIterator<List<T>>() {
+        @Override
+        public boolean hasNext() {
+          return rows.hasNext();
+        }
+
+        @Override
+        public List<T> next() {
+          List<T> batch = new ArrayList<>();
+          while (rows.hasNext() && batch.size() < ROWS_PER_BATCH) {
+            batch.add(readerContext.getRecordContext().seal(readSchema, rows.next()));
+          }
+          return batch;
+        }
+
+        @Override
+        public void close() {
+          rows.close();
+        }
+      };
+    }
+
+    private Object getValue(List<T> batch, int column, int row) {
+      return readerContext.getRecordContext().getValue(batch.get(row), readSchema, readSchema.getFields().get(column).name());
     }
 
     @Override
@@ -1165,22 +1224,22 @@ public abstract class TestHoodieFileGroupReaderBase<T> {
 
     @Override
     public boolean isNullAt(List<T> batch, int column, int row) {
-      throw new UnsupportedOperationException();
+      return getValue(batch, column, row) == null;
     }
 
     @Override
     public long getLong(List<T> batch, int column, int row) {
-      throw new UnsupportedOperationException();
+      return (Long) getValue(batch, column, row);
     }
 
     @Override
     public Object getEngineKey(List<T> batch, int column, int row) {
-      throw new UnsupportedOperationException();
+      return getValue(batch, column, row).toString();
     }
 
     @Override
     public Object toEngineKey(String recordKey) {
-      throw new UnsupportedOperationException();
+      return recordKey;
     }
 
     @Override
@@ -1190,7 +1249,10 @@ public abstract class TestHoodieFileGroupReaderBase<T> {
 
     @Override
     public List<T> select(List<T> batch, int numOutputColumns, int numReadColumns, int[] rowIds, int numRows) {
-      throw new UnsupportedOperationException();
+      UnaryOperator<T> projection = readerContext.getRecordContext().projectRecord(readSchema, outputSchema);
+      return IntStream.range(0, numRows)
+          .mapToObj(i -> readerContext.getRecordContext().seal(outputSchema, projection.apply(batch.get(rowIds == null ? i : rowIds[i]))))
+          .collect(Collectors.toList());
     }
 
     @Override

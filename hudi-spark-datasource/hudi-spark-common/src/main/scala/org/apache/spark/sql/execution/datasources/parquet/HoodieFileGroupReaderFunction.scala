@@ -287,10 +287,10 @@ private[parquet] class HoodieFileGroupReaderFunction(baseFileReader: Broadcast[S
   }
 
   /**
-   * Reads a file slice with log files as columnar batches, for a scan that returns batches. The file group reader
-   * merges the log records into the vectorized base file batches where it can (see
-   * [[HoodieFileGroupReader#getClosableBatchIterator]]), and returns the rows of its row-based merge as batches
-   * otherwise.
+   * Reads a file slice with log files or a deletion vector as columnar batches, for a scan that returns batches. The
+   * file group reader merges the log records into the vectorized base file batches and skips the deleted rows in them
+   * where it can (see [[HoodieFileGroupReader#getClosableBatchIterator]]), and returns the rows of its row-based read
+   * as batches otherwise.
    */
   private def readFileSliceBatches(file: PartitionedFile,
                                    fileSlice: FileSlice,

@@ -275,9 +275,9 @@ class HoodieFileGroupReaderBasedFileFormat(tablePath: String,
 
   /**
    * Whether the table format stores deletes as deletion vectors; the file group reader then reads every slice with a
-   * deletion vector, and a scan that returns batches writes its rows into batches. Read from the meta client of the
-   * relation, which every relation passes; false for a format built without one, which then plans its scans as for a
-   * table without deletion vectors.
+   * deletion vector, and a scan that returns batches needs an output schema whose rows can be written into batches.
+   * Read from the meta client of the relation, which every relation passes; false for a format built without one,
+   * which then plans its scans as for a table without deletion vectors.
    */
   @transient private lazy val hasDeletionVectorSupport: Boolean =
     Option(tableMetaClient).flatten.exists(_.getTableFormat.getDeletionVectorSupport.isPresent)
@@ -312,8 +312,8 @@ class HoodieFileGroupReaderBasedFileFormat(tablePath: String,
     val originalVectorTypes = super.vectorTypes(requiredSchema, partitionSchema, sqlConf)
     if (isMOR || hasDeletionVectorSupport) {
       // A merge-on-read batch mixes the Parquet reader's vectors with row-id views and vectors written from log rows,
-      // and a batch of a slice with a deletion vector is written from rows, so the generated code reads them through
-      // the ColumnVector interface
+      // and a batch of a slice with a deletion vector is such a view or is written from rows, so the generated code
+      // reads them through the ColumnVector interface
       None
     } else if (mandatoryFields.isEmpty) {
       originalVectorTypes
@@ -437,8 +437,8 @@ class HoodieFileGroupReaderBasedFileFormat(tablePath: String,
     val metaClient: HoodieTableMetaClient = Option(tableMetaClient).flatten.getOrElse(HoodieTableMetaClient
       .builder().setConf(augmentedStorageConf).setBasePath(tablePath).build)
     val deletionVectorSupport = metaClient.getTableFormat.getDeletionVectorSupport.orElse(null)
-    // A slice with a deletion vector is read through the file group reader even on a copy-on-write table, and only the
-    // row-based reader adds the row index the deleted rows are skipped by
+    // A slice with a deletion vector is read through the file group reader even on a copy-on-write table, which
+    // falls back to a row-based read where it cannot skip the deleted rows in batches
     val fileGroupBaseFileReader = if ((isMOR || deletionVectorSupport != null) && vectorizedRead) {
       // The row-based merge of the file group reader reads base files row by row; its vectorized merge reads them
       // with baseFileReader

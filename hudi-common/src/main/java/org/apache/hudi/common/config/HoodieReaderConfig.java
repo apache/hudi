@@ -85,7 +85,9 @@ public class HoodieReaderConfig extends HoodieConfig {
       .sinceVersion("1.3.0")
       .withDocumentation("Whether a merge-on-read read that returns columnar batches merges the log records of a file "
           + "slice into the vectorized base file batches, for tables with commit-time or event-time ordering and the "
-          + "built-in merging. Custom mergers, other payloads and partial updates keep the row-based merge.");
+          + "built-in merging. Custom mergers, other payloads and partial updates keep the row-based merge. Also whether a "
+          + "read that returns columnar batches, on any table type, skips the rows a deletion vector deletes within the "
+          + "batches rather than row by row.");
 
   public static final ConfigProperty<Integer> VECTORIZED_MOR_READ_MAX_LOG_RECORDS = ConfigProperty
       .key("hoodie.read.mor.vectorized.max.log.records")

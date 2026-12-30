@@ -42,7 +42,7 @@ import java.util
 import scala.collection.JavaConverters._
 
 /**
- * The Spark side of the vectorized merge-on-read read of one file slice: base files are read with the vectorized
+ * The Spark side of the vectorized read of one file slice: base files are read with the vectorized
  * Parquet reader, which appends the slice's partition values to every batch, and output batches carry the requested
  * columns followed by the partition values.
  *
@@ -84,7 +84,7 @@ private[parquet] class SparkColumnarBatchSupport(baseFileReader: SparkColumnarFi
       override def next(): ColumnarBatch = iter.next() match {
         case batch: ColumnarBatch => batch
         case other => throw new IllegalStateException(
-          s"Expected columnar batches from the base file of a vectorized merge-on-read read, got ${other.getClass.getName}")
+          s"Expected columnar batches from the base file of a vectorized read, got ${other.getClass.getName}")
       }
 
       override def close(): Unit = iter match {

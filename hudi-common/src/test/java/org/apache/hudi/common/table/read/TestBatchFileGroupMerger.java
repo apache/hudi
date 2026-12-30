@@ -25,6 +25,7 @@ import org.apache.hudi.common.model.HoodieOperation;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.table.read.buffer.BatchMatcher;
+import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.collection.ClosableIterator;
 import org.apache.hudi.common.util.collection.EmptyIterator;
 
@@ -37,15 +38,20 @@ import org.junit.jupiter.api.Test;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Collectors;
 
 import static org.apache.hudi.common.table.read.BatchFileGroupMerger.OUTPUT_BATCH_ROWS;
+import static org.apache.hudi.common.table.read.buffer.PositionBasedFileGroupRecordBuffer.ROW_INDEX_TEMPORARY_COLUMN_NAME;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * Merges base batches with buffered log records through {@link BatchFileGroupMerger}.
@@ -77,7 +83,7 @@ class TestBatchFileGroupMerger {
 
     @Override
     public long getLong(List<IndexedRecord> batch, int column, int row) {
-      throw new UnsupportedOperationException();
+      return (Long) batch.get(row).get(column);
     }
 
     @Override
@@ -155,7 +161,7 @@ class TestBatchFileGroupMerger {
     HoodieSchema outputSchema = HoodieSchema.fromAvroSchema(OUTPUT_SCHEMA);
     BatchFileGroupMerger<IndexedRecord, List<IndexedRecord>> merger = new BatchFileGroupMerger<>(BATCHES, new EmptyIterator<>(),
         matcher, null, RecordMergeMode.COMMIT_TIME_ORDERING, AvroRecordContext.getFieldAccessorInstance(),
-        HoodieSchema.fromAvroSchema(BASE_READ_SCHEMA), outputSchema, outputSchema, Collections.emptyList(), new HoodieReadStats());
+        HoodieSchema.fromAvroSchema(BASE_READ_SCHEMA), outputSchema, outputSchema, Collections.emptyList(), new HoodieReadStats(), Option.empty());
 
     List<String> values = new ArrayList<>();
     List<Integer> consumedBeforeBatch = new ArrayList<>();
@@ -179,13 +185,111 @@ class TestBatchFileGroupMerger {
    */
   @Test
   void testReadStatsMatchTheRowBasedMerge() {
-    // Matches by key as the key-based matcher does: a delete stays for the other base rows with its key
     Map<String, BufferedRecord<IndexedRecord>> byKey = new LinkedHashMap<>();
     byKey.put("k1", new BufferedRecord<>("k1", 0, outputRow("u1"), null, null));
     byKey.put("k2", new BufferedRecord<>("k2", 0, null, null, HoodieOperation.DELETE));
     byKey.put("k4", new BufferedRecord<>("k4", 0, outputRow("i4"), null, null));
     byKey.put("k5", new BufferedRecord<>("k5", 0, null, null, HoodieOperation.DELETE));
-    BatchMatcher<IndexedRecord> matcher = new BatchMatcher<IndexedRecord>() {
+    BatchMatcher<IndexedRecord> matcher = matchByKey(byKey);
+    List<IndexedRecord> baseBatch = Arrays.asList(baseRow("v1", "k1"), baseRow("v2", "k2"), baseRow("v2b", "k2"), baseRow("v3", "k3"));
+    HoodieSchema outputSchema = HoodieSchema.fromAvroSchema(OUTPUT_SCHEMA);
+    HoodieReadStats readStats = new HoodieReadStats();
+    BatchFileGroupMerger<IndexedRecord, List<IndexedRecord>> merger = new BatchFileGroupMerger<>(BATCHES,
+        ClosableIterator.wrap(Collections.singletonList(baseBatch).iterator()), matcher, null, RecordMergeMode.COMMIT_TIME_ORDERING,
+        AvroRecordContext.getFieldAccessorInstance(), HoodieSchema.fromAvroSchema(BASE_READ_SCHEMA), outputSchema, outputSchema,
+        Collections.emptyList(), readStats, Option.empty());
+
+    List<String> values = new ArrayList<>();
+    while (merger.hasNext()) {
+      merger.next().forEach(row -> values.add(row.get(0).toString()));
+    }
+    merger.close();
+    Collections.sort(values);
+    assertEquals(Arrays.asList("i4", "u1", "v3"), values);
+    assertEquals(1, readStats.getNumInserts());
+    assertEquals(1, readStats.getNumUpdates());
+    assertEquals(3, readStats.getNumDeletes());
+  }
+
+  /**
+   * The rows a deletion vector deletes are left out of batches a log record matches, batches none does and batches
+   * with no row left. The log records of a deleted row read as if it had no base row.
+   */
+  @Test
+  void testDeletedRowsTakeNoLogRecord() {
+    Schema readSchema = SchemaBuilder.record("row").fields().requiredString("value")
+        .requiredString(HoodieRecord.RECORD_KEY_METADATA_FIELD).requiredLong(ROW_INDEX_TEMPORARY_COLUMN_NAME).endRecord();
+    Map<String, BufferedRecord<IndexedRecord>> byKey = new LinkedHashMap<>();
+    byKey.put("k1", new BufferedRecord<>("k1", 0, outputRow("u1"), null, null));
+    byKey.put("k3", new BufferedRecord<>("k3", 0, outputRow("u3"), null, null));
+    byKey.put("k4", new BufferedRecord<>("k4", 0, null, null, HoodieOperation.DELETE));
+    // Keys k0 to k11 in batches of four, of which the deletion vector deletes 0, 1, 4 to 7 and 9
+    Set<Long> deleted = new HashSet<>(Arrays.asList(0L, 1L, 4L, 5L, 6L, 7L, 9L));
+    List<List<IndexedRecord>> batches = new ArrayList<>();
+    for (int first = 0; first < 12; first += 4) {
+      List<IndexedRecord> batch = new ArrayList<>();
+      for (int position = first; position < first + 4; position++) {
+        GenericData.Record row = new GenericData.Record(readSchema);
+        row.put("value", "v" + position);
+        row.put(HoodieRecord.RECORD_KEY_METADATA_FIELD, "k" + position);
+        row.put(ROW_INDEX_TEMPORARY_COLUMN_NAME, (long) position);
+        batch.add(row);
+      }
+      batches.add(batch);
+    }
+    HoodieSchema outputSchema = HoodieSchema.fromAvroSchema(OUTPUT_SCHEMA);
+    HoodieReadStats readStats = new HoodieReadStats();
+    BatchFileGroupMerger<IndexedRecord, List<IndexedRecord>> merger = new BatchFileGroupMerger<>(BATCHES,
+        ClosableIterator.wrap(batches.iterator()), matchByKey(byKey), null, RecordMergeMode.COMMIT_TIME_ORDERING,
+        AvroRecordContext.getFieldAccessorInstance(), HoodieSchema.fromAvroSchema(readSchema), outputSchema, outputSchema,
+        Collections.emptyList(), readStats, Option.of(deleted::contains));
+
+    List<List<String>> values = new ArrayList<>();
+    while (merger.hasNext()) {
+      values.add(merger.next().stream().map(row -> row.get(0).toString()).collect(Collectors.toList()));
+    }
+    merger.close();
+    // k3 is updated; the update of the deleted row k1 is an insert, and the delete of the deleted row k4 has no effect
+    assertEquals(Arrays.asList(Collections.singletonList("v2"), Arrays.asList("v8", "v10", "v11"), Arrays.asList("u3", "u1")), values);
+    assertEquals(1, readStats.getNumInserts());
+    assertEquals(1, readStats.getNumUpdates());
+    assertEquals(1, readStats.getNumDeletes());
+  }
+
+  /**
+   * A batch no log record can match is returned without matching each row, but still without its deleted rows,
+   * and not at all when every row of it is deleted.
+   */
+  @Test
+  void testDeletedRowsOfUntouchedBatch() {
+    Schema readSchema = SchemaBuilder.record("row").fields().requiredString("value")
+        .requiredString(HoodieRecord.RECORD_KEY_METADATA_FIELD).requiredLong(ROW_INDEX_TEMPORARY_COLUMN_NAME).endRecord();
+    List<IndexedRecord> batch = new ArrayList<>();
+    for (long position = 0; position < 6; position++) {
+      GenericData.Record row = new GenericData.Record(readSchema);
+      row.put("value", "v" + position);
+      row.put(HoodieRecord.RECORD_KEY_METADATA_FIELD, "k" + position);
+      row.put(ROW_INDEX_TEMPORARY_COLUMN_NAME, position);
+      batch.add(row);
+    }
+    Set<Long> deleted = new HashSet<>(Arrays.asList(2L, 4L, 5L));
+    HoodieSchema outputSchema = HoodieSchema.fromAvroSchema(OUTPUT_SCHEMA);
+    BatchFileGroupMerger<IndexedRecord, List<IndexedRecord>> merger = new BatchFileGroupMerger<>(BATCHES,
+        ClosableIterator.wrap(Arrays.asList(batch.subList(0, 4), batch.subList(4, 6)).iterator()), matchByKey(new LinkedHashMap<>()), null, RecordMergeMode.COMMIT_TIME_ORDERING,
+        AvroRecordContext.getFieldAccessorInstance(), HoodieSchema.fromAvroSchema(readSchema), outputSchema, outputSchema,
+        Collections.emptyList(), new HoodieReadStats(), Option.of(deleted::contains));
+
+    assertTrue(merger.hasNext());
+    assertEquals(Arrays.asList("v0", "v1", "v3"), merger.next().stream().map(row -> row.get(0).toString()).collect(Collectors.toList()));
+    assertFalse(merger.hasNext(), "A batch whose rows are all deleted is not returned");
+    merger.close();
+  }
+
+  /**
+   * Matches by key as the key-based matcher does: a delete stays for the other base rows with its key.
+   */
+  private static BatchMatcher<IndexedRecord> matchByKey(Map<String, BufferedRecord<IndexedRecord>> byKey) {
+    return new BatchMatcher<IndexedRecord>() {
       @Override
       public String columnName() {
         return HoodieRecord.RECORD_KEY_METADATA_FIELD;
@@ -211,24 +315,6 @@ class TestBatchFileGroupMerger {
         return byKey.values().iterator();
       }
     };
-    List<IndexedRecord> baseBatch = Arrays.asList(baseRow("v1", "k1"), baseRow("v2", "k2"), baseRow("v2b", "k2"), baseRow("v3", "k3"));
-    HoodieSchema outputSchema = HoodieSchema.fromAvroSchema(OUTPUT_SCHEMA);
-    HoodieReadStats readStats = new HoodieReadStats();
-    BatchFileGroupMerger<IndexedRecord, List<IndexedRecord>> merger = new BatchFileGroupMerger<>(BATCHES,
-        ClosableIterator.wrap(Collections.singletonList(baseBatch).iterator()), matcher, null, RecordMergeMode.COMMIT_TIME_ORDERING,
-        AvroRecordContext.getFieldAccessorInstance(), HoodieSchema.fromAvroSchema(BASE_READ_SCHEMA), outputSchema, outputSchema,
-        Collections.emptyList(), readStats);
-
-    List<String> values = new ArrayList<>();
-    while (merger.hasNext()) {
-      merger.next().forEach(row -> values.add(row.get(0).toString()));
-    }
-    merger.close();
-    Collections.sort(values);
-    assertEquals(Arrays.asList("i4", "u1", "v3"), values);
-    assertEquals(1, readStats.getNumInserts());
-    assertEquals(1, readStats.getNumUpdates());
-    assertEquals(3, readStats.getNumDeletes());
   }
 
   private static IndexedRecord outputRow(String value) {

@@ -546,6 +546,7 @@ public final class HoodieFileGroupReader<T> implements HoodieRecordReader<T> {
    * merged into the vectorized base file batches: a base row without a log record stays in its batch, matched by its
    * position in the file when the log blocks carry record positions and by its record key otherwise. Every other
    * merge, and a slice whose log records cannot be matched that way, is merged row by row and returned as batches.
+   * The rows a deletion vector deletes are left out of the base file batches by their Parquet row index.
    */
   @SuppressWarnings("unchecked")
   public <B> ClosableIterator<B> getClosableBatchIterator() throws IOException {
@@ -557,8 +558,17 @@ public final class HoodieFileGroupReader<T> implements HoodieRecordReader<T> {
     }
     HoodieSchema requestedSchema = readerContext.getSchemaHandler().getRequestedSchema();
     RecordMergeMode mergeMode = readerContext.getMergeMode();
-    Option<HoodieBaseFile> baseFile = inputSplit.getBaseFileOption();
+    // A base file without a live row is not read
+    Option<HoodieBaseFile> baseFile = inputSplit.getDeletionVector().map(DeletionVectorRef::deletesAllRows).orElse(false)
+        ? Option.empty() : inputSplit.getBaseFileOption();
+    Option<DeletedPositions> deletedPositions = readerContext.isFiltersDeletedRowsByRowIndex()
+        ? inputSplit.getDeletionVector().map(ref -> deletionVectorSupport.read(storage, ref)) : Option.empty();
     if (inputSplit.hasNoRecordsToMerge()) {
+      if (deletedPositions.isPresent()) {
+        HoodieSchema readSchema = baseReadSchema(requestedSchema, Collections.singletonList(PositionBasedFileGroupRecordBuffer.ROW_INDEX_TEMPORARY_COLUMN_NAME));
+        return new BatchMergeIterator<>(selectLiveRows(batchSupport, batchSupport.readBaseFile(baseFile.get(), readSchema, true),
+            requestedSchema.getFields().size(), readSchema, deletedPositions.get()), this);
+      }
       ClosableIterator<B> batches = baseFile.isPresent()
           ? batchSupport.readBaseFile(baseFile.get(), requestedSchema, true) : new EmptyIterator<>();
       return new BatchMergeIterator<>(selectAll(batchSupport, batches, requestedSchema.getFields().size()), this);
@@ -608,7 +618,7 @@ public final class HoodieFileGroupReader<T> implements HoodieRecordReader<T> {
       BufferedRecordMerger<T> merger = BufferedRecordMergerFactory.create(readerContext, mergeMode, false,
           readerContext.getRecordMerger(), logSchema, readerContext.getPayloadClasses(props), props, Option.empty());
       return new BatchMergeIterator<>(new BatchFileGroupMerger<>(batchSupport, baseBatches, matcher.get(), merger, mergeMode,
-          readerContext.getRecordContext(), baseReadSchema, logSchema, requestedSchema, orderingFieldNames, readStats), this);
+          readerContext.getRecordContext(), baseReadSchema, logSchema, requestedSchema, orderingFieldNames, readStats, deletedPositions), this);
     } catch (IOException | RuntimeException e) {
       // Nothing returned owns the base file or the record buffer yet
       BaseBatchOpener.discard(earlyBase);
@@ -621,8 +631,8 @@ public final class HoodieFileGroupReader<T> implements HoodieRecordReader<T> {
   }
 
   /**
-   * Whether the log records of this file group can be merged into base file batches: a snapshot read of a Parquet base
-   * file, or no base file, under commit-time or event-time ordering with the built-in merging.
+   * Whether the log records of this file group, if any, can be merged into base file batches: a snapshot read of a
+   * Parquet base file, or no base file, under commit-time or event-time ordering with the built-in merging.
    */
   private boolean canMergeBatches() {
     if (!props.getBoolean(HoodieReaderConfig.VECTORIZED_MOR_READ_ENABLED.key(), HoodieReaderConfig.VECTORIZED_MOR_READ_ENABLED.defaultValue())) {
@@ -633,8 +643,7 @@ public final class HoodieFileGroupReader<T> implements HoodieRecordReader<T> {
     Option<HoodieBaseFile> baseFile = inputSplit.getBaseFileOption();
     return !skipMerge
         && (!baseFile.isPresent() || (inputSplit.isParquetBaseFile() && !baseFile.get().getBootstrapBaseFile().isPresent()))
-        // Base file batches are read without the deletion vector, which only the row-based read applies
-        && !inputSplit.getDeletionVector().isPresent()
+        && canFilterDeletedRowsInBatches()
         && !readerContext.getInstantRange().isPresent()
         && !readerParameters.isEmitDeletes()
         && !readerParameters.isSortOutputs()
@@ -647,8 +656,18 @@ public final class HoodieFileGroupReader<T> implements HoodieRecordReader<T> {
   }
 
   /**
-   * The base file read of a merge: the requested columns, then the column the log records are matched by and, under
-   * event-time ordering, the ordering fields the requested schema lacks.
+   * Whether the base file batches can leave out the rows a deletion vector deletes: by the row index the batches are
+   * read with, which schema evolution on read does not add to them.
+   */
+  private boolean canFilterDeletedRowsInBatches() {
+    return !inputSplit.getDeletionVector().isPresent()
+        || inputSplit.getDeletionVector().get().deletesAllRows()
+        || (readerContext.isFiltersDeletedRowsByRowIndex() && readerContext.getSchemaHandler().getInternalSchema().isEmptySchema());
+  }
+
+  /**
+   * The base file read of a merge: the requested columns, then the column the log records are matched by, under
+   * event-time ordering the ordering fields the requested schema lacks and, to skip deleted rows, the row index.
    */
   private HoodieSchema baseReadSchema(HoodieSchema requestedSchema, String matchColumn, RecordMergeMode mergeMode) {
     List<String> extraFields = new ArrayList<>();
@@ -656,6 +675,16 @@ public final class HoodieFileGroupReader<T> implements HoodieRecordReader<T> {
     if (mergeMode == RecordMergeMode.EVENT_TIME_ORDERING) {
       extraFields.addAll(orderingFieldNames);
     }
+    if (readerContext.isFiltersDeletedRowsByRowIndex()) {
+      extraFields.add(PositionBasedFileGroupRecordBuffer.ROW_INDEX_TEMPORARY_COLUMN_NAME);
+    }
+    return baseReadSchema(requestedSchema, extraFields);
+  }
+
+  /**
+   * The requested columns, then the extra fields the requested schema lacks.
+   */
+  private HoodieSchema baseReadSchema(HoodieSchema requestedSchema, List<String> extraFields) {
     HoodieSchema requiredSchema = readerContext.getSchemaHandler().getRequiredSchema();
     List<HoodieSchemaField> fields = new ArrayList<>();
     for (HoodieSchemaField field : requestedSchema.getFields()) {
@@ -674,6 +703,19 @@ public final class HoodieFileGroupReader<T> implements HoodieRecordReader<T> {
                                                       int numColumns) {
     return new CloseableMappingIterator<>(batches,
         batch -> batchSupport.select(batch, numColumns, numColumns, null, batchSupport.numRows(batch)));
+  }
+
+  /**
+   * Returns the requested columns of the base file batches at the rows that are not deleted, without the batches that
+   * have none.
+   */
+  private static <T, B> ClosableIterator<B> selectLiveRows(BatchSupport<T, B> batchSupport, ClosableIterator<B> batches, int numOutputColumns,
+                                                           HoodieSchema readSchema, DeletedPositions deletedPositions) {
+    ClosableIterator<B> liveBatches = new CloseableMappingIterator<>(batches, batch -> {
+      int[] live = BatchFileGroupMerger.liveRows(batchSupport, batch, readSchema, deletedPositions);
+      return batchSupport.select(batch, numOutputColumns, readSchema.getFields().size(), live, live == null ? batchSupport.numRows(batch) : live.length);
+    });
+    return new CloseableFilterIterator<>(liveBatches, batch -> batchSupport.numRows(batch) > 0);
   }
 
   /**

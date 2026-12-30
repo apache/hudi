@@ -18,16 +18,19 @@
 
 package org.apache.hudi.common.table.read;
 
+import org.apache.hudi.common.DeletedPositions;
 import org.apache.hudi.common.config.RecordMergeMode;
 import org.apache.hudi.common.engine.RecordContext;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.table.read.buffer.BatchMatcher;
+import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.collection.ClosableIterator;
 import org.apache.hudi.exception.HoodieIOException;
 
 import java.io.IOException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
@@ -36,10 +39,13 @@ import java.util.NoSuchElementException;
 import java.util.Set;
 import java.util.function.UnaryOperator;
 
+import static org.apache.hudi.common.table.read.buffer.PositionBasedFileGroupRecordBuffer.ROW_INDEX_TEMPORARY_COLUMN_NAME;
+
 /**
  * Merges the base file batches of a file slice with its buffered log records under commit-time or event-time
  * ordering. A base row with no log record stays in its batch, which is returned as a view of the rows it keeps; rows a
- * log record replaces and log records with no base row are returned as separate batches built from rows.
+ * log record replaces and log records with no base row are returned as separate batches built from rows. A base row the
+ * deletion vector of the base file deletes takes no log record, so a log record of its key reads as an insert.
  *
  * @param <T> the engine row type
  * @param <B> the engine batch type
@@ -61,6 +67,7 @@ class BatchFileGroupMerger<T, B> implements ClosableIterator<B> {
   private final UnaryOperator<T> logToOutput;
   private final HoodieSchema outputSchema;
   private final HoodieReadStats readStats;
+  private final Option<DeletedPositions> deletedPositions;
   // The deletes a base row took, which the key-based matcher still returns among the leftovers
   private final Set<BufferedRecord<T>> takenDeletes = Collections.newSetFromMap(new IdentityHashMap<>());
   private final ArrayDeque<B> ready = new ArrayDeque<>();
@@ -70,10 +77,11 @@ class BatchFileGroupMerger<T, B> implements ClosableIterator<B> {
   private boolean leftoversDone;
 
   /**
-   * @param baseReadSchema the output schema followed by the matcher's column and, under event-time ordering, the
-   *                       ordering fields the output schema lacks
-   * @param logSchema      the schema of the buffered log records
-   * @param outputSchema   the output schema
+   * @param baseReadSchema   the output schema followed by the matcher's column, under event-time ordering the ordering
+   *                         fields the output schema lacks and, with deleted positions, the row index
+   * @param logSchema        the schema of the buffered log records
+   * @param outputSchema     the output schema
+   * @param deletedPositions the positions the deletion vector of the base file deletes, or empty without one
    */
   BatchFileGroupMerger(BatchSupport<T, B> batchSupport,
                        ClosableIterator<B> baseBatches,
@@ -85,7 +93,8 @@ class BatchFileGroupMerger<T, B> implements ClosableIterator<B> {
                        HoodieSchema logSchema,
                        HoodieSchema outputSchema,
                        List<String> orderingFieldNames,
-                       HoodieReadStats readStats) {
+                       HoodieReadStats readStats,
+                       Option<DeletedPositions> deletedPositions) {
     this.batchSupport = batchSupport;
     this.baseBatches = baseBatches;
     this.matcher = matcher;
@@ -99,6 +108,33 @@ class BatchFileGroupMerger<T, B> implements ClosableIterator<B> {
     this.logToOutput = recordContext.projectRecord(logSchema, outputSchema);
     this.outputSchema = outputSchema;
     this.readStats = readStats;
+    this.deletedPositions = deletedPositions;
+  }
+
+  /**
+   * Returns the rows of a base batch that are not deleted, or null when no row of the batch is deleted.
+   *
+   * @param readSchema the read schema of the batch, which has the row index column
+   */
+  static <T, B> int[] liveRows(BatchSupport<T, B> batchSupport, B batch, HoodieSchema readSchema, DeletedPositions deletedPositions) {
+    int rowIndexColumn = readSchema.getField(ROW_INDEX_TEMPORARY_COLUMN_NAME).get().pos();
+    int numRows = batchSupport.numRows(batch);
+    int[] live = null;
+    int numLive = 0;
+    for (int row = 0; row < numRows; row++) {
+      if (!deletedPositions.isDeleted(batchSupport.getLong(batch, rowIndexColumn, row))) {
+        if (live != null) {
+          live[numLive] = row;
+        }
+        numLive++;
+      } else if (live == null) {
+        live = new int[numRows];
+        for (int i = 0; i < numLive; i++) {
+          live[i] = i;
+        }
+      }
+    }
+    return live == null ? null : Arrays.copyOf(live, numLive);
   }
 
   @Override
@@ -157,13 +193,19 @@ class BatchFileGroupMerger<T, B> implements ClosableIterator<B> {
       return;
     }
     int numReadColumns = baseReadSchema.getFields().size();
-    if (matcher.untouched(batchSupport, batch, matchColumn, numRows)) {
-      ready.add(batchSupport.select(batch, numOutputColumns, numReadColumns, null, numRows));
+    int[] live = deletedPositions.isPresent() ? liveRows(batchSupport, batch, baseReadSchema, deletedPositions.get()) : null;
+    int numLive = live == null ? numRows : live.length;
+    if (numLive == 0) {
       return;
     }
-    int[] keep = null;
+    if (matcher.untouched(batchSupport, batch, matchColumn, numRows)) {
+      ready.add(batchSupport.select(batch, numOutputColumns, numReadColumns, live, numLive));
+      return;
+    }
+    int[] keep = live == null ? null : new int[numLive];
     int kept = 0;
-    for (int row = 0; row < numRows; row++) {
+    for (int index = 0; index < numLive; index++) {
+      int row = live == null ? index : live[index];
       BufferedRecord<T> logRecord = matcher.take(batchSupport, batch, matchColumn, row);
       if (logRecord != null && logRecord.isDelete()) {
         takenDeletes.add(logRecord);

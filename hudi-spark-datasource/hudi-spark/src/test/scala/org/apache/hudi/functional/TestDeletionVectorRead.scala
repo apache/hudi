@@ -29,6 +29,7 @@ import org.apache.hudi.common.testutils.HoodieTestUtils
 import org.apache.hudi.common.util.{Option => HOption}
 import org.apache.hudi.config.{HoodieCompactionConfig, HoodieIndexConfig, HoodieWriteConfig}
 import org.apache.hudi.keygen.NonpartitionedKeyGenerator
+import org.apache.hudi.sql.vectorized.RowIdMappedColumnVector
 import org.apache.hudi.tableformat.DeletionVectorTestTableFormat
 import org.apache.hudi.testutils.SparkClientFunctionalTestHarness
 
@@ -39,6 +40,7 @@ import org.apache.parquet.hadoop.util.HadoopInputFile
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.execution.FileSourceScanExec
 import org.apache.spark.sql.streaming.Trigger
+import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.junit.jupiter.api.{AfterEach, BeforeEach, Test}
 import org.junit.jupiter.api.Assertions.{assertEquals, assertFalse, assertTrue}
 import org.junit.jupiter.api.Assumptions.assumeFalse
@@ -418,7 +420,8 @@ class TestDeletionVectorRead extends SparkClientFunctionalTestHarness with Delet
     val data = (0 until 3000).map(id => (id.toString, s"name-$id-" + (0 until 3).map(i => UUID.nameUUIDFromBytes(s"$id-$i".getBytes)).mkString, id.toLong, "a"))
     val commit = write("COPY_ON_WRITE", data, "insert",
       Map("hoodie.parquet.block.size" -> "65536", "hoodie.parquet.page.size" -> "1024"))
-    val deletedKeys = deletePositions("a", commit, Set(0L, 1500L, 2999L))
+    // The first rows fill whole batches without a live row
+    val deletedKeys = deletePositions("a", commit, (0L until 1000L).toSet ++ Set(1500L, 2999L))
     // ts ascends in the file and has several pages per row group, so a filter on it can skip row groups and pages
     val tsInFileOrder = spark.read.parquet(baseFile("a").getPath).select("ts").collect().map(_.getLong(0)).toSeq
     assertEquals(tsInFileOrder.sorted, tsInFileOrder)
@@ -558,6 +561,49 @@ class TestDeletionVectorRead extends SparkClientFunctionalTestHarness with Delet
     assertFalse(df.queryExecution.executedPlan.collectFirst { case scan: FileSourceScanExec => scan.supportsColumnar }.get)
     val read = df.collect().map(row => (row.getString(0), row.getSeq[Int](1))).toSeq.sortBy(_._1.toInt)
     assertEquals(data.filter(row => !deletedKeys.contains(row._1)).map(row => (row._1, row._2)), read)
+  }
+
+  /**
+   * A batch scan selects the rows that are not deleted from the vectorized base file batches, and merges the log
+   * records of a merge-on-read table into them, matched by position or by key.
+   */
+  @ParameterizedTest
+  @CsvSource(Array("COPY_ON_WRITE,COMMIT_TIME_ORDERING,true", "MERGE_ON_READ,COMMIT_TIME_ORDERING,true", "MERGE_ON_READ,COMMIT_TIME_ORDERING,false",
+    "MERGE_ON_READ,EVENT_TIME_ORDERING,true", "MERGE_ON_READ,EVENT_TIME_ORDERING,false"))
+  def testDeletedRowsAreFilteredInBatches(tableType: String, mergeMode: String, matchByPosition: Boolean): Unit = {
+    assumeParquetRowIndex()
+    // An index that does not read the existing row, which a write would otherwise store again when it wins over the update
+    val options = Map(HoodieWriteConfig.RECORD_MERGE_MODE.key -> mergeMode, HoodieIndexConfig.INDEX_TYPE.key -> "SIMPLE")
+    val insert = write(tableType, rows(0 until 10), "insert", options)
+    val deletedKeys = deletePositions("a", insert, Set(0L, 2L, 9L))
+    val liveKeys = (0 until 10).map(_.toString).filterNot(deletedKeys.contains)
+    def newVersion(key: String, tsChange: Long) = (key, s"name-$key-updated", key.toLong + tsChange, "a")
+    // Without a log file first, then with a newer and an older version of a live and of a deleted row
+    val updates = if (tableType == "COPY_ON_WRITE") Seq.empty else Seq(newVersion(liveKeys(1), 100), newVersion(liveKeys(2), -100),
+      newVersion(deletedKeys.toSeq.minBy(_.toInt), 100), newVersion(deletedKeys.toSeq.maxBy(_.toInt), -100))
+    Seq(Seq.empty, updates).distinct.foreach { applied =>
+      if (applied.nonEmpty) {
+        write(tableType, applied, "upsert", options)
+      }
+      // An older version loses to a live base row under event time ordering; a deleted base row takes no part in the merge
+      val winning = applied.filter(row => mergeMode == "COMMIT_TIME_ORDERING" || row._3 >= 0 || deletedKeys.contains(row._1))
+      val expected = (rows(0 until 10).filter(row => liveKeys.contains(row._1) && !winning.exists(_._1 == row._1)) ++ winning).sortBy(_._1.toInt)
+      def table = spark.read.format("hudi").option(HoodieReaderConfig.MERGE_USE_RECORD_POSITIONS.key, matchByPosition.toString).load(basePath)
+
+      assertEquals(expected, readRows(table))
+      assertEquals(expected.map(_._2).sorted, table.select("name").collect().map(_.getString(0)).toSeq.sorted)
+      assertEquals(expected.filter(_._3 > 4L), readRows(table.where("ts > 4")))
+      assertEquals(expected.size.toLong, table.count())
+      val scan = table.select("name").queryExecution.executedPlan.collectFirst { case scan: FileSourceScanExec => scan }.get
+      val selectsRows = scan.executeColumnar().map((batch: ColumnarBatch) => batch.column(0).isInstanceOf[RowIdMappedColumnVector]).collect()
+      assertTrue(selectsRows.contains(true), "The rows are selected from the batches of the base file")
+      spark.conf.set(HoodieReaderConfig.VECTORIZED_MOR_READ_ENABLED.key, "false")
+      try {
+        assertEquals(expected, readRows(table))
+      } finally {
+        spark.conf.unset(HoodieReaderConfig.VECTORIZED_MOR_READ_ENABLED.key)
+      }
+    }
   }
 
   /**
