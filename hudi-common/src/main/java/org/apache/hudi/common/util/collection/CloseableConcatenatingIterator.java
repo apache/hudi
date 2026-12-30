@@ -42,8 +42,20 @@ public class CloseableConcatenatingIterator<T> extends ConcatenatingIterator<T>
   @Override
   public void close() {
     Iterator<T> iterator;
+    RuntimeException failure = null;
     while ((iterator = super.advanceIterator()) != null) {
-      ((ClosableIterator<T>) iterator).close();
+      try {
+        ((ClosableIterator<T>) iterator).close();
+      } catch (RuntimeException e) {
+        if (failure == null) {
+          failure = e;
+        } else if (failure != e) {
+          failure.addSuppressed(e);
+        }
+      }
+    }
+    if (failure != null) {
+      throw failure;
     }
   }
 }

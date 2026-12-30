@@ -28,7 +28,10 @@ import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.fail;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -64,6 +67,41 @@ public class TestConcatenatingIterator {
     } catch (IllegalArgumentException e) {
       //
     }
+  }
+
+  @Test
+  public void testCloseContinuesAfterFailure() {
+    ClosableIterator<Integer> first = mock(ClosableIterator.class);
+    ClosableIterator<Integer> second = mock(ClosableIterator.class);
+    ClosableIterator<Integer> last = mock(ClosableIterator.class);
+    RuntimeException primary = new IllegalStateException("first");
+    RuntimeException secondary = new IllegalStateException("second");
+    doThrow(primary).when(first).close();
+    doThrow(secondary).when(second).close();
+    CloseableConcatenatingIterator<Integer> iterator =
+        new CloseableConcatenatingIterator<>(Arrays.asList(first, second, last));
+
+    assertSame(primary, assertThrows(IllegalStateException.class, iterator::close));
+    assertEquals(Collections.singletonList(secondary), Arrays.asList(primary.getSuppressed()));
+    iterator.close();
+    verify(first).close();
+    verify(second).close();
+    verify(last).close();
+  }
+
+  @Test
+  public void testSharedCloseFailureDoesNotMaskOriginalException() {
+    ClosableIterator<Integer> first = mock(ClosableIterator.class);
+    ClosableIterator<Integer> second = mock(ClosableIterator.class);
+    RuntimeException shared = new IllegalStateException("shared reader");
+    doThrow(shared).when(first).close();
+    doThrow(shared).when(second).close();
+    CloseableConcatenatingIterator<Integer> iterator =
+        new CloseableConcatenatingIterator<>(Arrays.asList(first, second));
+
+    assertSame(shared, assertThrows(IllegalStateException.class, iterator::close));
+    assertEquals(0, shared.getSuppressed().length);
+    verify(second).close();
   }
 
   @Test
