@@ -436,7 +436,9 @@ public class TestExpressionEvaluators {
         Double.MAX_VALUE, -Double.MAX_VALUE,
         Math.nextDown(Double.MAX_VALUE), -Math.nextDown(Double.MAX_VALUE),
         Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY,
-        null, 0.125f, new BigDecimal("0.125"), 0L, 0, (short) 0, (byte) 0);
+        null, 0.125f, new BigDecimal("0.125"), 0L, 0, (short) 0, (byte) 0,
+        // Rounds to 0.125d if the mixed-type comparison loses precision.
+        new BigDecimal("0.12500000000000001"));
     for (ColumnStats stats : intervals) {
       for (Object literal : literals) {
         assertDoubleEvaluatorsMatchReference(stats, literal);
@@ -459,7 +461,8 @@ public class TestExpressionEvaluators {
         {null},
         {Double.NaN, 0.125d},
         {0.125d, Double.NaN},
-        {0.125f, new BigDecimal("0.25")}
+        {0.125f, new BigDecimal("0.25")},
+        {new BigDecimal("0.25000000000000001"), 0.5d}
     };
     for (ColumnStats stats : intervals) {
       for (Object[] values : literalSets) {

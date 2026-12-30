@@ -575,10 +575,7 @@ public class ExpressionEvaluators {
           double d2 = (Double) val2;
           if (Double.isFinite(d1) && Double.isFinite(d2)) {
             // Match BigDecimal.compareTo, which treats signed zeros as equal.
-            if (d1 == 0.0d && d2 == 0.0d) {
-              return 0;
-            }
-            return Double.compare(d1, d2);
+            return d1 == d2 ? 0 : Double.compare(d1, d2);
           }
         }
         return getBigDecimal(val1).compareTo(getBigDecimal(val2));
