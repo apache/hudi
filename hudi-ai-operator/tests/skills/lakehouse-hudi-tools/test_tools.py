@@ -240,6 +240,96 @@ class WriterPropsFormatsTest(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 5)
 
 
+class WriterPropsSecretsTest(unittest.TestCase):
+
+    rows = WriterPropsTest.rows
+
+    def test_no_secret_is_shown_from_text_that_is_not_plain_properties(self):
+        key = "fs.s3a.secret.key"
+        texts = [
+            'df.write.format("hudi") \\\n  .option("%s", "SEKRET") \\\n  .save(p)\n' % key,
+            'x = df.write \\\n  .option("%s","SEKRET")\n' % key,
+            '(df.write.format("hudi")\n  .option("%s","SEKRET")\n  .option("a", "b"))\n' % key,
+            '  .option(\n    "%s",\n    "SEKRET"\n  )\n' % key,
+            '  .options(Map(\n    "a" -> "b",\n    "%s" -> "SEKRET"))\n' % key,
+            'opts = {\n  "%s": "SEKRET",\n  "password":\n    "SEKRET"\n}\n' % key,
+            'spark.conf.set("%s", "SEKRET")\n' % key,
+            "<property>\n<name>%s</name>\n<value>SEKRET</value>\n</property>\n" % key,
+            "<configuration><property><name>%s</name><value>SEKRET</value>\n" % key,
+            "a=1\n<property>\n<name>%s</name>\n<value>\nSEKRET SEKRET\n</value>\n" % key,
+            "run_sync_tool.sh --user hive --pass SEKRET\n",
+            "run_sync_tool.sh --user hive \\\n  --pass SEKRET \\\n  --database d\n",
+            "run_sync_tool.sh --user hive\n  --pass SEKRET\n  --database d\n",
+            "ssl.key=-----BEGIN PRIVATE KEY-----\nSEKRET\nSEKRET==\n-----END PRIVATE KEY-----\n",
+            "%s=\\\n  SEKRET\n" % key,
+            "a: b\npassword: |\n  SEKRET\n",
+            "a: b\npassword: |\n  SEKRET=\n",
+            "a: b\npassword: |\n  SEKRET==\n",
+            'val m = Map.of("a", "b", "password", "SEKRET")\n',
+            '{"a": {"b password": "SEKRET"}, "SEKRET x": 1}',
+            'x = o.option("fs.azure.account.key." + a, "SEKRET")\n',
+            'x = o.option("%s" , pw or "SEKRET")\n' % key,
+            'x = ("%s" -> pw, "SEKRET")\n' % key,
+            "- name: DB_PASSWORD\n  value: SEKRET\n",
+            'x=["--password", "SEKRET"]\n',
+            'x=[{"Name": "DB_PASSWORD", "Value": "SEKRET"}]\n',
+            '{"key": "%s", "value": "SEKRET"}' % key,
+            '{"a": [{"key": "%s", "value": "SEKRET"}]}' % key,
+            '{"password": {"key": "k", "value": "SEKRET"}}',
+            '{"dbSecret": {"name": "db", "value": "SEKRET"}}',
+            '{"db": {"pwd": {"key": "k", "value": "SEKRET"}}}',
+            '{"api": {"key": "SEKRET", "value": "x"}}',
+            "hoodie.url=jdbc:postgresql://DOM\\\\u:SEKRET@h/x\n",
+        ]
+        for text in texts:
+            for argv in ((), ("--format", "properties")):
+                with self.subTest(text=text, argv=argv):
+                    out, _ = self.rows(text, *argv)
+                    self.assertNotIn("SEKRET", json.dumps(out))
+
+    def test_lines_that_are_not_settings_are_listed_and_the_rest_is_read(self):
+        out, rows = self.rows('hoodie.a=1\ndf.write.format("hudi")\n  .option("x","y")\n'
+                              'bare\nhoodie.empty=\nhoodie.b 2\n"hoodie.c": 3\n')
+        self.assertEqual([(r["key"], r["value"], r["line"]) for r in rows], [
+            ("hoodie.a", "1", 1), ("hoodie.empty", "", 5), ("hoodie.b", "2", 6),
+            ("hoodie.c", "3", 7)])
+        self.assertEqual(out["warnings"], [
+            "3 line(s) not understood as properties and skipped: 2, 3, 4"])
+        out, rows = self.rows('{"hoodie.a": 1, "not a key": 2}')
+        self.assertEqual([(r["key"], r["value"]) for r in rows], [("hoodie.a", "1")])
+        self.assertEqual(out["warnings"], [
+            "1 entries skipped: the key is not a configuration name."])
+
+    def test_a_json_key_and_value_pair_is_one_setting(self):
+        out, rows = self.rows('{"a": {"key": "fs.s3a.secret.key", "value": "SEKRET"}, '
+                              '"b": {"Name": "hoodie.a", "Value": 1}, "c": {"value": 2}}')
+        self.assertEqual([(r["key"], r["value"], r["redacted"]) for r in rows], [
+            ("fs.s3a.secret.key", "***", True), ("hoodie.a", "1", False), ("c.value", "2", False)])
+        self.assertNotIn("warnings", out)
+
+    def test_many_flink_options_are_fast_and_keep_their_lines(self):
+        text = "WITH (\n" + "".join("'k%d' = 'v',\n" % i for i in range(60000)) + ")"
+        start = time.monotonic()
+        entries, _ = importlib.import_module("writer_props_read").parse_flink_with(text)
+        self.assertLess(time.monotonic() - start, 3)
+        self.assertEqual((entries[0], entries[-1]), (("k0", "v", 2), ("k59999", "v", 60001)))
+
+    def test_ordinary_values_are_shown_as_given(self):
+        values = {
+            "hoodie.datasource.write.recordkey.field": "id,token,user.token,ts",
+            "hoodie.write.schema": '{"fields":[{"name":"token","type":"string"},'
+                                   '{"name":"ts","type":"long"}]}',
+            "hoodie.deltastreamer.schemaprovider.registry.url": "https://h:8081,https://h2:8081",
+            "spark.driver.extraJavaOptions": "-Da=b -XX:+UseG1GC",
+            "spark.y": '{"fields":["token","id"]}',
+            "spark.z": "'token'",
+            "spark.x": '{"url":"https://x.com","email":"a@b.com"}',
+        }
+        _, rows = self.rows("".join("%s=%s\n" % kv for kv in values.items()))
+        self.assertEqual({r["key"]: r["value"] for r in rows}, values)
+        self.assertFalse(any(r["redacted"] for r in rows))
+
+
 class EnvironmentCheckTest(unittest.TestCase):
 
     def test_probe_and_cache(self):
@@ -412,6 +502,9 @@ class CatalogToolsTest(unittest.TestCase):
         self.catalog.fail = True
         out, _ = call("catalog_lookup", "--table", "db.t", "--catalog", "hms")
         self.assertEqual(out["rows"][0][1], "unreachable")
+        self.catalog.ping = mock.Mock(side_effect=cc.unreachable("it", OSError("password=S3")))
+        out, _ = call("catalog_lookup", "--table", "db.t", "--catalog", "hms")
+        self.assertEqual(out["rows"][0][-1], "Could not read it: OSError: password=***")
 
     def test_sync_validate_compares_each_fact(self):
         import sync_validate
@@ -457,6 +550,45 @@ class CatalogToolsTest(unittest.TestCase):
             out, _ = call("sync_validate", "--path", "s3://b/t", "--table", "db.t")
             self.assertEqual(out["error"]["code"], "CATALOG_NOT_REACHABLE")
 
+    def test_a_failed_partition_read_keeps_the_other_checks(self):
+        import sync_validate
+        self.catalog.partitions = mock.Mock(
+            side_effect=cc.unreachable("the fake metastore (listing partitions)", OSError("slow")))
+        for which in ("all", "hms"):
+            with self.subTest(catalog=which), \
+                    mock.patch.object(sync_validate, "Storage", FakeStorage):
+                out, code = call("sync_validate", "--path", "s3://b/t", "--table", "db.t",
+                                 "--catalog", which)
+                self.assertEqual(code, 0, out)
+                got = {r[3]: (r[4], r[5], r[6], r[7]) for r in out["rows"]}
+                self.assertEqual(got["columns"][0], "MATCH")
+                self.assertEqual(got["last_synced_commit"][:3], ("MISMATCH", "002", "003"))
+                self.assertEqual(got["partitions"], (
+                    "UNCHECKED", None, None,
+                    "Could not read the fake metastore (listing partitions): OSError: slow"))
+        out, _ = call("catalog_lookup", "--table", "db.t", "--catalog", "hms")
+        self.assertEqual([(r[1], r[3], r[11]) for r in out["rows"]], [("registered", "t", None)])
+        self.assertIn("listing partitions", out["warnings"][0])
+
+    def test_a_catalog_that_refuses_the_lookup_has_not_answered(self):
+        import sync_validate
+        denied = FakeCatalog({})
+        denied.get_table = mock.Mock(side_effect=cc.unreachable("Glue", OSError("denied")))
+        argv = ("--path", "s3://b/t", "--table", "db.t")
+        with mock.patch.object(sync_validate, "Storage", FakeStorage), \
+                mock.patch.object(cc, "configured") as configured:
+            configured.return_value = [("glue", denied, "configured")]
+            out, _ = call("sync_validate", *argv)
+            self.assertEqual(out["error"]["code"], "CATALOG_NOT_REACHABLE")
+            self.assertIn("glue not checked: Could not read Glue: OSError: denied",
+                          out["error"]["message"])
+            configured.return_value.append(("hms", FakeCatalog({}), "configured"))
+            out, _ = call("sync_validate", *argv)
+            self.assertEqual(out["error"]["code"], "TABLE_NOT_FOUND")
+            self.assertIn("the fake metastore has no registration of this table.",
+                          out["error"]["message"])
+            self.assertIn("glue not checked", out["error"]["message"])
+
     def test_table_detect_through_a_catalog(self):
         self.assertEqual(error_code("table_detect", "--catalog", "hms", "--table", "db.none"),
                          "TABLE_NOT_FOUND")
@@ -500,6 +632,31 @@ class CatalogFactsTest(unittest.TestCase):
         self.catalog._tables = {"db.m_ro": registration("m_ro", "s3://b/m", [])}
         args = table_detect.parser().parse_args(["--catalog", "hms", "--table", "db.m"])
         self.assertEqual(table_detect.resolve(args), ("s3://b/m", "hms:db.m_ro"))
+
+
+class IcebergCheckTest(unittest.TestCase):
+
+    def test_a_check_that_could_not_run_is_not_an_absent_table(self):
+        table_detect = importlib.import_module("table_detect")
+        missing = cc.lt.ToolError("TABLE_NOT_FOUND", "m", "r")
+        for present, code in ((None, "TABLE_NOT_READABLE"), (False, "TABLE_NOT_FOUND")):
+            with self.subTest(present=present), \
+                    mock.patch.object(cc.lt, "open_hudi_properties", side_effect=missing), \
+                    mock.patch.object(table_detect, "iceberg_metadata_present",
+                                      return_value=present):
+                self.assertEqual(error_code("table_detect", "--path", "s3a://b/t"), code)
+
+    @unittest.skipUnless(importlib.util.find_spec("pyarrow"), "needs pyarrow")
+    def test_hadoop_s3_schemes_are_read_as_s3(self):
+        from pyarrow import fs
+        table_detect = importlib.import_module("table_detect")
+        found = fs.FileInfo("b/t/metadata/v1.metadata.json", fs.FileType.File)
+        for path in ("s3a://b/t", "s3n://b/t", "S3A://b/t", "s3://b/t"):
+            with self.subTest(path=path), mock.patch.object(fs, "FileSystem") as filesystem:
+                filesystem.from_uri.return_value = (mock.Mock(), "b/t")
+                filesystem.from_uri.return_value[0].get_file_info.return_value = [found]
+                self.assertIs(table_detect.iceberg_metadata_present(path), True)
+                filesystem.from_uri.assert_called_once_with("s3://b/t")
 
 
 class CatalogClientTest(unittest.TestCase):
