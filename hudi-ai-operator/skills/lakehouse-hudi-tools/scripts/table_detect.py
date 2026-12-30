@@ -30,6 +30,7 @@ is checked here; the Iceberg tools read the rest.
 """
 
 import argparse
+import re
 import sys
 
 import catalog_client as cc
@@ -41,19 +42,21 @@ COLUMNS = ["format", "managed_by", "name", "table_type", "table_version",
 
 
 def iceberg_metadata_present(path):
-    """Whether ``<path>/metadata`` holds an Iceberg metadata file, by file name only."""
+    """Whether ``<path>/metadata`` holds an Iceberg metadata file, by file name only; None when
+    that could not be checked."""
     try:
         from pyarrow import fs as pafs
     except ImportError:
         return None
     try:
         if "://" in path:
-            filesystem, root = pafs.FileSystem.from_uri(path)
+            # Hadoop's names for S3, which pyarrow does not know
+            filesystem, root = pafs.FileSystem.from_uri(re.sub(r"(?i)^s3[an]://", "s3://", path))
         else:
             filesystem, root = pafs.LocalFileSystem(), path
         infos = filesystem.get_file_info(pafs.FileSelector(root.rstrip("/") + "/metadata",
                                                            allow_not_found=True))
-    except Exception:  # noqa: BLE001 - unreadable storage is reported by hudi-rs, not here
+    except Exception:  # noqa: BLE001 - whatever failed, the answer is unknown
         return None
     return any(i.base_name.endswith(".metadata.json") or i.base_name == "version-hint.text"
                for i in infos)
@@ -112,6 +115,11 @@ def execute(args):
         warnings.append("Could not check for Iceberg metadata at this location.")
 
     if hudi_table is None:
+        if iceberg is None:
+            raise lt.ToolError("TABLE_NOT_READABLE", "No Hudi table at this location, and it could "
+                               "not be checked for Iceberg metadata.",
+                               "Check read access and the storage settings for this path; the "
+                               "check needs pyarrow and a storage scheme that it reads.")
         if not iceberg:
             raise lt.ToolError("TABLE_NOT_FOUND", "No Hudi or Iceberg table at this location.",
                                "Check the path: a Hudi base path holds .hoodie, an Iceberg table "
