@@ -310,6 +310,7 @@ class HelperTest(unittest.TestCase):
             "<name>%s</name>\n  <value>S3 S3</value>" % key:
                 "<name>%s</name>\n  <value>***</value>" % key,
             "<password>S3 S3</password><a>1</a>": "<password>***</password><a>1</a>",
+            "<password>S3": "<password>***",
             '<property name="%s" value="S3"/>' % key: '<property name="%s" value=***/>' % key,
             # writer code
             '.option("%s", "S3").option("a", "b")' % key:
@@ -346,6 +347,7 @@ class HelperTest(unittest.TestCase):
                 "hoodie.table.recordkey.fields=id,token_id,ts", "columns: id, token, ts",
                 '{"fields":[{"name":"token","type":"string"},{"name":"ts","type":"long"}]}',
                 "fs.s3a.secret.key is set 2 times (line 1, line 2)", "std::token::Kind",
+                "replace <password> with yours",
                 "--path /t --limit 5", "passed: 3, compass=N", "a=1,b=(2),c={3}"):
             with self.subTest(text=text):
                 self.assertEqual(lt.redact(text), text)

@@ -475,7 +475,8 @@ _KEY = re.compile(r"[\w.\-]+")
 # conf['key'] = 'value', <name>key</name><value>value, name="key" value="value".
 _SEPARATOR = re.compile(r"\\*[\"'`]?\]?\s*(?:=>|->|:=|==?|:(?!:))|\s*</name>\s*<value>"
                         r"|[\"']\s+value\s*=")
-_ELEMENT = re.compile(r">(?=[^<]*</)")             # <password>value</password>
+# <password>value</password>, also cut before its end tag; not the placeholder <password>
+_ELEMENT = re.compile(r">(?=[^<]*</|[^<\s][^<]*\Z)")
 _END_TAG = re.compile(r"</[\w.\-]+>")
 _BLANKS = re.compile(r"\s+")
 # .option("key", "value"); a list of quoted names looks the same, so _mask_secret_values()
