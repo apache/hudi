@@ -18,6 +18,7 @@
 
 package org.apache.hudi.utilities.unstructured.embedding.audio;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
@@ -35,7 +36,8 @@ public final class TranscriptChunkValue implements TranscriptChunk {
   private final long lastSegment;
 
   /**
-   * @param timeMs   the chunk's start and end, in ms from the audio's start
+   * @param timeMs   the chunk's start and end, in ms on the video's timeline
+   * @param speakers the chunk's distinct speaker labels; copied, so a later change of the list does not reach the chunk
    * @param segments the first and last segment the chunk's utterances come from
    */
   public TranscriptChunkValue(long ordinal, String text, int tokenCount, Range timeMs, List<String> speakers, Range segments) {
@@ -44,12 +46,12 @@ public final class TranscriptChunkValue implements TranscriptChunk {
     this.tokenCount = tokenCount;
     this.startMs = timeMs.first;
     this.endMs = timeMs.last;
-    this.speakers = Collections.unmodifiableList(speakers);
+    this.speakers = Collections.unmodifiableList(new ArrayList<>(speakers));
     this.firstSegment = segments.first;
     this.lastSegment = segments.last;
   }
 
-  /** A closed range [first, last]. */
+  /** A first and a last value: the chunk's start and end time, or its first and last segment index. */
   public static final class Range {
     private final long first;
     private final long last;

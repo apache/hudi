@@ -29,8 +29,9 @@ import java.util.Iterator;
 
 /**
  * Normalises and packs the utterances of one video's segments into {@link TranscriptChunk}s, under the same
- * packing and tokenizer rules as the PDF chunker (hard capped word limit, default 256 tokens, at most 128
- * tokens of overlap; keys {@code ...chunk.max.tokens}, {@code ...chunk.overlap.tokens}, {@code ...chunk.tokenizer.*}).
+ * packing and tokenizer rules as the PDF chunker (hard capped word limit, default 256 tokens, an overlap of at most half
+ * the token limit, by default the smaller of that and 128; keys {@code ...chunk.max.tokens}, {@code ...chunk.overlap.tokens},
+ * {@code ...chunk.tokenizer.*}).
  * The default is {@link TranscriptPacker}.
  *
  * <p>Contract:
@@ -42,11 +43,15 @@ import java.util.Iterator;
  *       prep run that reads it);</li>
  *   <li>bounded: the chunker pulls utterances only while it needs text and holds a working set fixed by the table's chunk
  *       settings, never by the video: for {@link TranscriptPacker}, the PDF chunker's pull rule (pending text below two
- *       windows of {@code chunk.window.max.chars} before a pull), the overlap and one utterance read ahead — never the
+ *       windows of {@code chunk.window.max.chars} before a pull), the overlap and one utterance read ahead, never the
  *       video's whole transcript;</li>
- *   <li>any failure, a {@link Tokenizer} failure included, is a content failure of the video (its quarantine entry in data prep),
- *       except an {@link IllegalArgumentException} from {@link #chunks} itself, which refuses the chunker's settings and fails
- *       the task; the caller always closes the iterator.</li>
+ *   <li>failures: a retryable {@link Tokenizer} failure
+ *       ({@link org.apache.hudi.utilities.unstructured.embedding.text.TokenizerException.Kind#RETRYABLE}) fails the whole
+ *       preprocessing round, and what {@code utterances} throws is classified by the caller (it may be an interruption of the
+ *       prep run), so the chunker lets both propagate, or keeps them in the cause chain of what it throws; an
+ *       {@link IllegalArgumentException} from {@link #chunks} itself refuses the chunker's settings and fails the task; any other
+ *       failure of the chunker's own, a permanent {@link Tokenizer} failure included, is a content failure of the video (its
+ *       quarantine entry in data prep); the caller always closes the iterator.</li>
  * </ul>
  */
 @PublicAPIClass(maturity = ApiMaturityLevel.EVOLVING)

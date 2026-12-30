@@ -26,7 +26,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 
 /**
  * The transcript segment value type: it keeps its speaker, text and times, its confidence may be null, and it refuses an empty or
- * null speaker, a null text, a negative or inverted time span and a confidence above 1.
+ * null speaker, a null text, a negative or inverted time span and a confidence outside [0, 1].
  */
 class TestTranscriptSegment {
 
@@ -46,5 +46,6 @@ class TestTranscriptSegment {
     assertThrows(IllegalArgumentException.class, () -> new TranscriptSegment("spk_0", "x", -1, 1, null));
     assertThrows(IllegalArgumentException.class, () -> new TranscriptSegment("spk_0", "x", 5, 4, null));
     assertThrows(IllegalArgumentException.class, () -> new TranscriptSegment("spk_0", "x", 0, 1, 1.5f));
+    assertThrows(IllegalArgumentException.class, () -> new TranscriptSegment("spk_0", "x", 0, 1, -0.1f));
   }
 }

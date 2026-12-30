@@ -30,8 +30,7 @@ import java.io.IOException;
  * Speech-to-text for ONE bounded {@link AudioSegment}: yields the speaker-labelled utterances of that segment
  * (a text chunk contains at least speaker and content); the default is whisper. Whether the engine is a local library or a provider endpoint is an operator decision;
  * both fit this seam. It takes one segment rather than the whole media, so no call ever needs
- * more than {@link AudioConfigKeys#SEGMENT_MAX_BYTES} of audio, unlike the whole-media
- * {@code prep.video.Transcriber} skeleton it superseded (retired).
+ * more than {@link AudioConfigKeys#SEGMENT_MAX_BYTES} of audio.
  *
  * <p>Contract:
  * <ul>
@@ -44,10 +43,15 @@ import java.io.IOException;
  *   <li>failures: an {@link IOException} interrupts the prep run (endpoint unavailable, throttled, timed out, payload read:
  *       nothing is committed and the rerun transcribes the video again), so an implementation must NOT let an engine's data
  *       error (an audio the engine refuses or cannot decode) surface as an {@link IOException}: it throws
- *       {@link IllegalStateException} or another non-IO exception for it, a content failure of the video (its quarantine entry); an
- *       {@link IllegalArgumentException} from {@code transcribe()} itself is a configuration error and fails the task; a
+ *       {@link IllegalStateException} or another non-IO exception for it, a content failure of the video (its quarantine entry);
+ *       the returned iterator cannot throw an {@link IOException}, so an interruption met while iterating is thrown as an
+ *       {@link java.io.UncheckedIOException}; an
+ *       {@link IllegalArgumentException} from {@code transcribe()} itself is a configuration error and fails the task, so an
+ *       implementation that builds its {@link TranscriptSegment}s inside {@code transcribe()} must not let the
+ *       {@link IllegalArgumentException} their constructor throws for a malformed utterance of the engine (an inverted span, a
+ *       confidence outside {@code [0, 1]}) escape it: that is a content failure, rethrown as an {@link IllegalStateException}; a
  *       failure of the engine's own runtime that cannot be told from a data error, or a segment that breaks what the segment
- * source promises, is a {@code PrepPlatformException}, which fails the round (class P). The caller always closes the
+ *       source promises, is a {@code PrepPlatformException}, which fails the round. The caller always closes the
  *       iterator.</li>
  * </ul>
  */

@@ -40,8 +40,8 @@ public final class AudioRows {
 
   /**
    * Format of the audio logic version: segment source logic, transcriber id, chunker logic, tokenizer id, and where speech is
-   * written ({@code speech=prep-v1}: by data prep with the video's frames). It is part of the table's preprocessing style.
-   * A change is not detected; use a new table for a different preprocessing style. It does not join a model column's identity,
+   * written ({@code speech=prep-v1}: by data prep with the video's frames). It is part of the table's preprocessing style:
+   * a table keeps one style, so a different one needs a new table. It does not join a model column's identity,
    * because the transcript text it produces is persisted in
    * {@code prepared_text_chunk}.
    */
@@ -53,7 +53,10 @@ public final class AudioRows {
   /** Aux key, on speech rows: the latest end of the chunk's utterances, ms on the video's timeline. */
   public static final String AUX_END_MS = "end_ms";
 
-  /** Aux key, on speech rows: distinct speaker labels of the chunk, comma-separated, in order of first appearance. */
+  /**
+   * Aux key, on speech rows: distinct speaker labels of the chunk, comma-separated, in order of first appearance; a label
+   * holds no comma ({@link SpeakerLabels}).
+   */
   public static final String AUX_SPEAKERS = "speakers";
 
   /** Aux key, on speech rows: whether speaker labels are per segment or per file ({@code segment} | {@code file}). */

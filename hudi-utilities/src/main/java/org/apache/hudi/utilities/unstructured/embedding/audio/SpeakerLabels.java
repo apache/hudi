@@ -28,8 +28,9 @@ package org.apache.hudi.utilities.unstructured.embedding.audio;
  * <p>The diarization seam: a transcriber that does separate speakers puts its own label on each
  * {@link org.apache.hudi.utilities.unstructured.embedding.audio.TranscriptSegment} and declares, through
  * {@link SegmentTranscriber#fileScopedSpeakers()}, whether a label names the same person across the video's segments
- * ({@code file}) or only within one segment ({@code segment}). A label is a generic id: no whitespace, control char or
- * bracket ({@link TranscriptPacker} fails the video otherwise); the chunker writes the label as it arrives and data prep records
+ * ({@code file}) or only within one segment ({@code segment}). A label is a generic id: no whitespace, control char,
+ * bracket or comma (a chunk's labels are stored comma-separated in {@link AudioRows#AUX_SPEAKERS}), and the chunker fails the
+ * video otherwise; the chunker writes the label as it arrives and data prep records
  * the scope; nothing else changes when a diarizer arrives.
  */
 public final class SpeakerLabels {

@@ -21,7 +21,7 @@ package org.apache.hudi.utilities.unstructured.embedding.audio;
 import org.apache.hudi.exception.HoodieException;
 
 /**
- * A transcript packing failure of one video (a tokenizer failure, a limit the packer guarantees breached, an utterance above
+ * A transcript packing failure of one video (a permanent tokenizer failure, a limit the packer guarantees breached, an utterance above
  * the page char cap): a content failure, so data prep quarantines the video.
  */
 public class TranscriptPackingException extends HoodieException {

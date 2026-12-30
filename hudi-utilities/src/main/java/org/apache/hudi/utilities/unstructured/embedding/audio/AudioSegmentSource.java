@@ -28,15 +28,13 @@ import java.io.IOException;
 
 /**
  * Demux, decode, resample and voice-activity steps for ONE video: turns its audio track into bounded
- * {@link AudioSegment}s, one at a time ("Process audio -> text chunk, chunk id, fid"; "memory usage must be
- * hard capped regardless of the file size"). The audio counterpart of the video frame seam
- * The real implementation decodes with FFmpeg through JavaCV; a stub
- * row may return fixed segments.
+ * {@link AudioSegment}s, one at a time, so memory stays capped regardless of the file size. The default
+ * implementation decodes with FFmpeg through JavaCV; a test stub may return fixed segments.
  *
  * <p>Contract:
  * <ul>
  *   <li>{@link #logicVersion()} names the logic and its style-relevant settings, never the class; it is part of
- *       the audio logic version recorded on every transcript row ({@link AudioRows#AUX_AUDIO_LOGIC});</li>
+ *       the audio logic version ({@link AudioRows#AUDIO_LOGIC_FORMAT});</li>
  *   <li>{@link #validate} runs on the driver before any Spark work; an {@link IllegalArgumentException} names the key;</li>
  *   <li>{@link #segments} streams: each {@code next()} decodes only as far as the next segment, so heap and native memory
  *       stay bounded by one decode window plus one segment payload, independent of the video's length;</li>

@@ -27,8 +27,8 @@ import java.util.List;
  * <p>The row it becomes: {@code source_path_sha}, {@code modality = text}, {@code chunk_id =
  * ordinal()} (dense from 0 per video, like a PDF chunk), {@code prepared_text_chunk = text()},
  * {@code chunk_token_count = tokenCount()}, and aux {@link AudioRows#AUX_START_MS}, {@link AudioRows#AUX_END_MS},
- * {@link AudioRows#AUX_SPEAKERS}, {@link AudioRows#AUX_SPEAKER_SCOPE}, {@link AudioRows#AUX_FIRST_SEGMENT}, {@link AudioRows#AUX_LAST_SEGMENT},
- * {@link AudioRows#AUX_AUDIO_LOGIC}.
+ * {@link AudioRows#AUX_SPEAKERS}, {@link AudioRows#AUX_SPEAKER_SCOPE}, {@link AudioRows#AUX_FIRST_SEGMENT} and
+ * {@link AudioRows#AUX_LAST_SEGMENT}.
  */
 public interface TranscriptChunk {
 
