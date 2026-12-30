@@ -42,6 +42,9 @@ than one writer and record that as an assumption. A missing lock causes silent d
 A separate job adds a second writer and needs a lock. Suggest one only when the ingestion job
 cannot absorb the work, and say what it costs.
 
+If a rare job only sends corrections, ask whether it could send them through the same source as the
+main job. That leaves one writer and needs no lock.
+
 ## Choose the mode
 
 | Writers | Mode |
@@ -106,6 +109,8 @@ For more than one process add these to the writer group in `design.json`:
 
 - List every writer, and state in `operations` that **each one needs these same settings**, and
   that they must change together.
+- With a record-level index on Hudi 1.2.0 or later, also set `hoodie.metadata.auto.delete.partitions`
+  to `false`. Otherwise a job that lacks the index settings can delete the index.
 - Add to `risks` that a losing writer fails with a write conflict and the job must retry.
 - Leave `hoodie.write.lock.conflict.resolution.strategy` out. Hudi chooses it from the index type.
 - For one process, say that no lock service is needed and that adding a second job later means

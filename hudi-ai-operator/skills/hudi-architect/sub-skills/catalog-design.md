@@ -57,6 +57,9 @@ Then check whether the name is free:
 python3 "$hudi_tools_dir/scripts/catalog_lookup.py" --table "$database.$table"
 ```
 
+For a Hive metastore that this machine is not configured for, add `--metastore-uri "$uri"`. For Glue
+in another region, add `--glue-region "$region"`.
+
 | `status` | Meaning |
 | --- | --- |
 | `not_registered` | The name is free in that catalog |
@@ -69,6 +72,8 @@ A merge-on-read table also uses the `_ro` and `_rt` names. The lookup checks tho
 
 - **Hive metastore:** set `hoodie.datasource.hive_sync.mode` to `hms` and
   `hoodie.datasource.hive_sync.metastore.uris`. Without a mode, Spark falls back to JDBC.
+- **Glue:** set `hoodie.datasource.hive_sync.database` and `hoodie.datasource.hive_sync.table`. It uses
+  the same names as Hive but needs no mode or metastore address.
 - **Glue, or frequent commits:** set `hoodie.datasource.meta_sync.condition.sync` to `true`, so the
   catalog changes only when the schema or the partitions do.
 - **BigQuery:** set `hoodie.gcp.bigquery.sync.use_bq_manifest_file` to `true` and hive-style
@@ -77,8 +82,9 @@ A merge-on-read table also uses the `_ro` and `_rt` names. The lookup checks tho
   `hoodie.datasource.hive_sync.partition_extractor_class` out. With several partition columns,
   make sure no single value contains a `/`, or it is split into extra columns. Use `yyyy-MM-dd`.
 
-Turn sync on with `hoodie.datasource.meta.sync.enable`. For Hudi Streamer use `--enable-sync` and
-`--sync-tool-classes` instead. Check any other setting with
+A Spark job turns sync on with `hoodie.datasource.meta.sync.enable`. Hudi Streamer uses the flags
+`--enable-sync` and `--sync-tool-classes`. If only the Streamer syncs, leave that property out of the
+bundle and put the flags in `operations`. Check any other setting with
 [`config_lookup.py`](concurrency-design.md#choose-the-lock-provider).
 
 ## Say what gets registered
