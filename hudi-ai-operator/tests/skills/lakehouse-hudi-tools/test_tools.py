@@ -275,6 +275,10 @@ class WriterPropsSecretsTest(unittest.TestCase):
             'x=[{"Name": "DB_PASSWORD", "Value": "SEKRET"}]\n',
             '{"key": "%s", "value": "SEKRET"}' % key,
             '{"a": [{"key": "%s", "value": "SEKRET"}]}' % key,
+            '{"password": {"key": "k", "value": "SEKRET"}}',
+            '{"dbSecret": {"name": "db", "value": "SEKRET"}}',
+            '{"db": {"pwd": {"key": "k", "value": "SEKRET"}}}',
+            '{"api": {"key": "SEKRET", "value": "x"}}',
             "hoodie.url=jdbc:postgresql://DOM\\\\u:SEKRET@h/x\n",
         ]
         for text in texts:

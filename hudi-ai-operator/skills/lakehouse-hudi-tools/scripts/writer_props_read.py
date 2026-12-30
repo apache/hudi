@@ -310,9 +310,10 @@ def parse_json(text):
         if isinstance(value, dict):
             names = {str(k).lower(): k for k in value}
             name = names.get("key", names.get("name"))
-            if "value" in names and isinstance(value.get(name), str):
+            if "value" in names and isinstance(value.get(name), str) and \
+                    not is_secret(prefix + "." + name):
                 # {"key": "a", "value": "b"} is the setting a = b
-                walk(value[name], value[names["value"]])
+                walk(prefix if is_secret(prefix) else value[name], value[names["value"]])
                 value = {k: v for k, v in value.items() if k not in (name, names["value"])}
             for k, v in value.items():
                 walk(prefix + "." + str(k) if prefix else str(k), v)
