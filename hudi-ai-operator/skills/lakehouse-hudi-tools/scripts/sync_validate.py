@@ -163,7 +163,13 @@ def validate(reg, storage, path, catalog, max_partitions, rows):
     if not partition_keys and not storage.partition_fields:
         check(rows, reg, "partitions", True, [], [], "not partitioned")
         return
-    parts, more = catalog.partitions(reg.database, reg.name, max_partitions)
+    try:
+        parts, more = catalog.partitions(reg.database, reg.name, max_partitions)
+    except lt.ToolError as exc:
+        if exc.code != "CATALOG_NOT_REACHABLE":
+            raise
+        check(rows, reg, "partitions", None, None, None, lt.redact(exc.message))
+        return
     if more:
         check(rows, reg, "partitions", None, None, None,
               "more than %d registered partitions; raise --max-partitions (the Hive metastore "
@@ -197,7 +203,6 @@ def execute(args):
             continue
         try:
             catalog.ping()
-            answered += 1
             if args.table:
                 regs = [t for t in (catalog.get_table(database, n) for n in
                                     cc.candidate_names(name)) if t is not None]
@@ -205,6 +210,7 @@ def execute(args):
                 import catalog_lookup
                 regs = catalog_lookup.find_by_path(catalog, args.path, args.database,
                                                    args.max_tables, warnings)
+            answered += 1
             if not regs:
                 warnings.append("%s has no registration of this table." % catalog.where)
             for reg in regs:
@@ -218,13 +224,14 @@ def execute(args):
         finally:
             catalog.close()
     if not answered:
-        raise lt.ToolError("CATALOG_NOT_REACHABLE", "No catalog could be read, so no "
-                           "registration of this table was checked.",
+        raise lt.ToolError("CATALOG_NOT_REACHABLE", " ".join(
+            ["No catalog could be read, so no registration of this table was checked."] + warnings),
                            "Check the catalog addresses and credentials; catalog_lookup.py "
                            "shows the status of each catalog.")
     if not checked:
-        raise lt.ToolError("TABLE_NOT_FOUND", "No reachable catalog has a registration of this "
-                           "table to compare.", "Check the catalog address and the table name; "
+        raise lt.ToolError("TABLE_NOT_FOUND", " ".join(
+            ["No catalog that could be read has a registration of this table."] + warnings),
+                           "Check the catalog address and the table name; "
                            "catalog_lookup.py lists what each catalog holds.")
     return lt.result(COLUMNS, rows, table=lt.table_identity(storage.table), warnings=warnings)
 
