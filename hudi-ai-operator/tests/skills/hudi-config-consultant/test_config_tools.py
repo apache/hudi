@@ -685,6 +685,37 @@ class TestReview(unittest.TestCase):
         for props in ({}, {"write.tasks": 2}, {"compaction.trigger.strategy": "time_elapsed", trigger: "NUM_COMMITS"}):
             self.assertIn(("GATE_OFF", seconds), findings({seconds: 20, **props}, engine="flink"))
 
+    def test_spark_global_record_index_gate(self):
+        writer = {INDEX: "GLOBAL_RECORD_LEVEL_INDEX"}
+        enabled = "hoodie.metadata.global.record.level.index.enable"
+        legacy = "hoodie.metadata.record.index.enable"
+        metadata = "hoodie.metadata.enable"
+        for extra, gate in [
+                ({}, enabled), ({enabled: "false"}, enabled), ({INDEX: "RECORD_INDEX"}, enabled),
+                ({enabled: "true", metadata: "false"}, metadata), ({legacy: "true", metadata: "false"}, metadata),
+                ({enabled: "true"}, None), ({legacy: "true"}, None), ({enabled: "false", legacy: "true"}, None),
+                ({"hoodie.index.class": "custom.Index"}, None), ({INDEX: "RECORD_LEVEL_INDEX"}, None),
+                ({"_hoodie.spark.sql.merge.into.prepped": "true"}, None)]:
+            with self.subTest(extra=extra):
+                rows, _ = review(BUNDLED, {**writer, **extra}, {}, "spark")
+                self.assertEqual([r[1:4] for r in rows if r[0] == "GATE_OFF"],
+                                 [["writer", INDEX, gate]] if gate else [])
+        for engine in (None, "flink", "java"):
+            self.assertNotIn(("GATE_OFF", INDEX), findings(writer, engine=engine))
+        old = Catalog({"schemaVersion": 3, "hudiVersion": "1.0.0", "configs": [
+            {"key": INDEX}, {"key": legacy, "defaultValue": "false"}]})
+        rows, _ = review(old, {INDEX: "RECORD_INDEX"}, {}, "spark")
+        self.assertEqual([r[:4] for r in rows], [["GATE_OFF", "writer", INDEX, legacy]])
+
+    def test_spark_existing_record_index(self):
+        writer = {INDEX: "GLOBAL_RECORD_LEVEL_INDEX", "hoodie.metadata.auto.delete.partitions": "false"}
+        partitions = "hoodie.table.metadata.partitions"
+        stored = {partitions: "files, record_index"}
+        self.assertNotIn(("GATE_OFF", INDEX), findings(writer, stored))
+        self.assertIn(("GATE_OFF", INDEX), findings({**writer, "hoodie.metadata.enable": "false"}, stored))
+        self.assertIn(("GATE_OFF", INDEX), findings({INDEX: "GLOBAL_RECORD_LEVEL_INDEX"}, stored))
+        self.assertIn(("GATE_OFF", INDEX), findings(writer, {partitions + ".inflight": "record_index"}))
+
     def test_metadata_gates(self):
         streaming = "hoodie.metadata.streaming.write.enabled"
         column, partition = "hoodie.metadata.index.column.stats.enable", "hoodie.metadata.index.partition.stats.enable"

@@ -345,6 +345,21 @@ def check_table(settings):
             yield ["CONTRADICTION", "writer", key, persisted, "Writer and table settings differ."]
 
 
+def spark_global_record_index_flag(settings):
+    """Return the catalog key for the built-in index selected by SparkHoodieIndexFactory."""
+    kind = settings.writer.get("hoodie.index.type")
+    if not settings.spark or kind not in ("GLOBAL_RECORD_LEVEL_INDEX", "RECORD_INDEX"):
+        return None
+    # Both the SQL merge proxy and a custom index class take precedence over the type.
+    prepped = settings.raw_writer.get("_hoodie.spark.sql.merge.into.prepped")
+    if settings.get("hoodie.index.class") or str(prepped).lower() == "true":
+        return None
+    enabled = "hoodie.metadata.global.record.level.index.enable"
+    if kind == "RECORD_INDEX" and enabled not in settings.catalog.entries:
+        return "hoodie.metadata.record.index.enable"
+    return enabled
+
+
 def metadata_gates(settings):
     """Check explicitly enabled features against metadata writer and table prerequisites."""
     writer, table = settings.writer, settings.table
@@ -357,6 +372,22 @@ def metadata_gates(settings):
     partitions = "hoodie.metadata.index.partition.stats.enable"
     streaming = "hoodie.metadata.streaming.write.enabled"
     concurrency = "hoodie.metadata.write.concurrency.mode"
+
+    global_index = spark_global_record_index_flag(settings)
+    if global_index:
+        if flag(metadata) == "false":
+            yield ["GATE_OFF", "writer", "hoodie.index.type", metadata,
+                   "The global record index requires the metadata table."]
+        elif flag(global_index) == "false":
+            # Spark can still use a completed record_index partition protected from automatic deletion.
+            built = table.get("hoodie.table.metadata.partitions") or ""
+            retained = (flag("hoodie.metadata.auto.delete.partitions") == "false"
+                        and "record_index" in map(str.strip, built.split(",")))
+            if not retained:
+                yield ["GATE_OFF", "writer", "hoodie.index.type", global_index,
+                       "The writer does not enable the global record index. "
+                       "Spark may fall back to GLOBAL_SIMPLE if the index is unavailable."]
+
     version = settings.version
     fields = table.get("hoodie.table.partition.fields", writer.get(PARTITION_PATH))
     unpartitioned = (fields is not None and not partition_names(fields)) or settings.table_keygen in (

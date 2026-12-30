@@ -239,6 +239,14 @@ metadata indexes, streaming metadata writes, compaction triggers, cleaning and a
 conflicting aliases and writer/table mismatches. The review leaves arbitrary Java gate
 expressions unevaluated. Zero findings apply only to the supplied settings and checked rules.
 
+To build Spark's `GLOBAL_RECORD_LEVEL_INDEX` (formerly `RECORD_INDEX`), enable both
+`hoodie.metadata.enable` and `hoodie.metadata.global.record.level.index.enable`.
+The latter defaults to false and accepts the legacy key `hoodie.metadata.record.index.enable`.
+With metadata enabled and `hoodie.metadata.auto.delete.partitions=false`, Spark can reuse
+a completed `record_index` partition listed in `hoodie.table.metadata.partitions`.
+`GATE_OFF` identifies the disabled prerequisite. Spark can fall back to `GLOBAL_SIMPLE`
+when the index is unavailable.
+
 The concurrency checks follow `HoodieWriteConfig.Builder.validate()`. Early conflict
 detection requires optimistic concurrency control. Non-blocking concurrency control
 requires a merge-on-read table and a simple bucket index. The metadata table is exempt
