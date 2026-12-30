@@ -23,6 +23,7 @@ import decimal
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -251,14 +252,14 @@ class HelperTest(unittest.TestCase):
             "password => 'S'": "password => ***",
             "AccountEndpoint=x;AccountKey=S;": "AccountEndpoint=x;AccountKey=***;",
             "sv=2020&sig=S": "sv=2020&sig=***",
-            "Authorization: Bearer ya29.abcdefgh": "Authorization: *** ***",
+            "Authorization: Bearer ya29.abcdefgh": "Authorization: ***",
             "header Bearer ya29.abcdefgh": "header Bearer ***",
             "api_key=S apikey=S": "api_key=*** apikey=***",
             "-----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----": "***",
             "key " + FAKE_KEY_ID + " used": "key *** used",
             "s3a://" + FAKE_KEY_ID + ":wJalrXUtn/FEMI@bucket/t": "s3a://***@bucket/t",
             "hdfs://nn:8020/data/x@archive": "hdfs://nn:8020/data/x@archive",
-            "Authorization: Basic dXNlcjpwYXNz": "Authorization: *** ***",
+            "Authorization: Basic dXNlcjpwYXNz": "Authorization: ***",
             "header Basic dXNlcjpwYXNz": "header Basic ***",
             "fs.azure.sas.c.a=sig=abc&sv=1": "fs.azure.sas.c.a=***&sv=1",
             "sig=abc&sv=1": "sig=***&sv=1",
@@ -275,6 +276,176 @@ class HelperTest(unittest.TestCase):
         for text, expected in cases.items():
             with self.subTest(text=text):
                 self.assertEqual(lt.redact(text), expected)
+
+    def test_redact_finds_every_pair_and_masks_its_whole_value(self):
+        key = "fs.s3a.secret.key"
+        cases = {
+            # a plain key in front
+            "unrecognized arguments: %s=S3" % key: "unrecognized arguments: %s=***" % key,
+            "Config error: password=S3": "Config error: password=***",
+            "options: {'password': 'S3'}": "options: {'password': ***}",
+            "HudiError: password=S3": "HudiError: password=***",
+            "a=b=password=S3": "a=b=password=***",
+            "conf: x: %s: S3, y: 1" % key: "conf: x: %s: ***, y: 1" % key,
+            # commas, brackets and quotes inside a value
+            "password=S3,S3 x=1": "password=*** x=1",
+            "password=S3)S3;S3</S3": "password=***",
+            "x password=a,user=bob": "x password=***,user=bob",
+            "(password=S3) [token=S3]": "(password=***) [token=***]",
+            "password='S3 it''s S3' x": "password=*** x",
+            'password="S3\\"S3" x': "password=*** x",
+            'password="""S3""" x': "password=*** x",
+            "password=it's x=1": "password=*** x=1",
+            'password="S3 never closed S3': "password=***",
+            'curl -H "X-Api-Key: S3" https://h': 'curl -H "X-Api-Key: ***" https://h',
+            "Authorization: Digest username=\"S3\", response=\"S3\"\nx=1":
+                "Authorization: ***\nx=1",
+            # JSON: compact, nested, escaped, a list, an object
+            '{"note":"password=S3","email":"a@b.com"}': '{"note":"password=***","email":"a@b.com"}',
+            '{"a":{"b.password":"S3","c":1}}': '{"a":{"b.password":***,"c":1}}',
+            '"{\\"token\\":\\"S3\\",\\"a\\":\\"b\\"}"': '"{\\"token\\":***,\\"a\\":\\"b\\"}"',
+            '{"tokens": ["S3", "S3"], "a": 1}': '{"tokens": ***, "a": 1}',
+            '{"credentials":{"id":"S3","v":"S}3"},"a":1}': '{"credentials":***,"a":1}',
+            # XML
+            "<name>%s</name>\n  <value>S3 S3</value>" % key:
+                "<name>%s</name>\n  <value>***</value>" % key,
+            "<password>S3 S3</password><a>1</a>": "<password>***</password><a>1</a>",
+            "<password>S3": "<password>***",
+            '<property name="%s" value="S3"/>' % key: '<property name="%s" value=***/>' % key,
+            # writer code
+            '.option("%s", "S3").option("a", "b")' % key:
+                '.option("%s", ***).option("a", "b")' % key,
+            '.option("password","S3")': '.option("password",***)',
+            ".option(\n  '%s',\n  'S3')" % key: ".option(\n  '%s',\n  ***)" % key,
+            '.option(key="password", value="S3")': '.option(key="password", value=***)',
+            'Map("a" -> "b", "password" -> "S3")': 'Map("a" -> "b", "password" -> ***)',
+            'Map.of("a", "b", "%s", "S3")' % key: 'Map.of("a", "b", "%s", ***)' % key,
+            "conf['%s'] = 'S3'" % key: "conf['%s'] = ***" % key,
+            # command line
+            "--user hive --pass S3 --x 1": "--user hive --pass *** --x 1",
+            "--password 'S3 S3' --x 1": "--password *** --x 1",
+            "--password S3,S3 --x 1": "--password *** --x 1",
+            "['--password', 'S3', '--x']": "['--password', ***, '--x']",
+            "-D%s=S3 -Dx=1" % key: "-D%s=*** -Dx=1" % key,
+            "DB_PWD=S3 spark.db.pass=S3 X=1": "DB_PWD=*** spark.db.pass=*** X=1",
+            # several lines
+            "password:\n  S3\nx: 1": "password:\n  ***\nx: 1",
+            "x password=\n\nS3": "x password=\n\n***",
+            "password = \u00a0S3": "password = \u00a0***",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(lt.redact(text), expected)
+                self.assertEqual(lt.redact(expected), expected)
+
+    def test_redact_keeps_ordinary_text(self):
+        for text in (
+                '{"url":"https://x.com","email":"a@b.com"}', "https://x.com,a@b.com",
+                '{"url":"https://x.com:8443","email":"a@b.com"}',
+                '[{"u":"http://h:80"},{"e":"a@b"}]',
+                "{'u': 'thrift://h:9083','e':'a@b.com'}", "https://x.com?to=a@b.com",
+                '["https://x.com","s3://b/t"]',
+                "hoodie.table.recordkey.fields=id,token_id,ts", "columns: id, token, ts",
+                'select("token", "user_id")', "pass=3 fail=0", '["token","id"]',
+                "open s3://b/t/region=eu/f.parquet",
+                '{"fields":[{"name":"token","type":"string"},{"name":"ts","type":"long"}]}',
+                "fs.s3a.secret.key is set 2 times (line 1, line 2)",
+                "replace <password> with yours",
+                "--path /t --limit 5", "passed: 3, compass=N", "a=1,b=(2),c={3}"):
+            with self.subTest(text=text):
+                self.assertEqual(lt.redact(text), text)
+                self.assertEqual(lt.redact_uri(text), text)
+
+    def test_uri_credentials_beside_other_text(self):
+        cases = {
+            '{"a":"s3://u:S3@b/t","email":"a@b.com"}': '{"a":"s3://***@b/t","email":"a@b.com"}',
+            "s3://u:p,S3@b/t": "s3://***@b/t",
+            's3://u:p"S3@b/t': "s3://***@b/t",
+            "http://u:S3@[::1]:80/x": "http://***@[::1]:80/x",
+            '{"a":"https:\\/\\/u:S3@h"}': '{"a":"https:\\/\\/***@h"}',
+            "https://ghp_S3@h/r": "https://***@h/r",
+            "https://h/t?sig=S3,S3&x=1": "https://h/t?sig=***&x=1",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(lt.redact_uri(text), expected)
+                self.assertEqual(lt.redact(text), expected)
+
+    def test_a_secret_with_any_character_is_masked(self):
+        for char in "\"',;|<>()[]{}\\?#&=:%$!*+`~^":
+            for text in ("https://a%sb:S3@h/x", "https://%sb:S3@h/x", "https://a%s:S3@h/x",
+                         "s3a://k:12%sS3@b/x", "s3a://k:S3%sS3@b/x"):
+                # An empty user, and a port before a query, are not credentials.
+                if (text[8:9], char) == ("%", ":") or (char in "?#" and ":12" in text):
+                    continue
+                with self.subTest(text=text % char):
+                    scheme = text.partition("//")[0]
+                    host = text.rpartition("@")[2]
+                    self.assertEqual(lt.redact_uri(text % char), "%s//***@%s" % (scheme, host))
+                    self.assertEqual(lt.redact(text % char), "%s//***@%s" % (scheme, host))
+        for text in ("password::S3", 'password="x"/S3', "password: Bearer S3S3S3S3S3",
+                     "password=S3,b=S3", "x?password=S3,b=S3", '--password S3",S3',
+                     "password=***-S3", 'password=S3":S3', "password=S3</S3>", "--password (S3)S3",
+                     "x password=\u00a0S3", "x password=\n\nS3", '"--password S3","S3 --n x"',
+                     '"a=x;password=S3}:{S3\"S3;n=x"', '"https://a:S3\",\"S3/@h/x"'):
+            with self.subTest(text=text):
+                self.assertNotIn("S3", lt.redact(text))
+
+    def test_a_secret_name_that_is_itself_a_value(self):
+        cases = {
+            '{"key":"fs.s3a.secret.key","value":"S3"}': '{"key":"fs.s3a.secret.key","value":***}',
+            '[{"Name":"DB_PASSWORD","Value":"S3"},{"Name":"A","Value":"b"}]':
+                '[{"Name":"DB_PASSWORD","Value":***},{"Name":"A","Value":"b"}]',
+            "- name: DB_PASSWORD\n  value: S3\n- name: A":
+                "- name: DB_PASSWORD\n  value: ***\n- name: A",
+            'val password: String = "S3"': "val password: ***",
+            'password: str | None = "S3"; x = 1': "password: ***; x = 1",
+            'password: Optional[str] = "S3"': "password: ***",
+            'val password: Option[String] = Some("S3")': "val password: ***)",
+            "open s3://b/t/token=abc": "open s3://b/t/token=***",
+            '"s3://b/token=abc", "x"': '"s3://b/token=***", "x"',
+            'o.option("fs.azure.account.key." + a, "S3").save()':
+                'o.option("fs.azure.account.key." ***).save()',
+            'o.option("fs.s3a.secret.key" , pw or "S3").save()':
+                'o.option("fs.s3a.secret.key" , ***).save()',
+            "open s3://b/t/token=abc/ds=x/f.parquet": "open s3://b/t/token=***/ds=x/f.parquet",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(lt.redact(text), expected)
+                self.assertEqual(lt.redact(expected), expected)
+
+    def test_long_text_is_redacted_in_linear_time(self):
+        # Each takes well under a second in one pass, and 10 seconds or more when a part of the
+        # text is read again for every item.
+        for unit, count in (("s3://u:p@h/x ", 40000), ("s3://u:p@h/x,", 40000),
+                            ("https://tok@h/x ", 40000), ("s3://token=", 100000),
+                            (" s3://b/token=a", 140000)):
+            for redact in (lt.redact, lt.redact_uri):
+                with self.subTest(unit=unit, redact=redact.__name__):
+                    start = time.monotonic()
+                    redact(unit * count)
+                    self.assertLess(time.monotonic() - start, 8)
+
+    def test_a_call_stays_runnable(self):
+        call = "SELECT * FROM t WHERE token_count = 5 AND name = 'x'"
+
+        def execute(args):
+            raise lt.ToolError("NEEDS_SPARK", "m", "r", call=call)
+        out, code = run_tool(execute)
+        assert_contract(out, code)
+        self.assertEqual(out["error"]["call"], call)
+        call = "SELECT * FROM hudi_table_changes('s3://u:SEKRET@b/t', 'cdc')"
+        out, _ = run_tool(execute)
+        self.assertEqual(out["error"]["call"],
+                         "SELECT * FROM hudi_table_changes('s3://***@b/t', 'cdc')")
+
+    def test_readme_examples_fit_the_schema(self):
+        readme = (Path(lt.__file__).parents[1] / "README.md").read_text(encoding="utf-8")
+        examples = [json.loads(text) for text in re.findall(r"```json\n(.*?)```", readme, re.S)]
+        self.assertEqual(len(examples), 2)
+        for example in examples:
+            assert_contract(example, 1 if "error" in example else 0)
 
     def test_table_path(self):
         self.assertEqual(lt.table_path("s3://b/t/"), "s3://b/t")
@@ -296,7 +467,11 @@ class HelperTest(unittest.TestCase):
     def test_instant_time(self):
         self.assertEqual(lt.instant_time("20240101123045678"), "20240101123045678")
         self.assertEqual(lt.instant_time("20240101123045"), "20240101123045")
-        for bad in ("2024", "20240101123045x", "202401011230456789"):
+        # The metadata table of table version 6 appends 3 digits to an instant, up to twice.
+        for good in ("20240101123045678010", "20240101123045678010001"):
+            self.assertEqual(lt.instant_time(good), good)
+        for bad in ("2024", "20240101123045x", "202401011230456789",
+                    "20240101123045678010001001"):
             with self.assertRaises(lt.argparse.ArgumentTypeError):
                 lt.instant_time(bad)
 
@@ -431,7 +606,10 @@ class HelperTest(unittest.TestCase):
         self.assertEqual(out["rows"], [[0], [1]])
         started = time.monotonic()
         lt.result(["a"], [["s://u:" * 30000], ["s://u:" + "@a" * 30000]])
-        for text in ("a." * 4000, "a-" * 50000, "token." * 20000, "--token." * 20000):
+        for text in ("a." * 4000, "a-" * 50000, "token." * 20000, "--token." * 20000,
+                     "token=a," * 20000, "token=" * 20000, "token={" * 20000, "token='" * 20001,
+                     "token=" + "\\" * 100000, "token=" + "a,b" * 50000, "token" + " " * 100000,
+                     "https://a," * 20000):
             lt.redact(text)
             lt.redact_uri(text)
         self.assertLess(time.monotonic() - started, 3)
@@ -483,7 +661,13 @@ class HelperTest(unittest.TestCase):
                 mock.patch.dict(os.environ, {"HUDI_CONF_DIR": "/conf"}):
             lt.open_hudi_table("/t")
             self.assertEqual(os.environ["HUDI_CONF_DIR"], "/conf")
-        self.assertIsNone(seen["conf"])
+            # hudi-rs reads /etc/hudi/conf when the variable is unset.
+            self.assertFalse(os.path.exists(os.path.join(seen["conf"], "hudi-defaults.conf")))
+            self.assertNotEqual(seen["conf"], "/conf")
+            del os.environ["HUDI_CONF_DIR"], seen["conf"]
+            lt.open_hudi_table("/t")
+            self.assertIsNotNone(seen["conf"])
+            self.assertNotIn("HUDI_CONF_DIR", os.environ)
 
     def test_data_values_are_not_over_redacted(self):
         values = ["struct<password:string>", "basic compaction", "s3://b/t?versionId=3"]

@@ -45,7 +45,7 @@ A tool prints exactly one JSON object on stdout and exits `0` for a result or `1
 
 ```json
 {"command": "table_desc", "engine": "python",
- "error": {"code": "TABLE_NOT_FOUND", "message": "...", "remedy": "...", "call": "..."}}
+ "error": {"code": "TABLE_NOT_FOUND", "message": "...", "remedy": "..."}}
 ```
 
 - `engine` is the back end that produced the output: `python` (over `hudi-rs`) or `spark`.
@@ -71,20 +71,23 @@ A tool prints exactly one JSON object on stdout and exits `0` for a result or `1
 | `NEEDS_SPARK` | Only Spark can answer; `call` holds the read-only statement to run there. |
 | `TOOL_ERROR` | The tool failed unexpectedly: a bug to report. |
 
-- `call`, when present, is a read-only statement to show the user, never to run unasked.
+- `call`, present only with `NEEDS_SPARK`, is a read-only statement to show the user, never to
+  run unasked. It stays runnable: only URI credentials are removed from it, so a tool never
+  puts a credential in the statement.
 - Credentials are kept out of the output. Data values (rows, struct fields included) lose the
   user and password of a URI and query or fragment parameters with a secret-looking name, such
   as `sig=`, and nothing else, so that a schema or a value reads as stored. Free text
   (warnings, gap details, error messages, echoed arguments) loses those plus secret-looking
-  `key=value` pairs and `--secret-option value` arguments, authorization values, private keys
+  `key=value` pairs in any common notation (JSON, XML, `.option("key", "value")`,
+  `--secret-option value`), authorization values, private keys
   and access key ids. A tool that returns configuration as key/value rows passes
   `secret_pairs=(key_column, value_column)` to `result()`, so that the value of a key that
   names a secret (a password, token, access, encryption or SAS key) is masked. Text of an
   exception raised by `hudi-rs` or by a bug is not shown, only its type, unless
   `LAKEHOUSE_TOOLS_DEBUG=1` is set.
 - Table properties are what the table stores: `lt.table_options()` drops the base path, the
-  options the tool opened the table with, and `$HUDI_CONF_DIR/hudi-defaults.conf`, which the
-  tools do not read at all.
+  options the tool opened the table with, and `hudi-defaults.conf` of `$HUDI_CONF_DIR` or
+  `/etc/hudi/conf`, which the tools do not read when they open a table.
 - `--help` and `--version` are results too, with one column, `usage`. Anything a tool or a
   library prints while working goes to stderr, so stdout holds the one JSON object only.
 - A Spark `Row` in a result becomes a JSON object, as an Arrow struct does.
