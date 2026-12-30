@@ -106,7 +106,8 @@ hudi-spark-datasource/hudi-spark/src/test/resources/upgrade-downgrade-fixtures/s
 # AI Tools
 #######################################
 CLAUDE.md
-.claude
+**/.claude/*
+!/.claude/skills/
 .codex
 
 #######################################
