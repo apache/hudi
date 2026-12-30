@@ -13,7 +13,6 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Run the tool calls documented in the design sub-skills. See design-scenarios.md for agent judgements."""
 """Check the structure of the design command. See workloads.md for the end-to-end runs."""
 
 import json
@@ -23,6 +22,7 @@ from pathlib import Path
 
 SKILLS = Path(__file__).resolve().parents[3] / "skills"
 COMMAND = SKILLS / "design" / "SKILL.md"
+STREAMER = SKILLS.parents[1] / "hudi-utilities/src/main/java/org/apache/hudi/utilities/streamer/HoodieStreamer.java"
 TEXT = COMMAND.read_text(encoding="utf-8")
 # Each sub-skill needs the choices of the ones listed for it.
 NEEDS = {
@@ -62,6 +62,15 @@ class TestDesignCommand(unittest.TestCase):
             for earlier in needed:
                 with self.subTest(step=step, needs=earlier):
                     self.assertLess(steps.index(earlier), steps.index(step))
+
+    def test_streamer_flags_exist(self):
+        table = TEXT.split("### Flags for Hudi Streamer")[1]
+        flags = re.findall(r"`(--[\w-]+)`", table)
+        self.assertTrue(flags)
+        source = STREAMER.read_text(encoding="utf-8")
+        for flag in flags:
+            with self.subTest(flag=flag):
+                self.assertIn(f'"{flag}"', source)
 
     def test_routing_questions_name_the_neighbours(self):
         cases = json.loads((Path(__file__).parent / "routing.json").read_text(encoding="utf-8"))

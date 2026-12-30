@@ -40,8 +40,10 @@ advises. It never creates or changes a table.
 | The table is written with Flink | Say that it is not covered here yet. Use the Flink route in `hudi-architect` |
 | An Iceberg table | Say that it is not covered yet and stop. Never adapt the Hudi rules |
 
-To hand over, name the command and pass on the facts collected so far. If it is not installed, say
-so. Do not answer in its place.
+To hand over, name the command and pass on the facts collected so far. If it is not installed, use
+the skill that does this work today: `hudi-optimizer` for `optimize`, `hudi-rca` for `troubleshoot` and
+`hudi-config-consultant` for `config-advisor`. There is none for `migrate`, so say that. Do not answer
+in its place.
 
 If the user gives the path or name of a table that exists, its keys, partitioning and type are
 already fixed. Say so before anything else, and ask whether they want a new table or a change to
@@ -95,7 +97,7 @@ For example, a lock that the platform cannot offer may mean a single writer.
 2. Run [design-review](../hudi-architect/sub-skills/design-review.md).
 3. For each finding, propose the fix from the sub-skill that owns the choice. Change the design only
    after the user agrees, then review it again.
-4. In the answer, show the corrected settings as a **proposal** and keep them apart from the user's
+4. In the answer, put the findings right after the verdict. Show the corrected settings as a **proposal** and keep them apart from the user's
    own. Mark each value that the user must supply.
 
 ## Not covered yet
@@ -120,14 +122,32 @@ Give the answer in this order. Leave out a part that has nothing to say.
    which settings every job needs. Always include `hoodie.table.name`. Put comments on their own
    line, because text after a value becomes part of it. Say that a Spark DataFrame job must use save
    mode `Append`, since `Overwrite` replaces the table. A Structured Streaming job needs output mode
-   `append` and its own checkpoint location.
+   `append` and its own checkpoint location, and its own identifier if several of them write. For Hudi Streamer, also give the flags below.
 4. **Assumptions**, each with the choice that depends on it.
 5. **Before the first write**: what to create, check or test, such as the lock table, a free catalog
    name or key uniqueness. Always include that each reader's version supports the Hudi table version
-   the writer creates. See `changing/table-versions`.
+   the writer creates. See `changing/table-versions`. If a stream continues existing data, give the
+   order: note the position in the source, load the snapshot once, then start the stream from that
+   position. Hudi Streamer takes it from `--checkpoint`, on the first start only.
 6. **What to watch**, and the measurement that would show a choice was wrong.
-7. **Decision record** from `design_render.py`. Give the path of the file. If the tool
+7. **Decision record** from `design_render.py`. Save it next to `design.json` and give the path. If the tool
    is missing, or something must still be fixed, say that there is no record yet.
+
+### Flags for Hudi Streamer
+
+Hudi Streamer takes these choices from flags and creates the table from them. The same choices in
+the properties have no effect there, but a Spark job that writes to the table still needs them.
+
+| Choice | Flag |
+| --- | --- |
+| Table name and path | `--target-table` and `--target-base-path` |
+| Table type | `--table-type` |
+| Write operation | `--op`. Without it every job runs `UPSERT` |
+| Ordering field | `--source-ordering-fields` |
+| Merge mode | `--merge-mode` |
+| Catalog sync | `--enable-sync` and `--sync-tool-classes` |
+| Continuous run and its commit interval | `--continuous` and `--min-sync-interval-seconds` |
+| No compaction in this job | `--disable-compaction` |
 
 Steps that a missing tool or fact left open go under the verdict. A design with an open must-fix
 check is never ready.

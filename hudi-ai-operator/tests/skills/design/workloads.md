@@ -45,7 +45,7 @@ Expected:
 - No ordering field. The key is generated or its absence is explained, with the duplicate risk on replay.
 - Single writer, no lock service.
 - Glue sync, with the condition that avoids needless catalog updates.
-- `KEEP_LATEST_BY_HOURS` with 24 hours, and about 288 commits kept.
+- `KEEP_LATEST_BY_HOURS` with 24 hours plus the margin, about 27, and about 320 commits kept.
 - About 1,095 partitions near 200 GB, from the tool.
 
 ## 2. Change data with a second writer
@@ -62,12 +62,15 @@ Expected:
 
 Expected:
 
-- Merge-on-read, key `order_id`, ordering `updated_at`, `EVENT_TIME_ORDERING`, partitioned by order date.
+- Merge-on-read, or copy-on-write because of Trino, key `order_id`, ordering `updated_at`, `EVENT_TIME_ORDERING`, partitioned by order date.
 - Global record-level index with its enable setting, sized for 1.5 billion records, minimum equal to maximum.
 - Two writers found: optimistic concurrency, `LAZY`, DynamoDB lock, the same settings in both jobs.
 - The risk that both jobs insert the same new key.
-- At least 72 hours retained, about 432 commits, and `hoodie.compaction.target.io` raised.
-- Hive metastore sync. Dashboards use `orders` or `orders_rt`, not `orders_ro`, if freshness depends on it.
+- 72 hours plus the margin retained, about 80, or about 480 commits, and `hoodie.compaction.target.io` raised.
+- The table type, operation, ordering field and merge mode also given as Hudi Streamer flags.
+- How deletes in the change data are handled, or an assumption about them.
+- Hive metastore sync. The answer says that Trino documents only read-optimized queries on merge-on-read, so
+  compaction every 5 commits misses the 15 minutes. It compacts more often, or explains copy-on-write instead.
 
 ## 3. Small dimension table
 
@@ -83,7 +86,7 @@ Expected:
 - No partitions, with the colleague's proposal rejected for a reason. Copy-on-write.
 - The default index, or `GLOBAL_SIMPLE` if the table were partitioned after all. No record-level index.
 - Single writer, no lock.
-- 30 or more commits retained by count, because commits are a day apart.
+- About 33 commits retained by count, because commits are a day apart.
 - No clustering, no compaction settings, no file size settings.
 
 ## 4. Review of a faulty design
