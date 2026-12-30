@@ -29,9 +29,24 @@ import java.util.function.Predicate;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
 public class TestFilterIterator {
+
+  @Test
+  public void testAcceptedNullDoesNotEndIteration() {
+    List<Integer> values = Arrays.asList(1, null, null, 2, null);
+    FilterIterator<Integer> filtered = new FilterIterator<>(values.iterator(), i -> i == null || i == 2);
+    assertTrue(filtered.hasNext());
+    assertTrue(filtered.hasNext());
+    assertNull(filtered.next());
+    assertNull(filtered.next());
+    assertEquals(2, filtered.next());
+    assertNull(filtered.next());
+    assertFalse(filtered.hasNext());
+  }
 
   @Test
   public void testFilter() {

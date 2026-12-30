@@ -29,6 +29,7 @@ import java.util.Objects;
 public class ClosableSortedDedupingIterator<T> implements Iterator<T>, AutoCloseable {
   private final Iterator<T> inner;
   private T nextUnique;
+  private boolean seenValue;
   private boolean hasNext;
 
   public ClosableSortedDedupingIterator(Iterator<T> inner) {
@@ -43,8 +44,9 @@ public class ClosableSortedDedupingIterator<T> implements Iterator<T>, AutoClose
 
     while (inner.hasNext()) {
       T candidate = inner.next();
-      if (!Objects.equals(candidate, nextUnique)) {
+      if (!seenValue || !Objects.equals(candidate, nextUnique)) {
         nextUnique = candidate;
+        seenValue = true;
         hasNext = true;
         return true;
       }
