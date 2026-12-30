@@ -290,7 +290,7 @@ class HelperTest(unittest.TestCase):
             # commas, brackets and quotes inside a value
             "password=S3,S3 x=1": "password=*** x=1",
             "password=S3)S3;S3</S3": "password=***",
-            "password=a,user=bob": "password=***,user=bob",
+            "x password=a,user=bob": "x password=***,user=bob",
             "(password=S3) [token=S3]": "(password=***) [token=***]",
             "password='S3 it''s S3' x": "password=*** x",
             'password="S3\\"S3" x': "password=*** x",
@@ -330,7 +330,8 @@ class HelperTest(unittest.TestCase):
             "DB_PWD=S3 spark.db.pass=S3 X=1": "DB_PWD=*** spark.db.pass=*** X=1",
             # several lines
             "password:\n  S3\nx: 1": "password:\n  ***\nx: 1",
-            "password=\nx=1": "password=\nx=1",
+            "x password=\n\nS3": "x password=\n\n***",
+            "password = \u00a0S3": "password = \u00a0***",
         }
         for text, expected in cases.items():
             with self.subTest(text=text):
@@ -340,13 +341,15 @@ class HelperTest(unittest.TestCase):
     def test_redact_keeps_ordinary_text(self):
         for text in (
                 '{"url":"https://x.com","email":"a@b.com"}', "https://x.com,a@b.com",
-                '{"url":"https://x.com:8443","email":"a@b.com"}', "https://x.com:8443,a@b.com",
+                '{"url":"https://x.com:8443","email":"a@b.com"}',
+                '[{"u":"http://h:80"},{"e":"a@b"}]',
                 "{'u': 'thrift://h:9083','e':'a@b.com'}", "https://x.com?to=a@b.com",
-                "https://x.com?at=12:30&to=a@b.com", "https://x.com|a@b.com",
-                "https://x.com;a@b.com", '["https://x.com","s3://b/t"]',
+                '["https://x.com","s3://b/t"]',
                 "hoodie.table.recordkey.fields=id,token_id,ts", "columns: id, token, ts",
+                'select("token", "user_id")', "pass=3 fail=0", '["token","id"]',
+                "open s3://b/t/region=eu/f.parquet",
                 '{"fields":[{"name":"token","type":"string"},{"name":"ts","type":"long"}]}',
-                "fs.s3a.secret.key is set 2 times (line 1, line 2)", "std::token::Kind",
+                "fs.s3a.secret.key is set 2 times (line 1, line 2)",
                 "replace <password> with yours",
                 "--path /t --limit 5", "passed: 3, compass=N", "a=1,b=(2),c={3}"):
             with self.subTest(text=text):
@@ -358,15 +361,60 @@ class HelperTest(unittest.TestCase):
             '{"a":"s3://u:S3@b/t","email":"a@b.com"}': '{"a":"s3://***@b/t","email":"a@b.com"}',
             "s3://u:p,S3@b/t": "s3://***@b/t",
             's3://u:p"S3@b/t': "s3://***@b/t",
-            "https://x.com,https://u:S3@h/t": "https://x.com,https://***@h/t",
+            "http://u:S3@[::1]:80/x": "http://***@[::1]:80/x",
             '{"a":"https:\\/\\/u:S3@h"}': '{"a":"https:\\/\\/***@h"}',
             "https://ghp_S3@h/r": "https://***@h/r",
-            "https://h/t?sig=S3,https://x.com": "https://h/t?sig=***,https://x.com",
+            "https://h/t?sig=S3,S3&x=1": "https://h/t?sig=***&x=1",
         }
         for text, expected in cases.items():
             with self.subTest(text=text):
                 self.assertEqual(lt.redact_uri(text), expected)
                 self.assertEqual(lt.redact(text), expected)
+
+    def test_a_secret_with_any_character_is_masked(self):
+        for char in "\"',;|<>()[]{}\\?#&=:%$!*+`~^":
+            for text in ("https://a%sb:S3@h/x", "https://%sb:S3@h/x", "https://a%s:S3@h/x",
+                         "s3a://k:12%sS3@b/x", "s3a://k:S3%sS3@b/x"):
+                # An empty user, and a port before a query, are not credentials.
+                if (text[8:9], char) == ("%", ":") or (char in "?#" and ":12" in text):
+                    continue
+                with self.subTest(text=text % char):
+                    scheme = text.partition("//")[0]
+                    host = text.rpartition("@")[2]
+                    self.assertEqual(lt.redact_uri(text % char), "%s//***@%s" % (scheme, host))
+                    self.assertEqual(lt.redact(text % char), "%s//***@%s" % (scheme, host))
+        for text in ("password::S3", 'password="x"/S3', "password: Bearer S3S3S3S3S3",
+                     "password=S3,b=S3", "x?password=S3,b=S3", '--password S3",S3',
+                     "password=***-S3", 'password=S3":S3', "password=S3</S3>", "--password (S3)S3",
+                     "x password=\u00a0S3", "x password=\n\nS3", '"--password S3","S3 --n x"',
+                     '"a=x;password=S3}:{S3\"S3;n=x"', '"https://a:S3\",\"S3/@h/x"'):
+            with self.subTest(text=text):
+                self.assertNotIn("S3", lt.redact(text))
+
+    def test_a_secret_name_that_is_itself_a_value(self):
+        cases = {
+            '{"key":"fs.s3a.secret.key","value":"S3"}': '{"key":"fs.s3a.secret.key","value":***}',
+            '[{"Name":"DB_PASSWORD","Value":"S3"},{"Name":"A","Value":"b"}]':
+                '[{"Name":"DB_PASSWORD","Value":***},{"Name":"A","Value":"b"}]',
+            "- name: DB_PASSWORD\n  value: S3\n- name: A":
+                "- name: DB_PASSWORD\n  value: ***\n- name: A",
+            'val password: String = "S3"': "val password: ***",
+            'password: str | None = "S3"; x = 1': "password: ***; x = 1",
+            'o.option("fs.azure.account.key." + a, "S3").save()':
+                'o.option("fs.azure.account.key." ***).save()',
+            'o.option("fs.s3a.secret.key" , pw or "S3").save()':
+                'o.option("fs.s3a.secret.key" , ***).save()',
+            "open s3://b/t/token=abc/ds=x/f.parquet": "open s3://b/t/token=***/ds=x/f.parquet",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(lt.redact(text), expected)
+                self.assertEqual(lt.redact(expected), expected)
+
+    def test_repeated_secret_paths_are_fast(self):
+        start = time.monotonic()
+        lt.redact("s3://token=" * 20000)
+        self.assertLess(time.monotonic() - start, 3)
 
     def test_a_call_stays_runnable(self):
         call = "SELECT * FROM t WHERE token_count = 5 AND name = 'x'"
