@@ -86,14 +86,16 @@ class TestBucketBulkInsertWriterHelper {
     HoodieRowDataCreateHandle handleB = mock(HoodieRowDataCreateHandle.class);
     TestBucketWriterHelper helper = new TestBucketWriterHelper(sortedBulkInsertConf());
     helper.registerHandle("file-spanning-id-1", handleA);
-    helper.registerHandle("file-b", handleB);
+    helper.registerHandle("file-spanning-id-2", handleB);
 
     helper.write(bucketRow(twoSegmentString("file-spanning-id-1"), row("key-1", "p1")));
-    helper.write(bucketRow(twoSegmentString("file-b"), row("key-2", "p2")));
+    // Same two equal-sized segments again: cache hit without decoding.
+    helper.write(bucketRow(twoSegmentString("file-spanning-id-1"), row("key-2", "p1")));
+    // Only the second segment differs.
+    helper.write(bucketRow(twoSegmentString("file-spanning-id-2"), row("key-3", "p2")));
 
-    verify(handleA).write(eq("key-1"), eq("p1"), any(RowData.class));
-    verify(handleB).write(eq("key-2"), eq("p2"), any(RowData.class));
-    verifyNoMoreInteractions(handleA, handleB);
+    assertBucketWrites(handleA, "key-1", "p1", "key-2", "p1");
+    assertBucketWrites(handleB, "key-3", "p2");
   }
 
   @Test
@@ -121,14 +123,53 @@ class TestBucketBulkInsertWriterHelper {
     HoodieRowDataCreateHandle handleB = mock(HoodieRowDataCreateHandle.class);
     TestLsmBucketWriterHelper helper = new TestLsmBucketWriterHelper(sortedBulkInsertConf());
     helper.registerHandle("file-spanning-id-1", handleA);
-    helper.registerHandle("file-b", handleB);
+    helper.registerHandle("file-spanning-id-2", handleB);
 
     helper.write(lsmRow(twoSegmentString("file-spanning-id-1"), "key-1", "p1"));
-    helper.write(lsmRow(twoSegmentString("file-b"), "key-2", "p2"));
+    helper.write(lsmRow(twoSegmentString("file-spanning-id-1"), "key-2", "p1"));
+    helper.write(lsmRow(twoSegmentString("file-spanning-id-2"), "key-3", "p2"));
 
-    verify(handleA).write(eq("key-1"), eq("p1"), any(RowData.class));
-    verify(handleB).write(eq("key-2"), eq("p2"), any(RowData.class));
-    verifyNoMoreInteractions(handleA, handleB);
+    assertBucketWrites(handleA, "key-1", "p1", "key-2", "p1");
+    assertBucketWrites(handleB, "key-3", "p2");
+  }
+
+  @Test
+  void testMixedRepresentationsKeepHandleAndCacheInSync() throws Exception {
+    HoodieRowDataCreateHandle handleA = mock(HoodieRowDataCreateHandle.class);
+    HoodieRowDataCreateHandle handleB = mock(HoodieRowDataCreateHandle.class);
+    TestBucketWriterHelper helper = new TestBucketWriterHelper(sortedBulkInsertConf());
+    helper.registerHandle("file-a", handleA);
+    helper.registerHandle("file-b", handleB);
+
+    // binary A -> non-binary B -> binary A -> binary B -> non-binary A -> non-binary B
+    helper.write(bucketRow(binaryFileId("file-a"), row("key-1", "p1")));
+    helper.write(bucketRow(plainFileId("file-b"), row("key-2", "p2")));
+    helper.write(bucketRow(binaryFileId("file-a"), row("key-3", "p1")));
+    helper.write(bucketRow(binaryFileId("file-b"), row("key-4", "p2")));
+    helper.write(bucketRow(plainFileId("file-a"), row("key-5", "p1")));
+    helper.write(bucketRow(plainFileId("file-b"), row("key-6", "p2")));
+
+    assertBucketWrites(handleA, "key-1", "p1", "key-3", "p1", "key-5", "p1");
+    assertBucketWrites(handleB, "key-2", "p2", "key-4", "p2", "key-6", "p2");
+  }
+
+  @Test
+  void testLsmMixedRepresentationsKeepHandleAndCacheInSync() throws Exception {
+    HoodieRowDataCreateHandle handleA = mock(HoodieRowDataCreateHandle.class);
+    HoodieRowDataCreateHandle handleB = mock(HoodieRowDataCreateHandle.class);
+    TestLsmBucketWriterHelper helper = new TestLsmBucketWriterHelper(sortedBulkInsertConf());
+    helper.registerHandle("file-a", handleA);
+    helper.registerHandle("file-b", handleB);
+
+    helper.write(lsmRow(binaryFileId("file-a"), "key-1", "p1"));
+    helper.write(lsmRow(plainFileId("file-b"), "key-2", "p2"));
+    helper.write(lsmRow(binaryFileId("file-a"), "key-3", "p1"));
+    helper.write(lsmRow(binaryFileId("file-b"), "key-4", "p2"));
+    helper.write(lsmRow(plainFileId("file-a"), "key-5", "p1"));
+    helper.write(lsmRow(plainFileId("file-b"), "key-6", "p2"));
+
+    assertBucketWrites(handleA, "key-1", "p1", "key-3", "p1", "key-5", "p1");
+    assertBucketWrites(handleB, "key-2", "p2", "key-4", "p2", "key-6", "p2");
   }
 
   @Test
@@ -213,19 +254,28 @@ class TestBucketBulkInsertWriterHelper {
   }
 
   /**
-   * Builds a {@link BinaryStringData} whose UTF-8 bytes are spread over two {@link MemorySegment}s.
+   * Builds a {@link BinaryStringData} whose UTF-8 bytes are spread over two equal-sized
+   * {@link MemorySegment}s, with a non-zero starting offset.
    */
   private static BinaryStringData twoSegmentString(String value) {
     byte[] utf8 = value.getBytes(StandardCharsets.UTF_8);
-    int startOffset = 3;
-    int firstLength = 5;
-    byte[] first = new byte[startOffset + firstLength];
-    byte[] second = new byte[utf8.length - firstLength];
+    int startOffset = 11;
+    byte[] first = new byte[16];
+    byte[] second = new byte[16];
+    int firstLength = Math.min(first.length - startOffset, utf8.length);
     System.arraycopy(utf8, 0, first, startOffset, firstLength);
-    System.arraycopy(utf8, firstLength, second, 0, second.length);
+    System.arraycopy(utf8, firstLength, second, 0, utf8.length - firstLength);
     MemorySegment[] segments = new MemorySegment[] {
         MemorySegmentFactory.wrap(first), MemorySegmentFactory.wrap(second)};
     return BinaryStringData.fromAddress(segments, startOffset, utf8.length);
+  }
+
+  private static BinaryStringData binaryFileId(String value) {
+    return BinaryStringData.fromBytes(value.getBytes(StandardCharsets.UTF_8));
+  }
+
+  private static StringData plainFileId(String value) {
+    return new CountingStringData(value, new AtomicInteger());
   }
 
   private static class TestBucketWriterHelper extends BucketBulkInsertWriterHelper {

@@ -67,7 +67,9 @@ public class BucketBulkInsertWriterHelper extends BulkInsertWriterHelper {
 
   private int cachedFileIdLength = -1;
 
-  private MemorySegment cachedFileIdSegment = MemorySegmentFactory.wrap(cachedFileIdBytes);
+  // Reused one-element segment array so comparisons do not allocate per row.
+  private final MemorySegment[] cachedFileIdSegments =
+      new MemorySegment[] {MemorySegmentFactory.wrap(cachedFileIdBytes)};
 
   public BucketBulkInsertWriterHelper(Configuration conf, HoodieTable<?, ?, ?, ?> hoodieTable, HoodieWriteConfig writeConfig,
                                       String instantTime, int taskPartitionId, long taskId, long taskEpochId, RowType rowType) {
@@ -82,12 +84,7 @@ public class BucketBulkInsertWriterHelper extends BulkInsertWriterHelper {
       RowData record = tuple.getRow(1, this.recordArity);
       String recordKey = keyGen.getRecordKey(record);
       String partitionPath = keyGen.getPartitionPath(record);
-      StringData fileId = tuple.getString(0);
-      if (canUseBinaryFileIdCache(fileId)) {
-        writeRecord(recordKey, partitionPath, (BinaryStringData) fileId, record);
-      } else {
-        writeRecord(recordKey, partitionPath, fileId.toString(), record);
-      }
+      writeRecord(recordKey, partitionPath, tuple.getString(0), record);
     } catch (Throwable throwable) {
       IOException ioException = new IOException("Exception happened when bulk insert.", throwable);
       log.error("Global error thrown while trying to write records in HoodieRowDataCreateHandle", ioException);
@@ -103,45 +100,54 @@ public class BucketBulkInsertWriterHelper extends BulkInsertWriterHelper {
   }
 
   /**
-   * Writes a record using the binary file ID without decoding it per row. The incoming bytes are copied
-   * into a writer-owned buffer on a change, because the source row may be reused by the caller, and the
-   * ID is decoded only when the handle has to be looked up.
+   * Writes a record and resolves the current file ID handle.
+   *
+   * <p>Both representations share {@code lastFileId} as the current handle key: a binary row is
+   * compared through the writer-owned byte cache and decoded only on a miss, while a non-binary
+   * row invalidates the cache so a following binary row re-routes through {@code lastFileId}.
+   * This keeps mixed callers from reusing a handle that belongs to another representation.
    */
   protected void writeRecord(
       String recordKey,
       String partitionPath,
-      BinaryStringData fileIdData,
+      StringData fileId,
       RowData record) throws IOException {
-    MemorySegment[] segments = fileIdData.getSegments();
-    int offset = fileIdData.getOffset();
-    int length = fileIdData.getSizeInBytes();
-    if (!matchesCachedFileId(segments, offset, length)) {
+    if (canUseBinaryFileIdCache(fileId)) {
+      BinaryStringData binaryFileId = (BinaryStringData) fileId;
+      MemorySegment[] segments = binaryFileId.getSegments();
+      int offset = binaryFileId.getOffset();
+      int length = binaryFileId.getSizeInBytes();
+      if (matchesCachedFileId(segments, offset, length)) {
+        handle.write(recordKey, partitionPath, record);
+        return;
+      }
       if (cachedFileIdBytes.length < length) {
         cachedFileIdBytes = new byte[length];
-        cachedFileIdSegment = MemorySegmentFactory.wrap(cachedFileIdBytes);
+        cachedFileIdSegments[0] = MemorySegmentFactory.wrap(cachedFileIdBytes);
       }
       BinarySegmentUtils.copyToBytes(segments, offset, cachedFileIdBytes, 0, length);
       cachedFileIdLength = length;
-      handle = getRowCreateHandle(partitionPath, new String(cachedFileIdBytes, 0, length, StandardCharsets.UTF_8));
-    }
-    handle.write(recordKey, partitionPath, record);
-  }
-
-  protected void writeRecord(
-      String recordKey,
-      String partitionPath,
-      String fileId,
-      RowData record) throws IOException {
-    if ((lastFileId == null) || !lastFileId.equals(fileId)) {
-      handle = getRowCreateHandle(partitionPath, fileId);
-      lastFileId = fileId;
+      String decoded = new String(cachedFileIdBytes, 0, length, StandardCharsets.UTF_8);
+      if (!decoded.equals(lastFileId)) {
+        handle = getRowCreateHandle(partitionPath, decoded);
+        lastFileId = decoded;
+      }
+    } else {
+      String decoded = fileId.toString();
+      // A non-binary row leaves the binary cache stale; invalidate it so the next binary row
+      // re-routes through lastFileId instead of trusting cached bytes.
+      cachedFileIdLength = -1;
+      if (!decoded.equals(lastFileId)) {
+        handle = getRowCreateHandle(partitionPath, decoded);
+        lastFileId = decoded;
+      }
     }
     handle.write(recordKey, partitionPath, record);
   }
 
   private boolean matchesCachedFileId(MemorySegment[] segments, int offset, int length) {
     return cachedFileIdLength == length
-        && BinarySegmentUtils.equals(segments, offset, new MemorySegment[] {cachedFileIdSegment}, 0, length);
+        && BinarySegmentUtils.equals(segments, offset, cachedFileIdSegments, 0, length);
   }
 
   private HoodieRowDataCreateHandle getRowCreateHandle(String partitionPath, String fileId) throws IOException {

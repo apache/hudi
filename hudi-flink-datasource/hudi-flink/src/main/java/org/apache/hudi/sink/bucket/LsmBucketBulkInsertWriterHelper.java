@@ -29,7 +29,6 @@ import org.apache.flink.table.api.DataTypes;
 import org.apache.flink.table.data.GenericRowData;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.data.StringData;
-import org.apache.flink.table.data.binary.BinaryStringData;
 import org.apache.flink.table.types.logical.LogicalType;
 import org.apache.flink.table.types.logical.RowType;
 
@@ -64,12 +63,7 @@ public class LsmBucketBulkInsertWriterHelper extends BucketBulkInsertWriterHelpe
     String recordKey = sortRow.getString(1).toString();
     RowData record = sortRow.getRow(2, recordArity);
     String partitionPath = keyGen.getPartitionPath(record);
-    StringData fileId = sortRow.getString(0);
-    if (canUseBinaryFileIdCache(fileId)) {
-      writeRecord(recordKey, partitionPath, (BinaryStringData) fileId, record);
-    } else {
-      writeRecord(recordKey, partitionPath, fileId.toString(), record);
-    }
+    writeRecord(recordKey, partitionPath, sortRow.getString(0), record);
   }
 
   public static RowData rowWithFileIdAndKey(
