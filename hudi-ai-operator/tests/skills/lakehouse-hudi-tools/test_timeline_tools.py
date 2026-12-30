@@ -31,6 +31,7 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -950,7 +951,7 @@ class TimelineCopyTest(ToolCase):
             fake = mock.Mock(side_effect=failure)
 
             def on_full_disk(path, mode="r", fake=fake, **kwargs):
-                writes = "w" in mode and str(path).startswith(str(dest))
+                writes = "x" in mode and str(path).startswith(str(dest))
                 return (fake if writes else real_open)(path, mode, **kwargs)
 
             with self.subTest(failure=failure), mock.patch("builtins.open", on_full_disk):
@@ -1152,6 +1153,163 @@ class TimelineCopyTest(ToolCase):
             self.error("timeline_copy", "INVALID_ARGUMENT", "--path", str(self.table),
                        "--dest", str(dest), "--export-json")
         self.assertFalse((self.root / "new").exists())
+
+    TIMELINE = {".hoodie/hoodie.properties": "hoodie.table.version=8\n",
+                ".hoodie/timeline/%s_%s.commit" % (T1, T1): "{}",
+                ".hoodie/timeline/history/manifest_1": "m"}
+
+    def copy_beside(self, dest):
+        """Another run of the tool, started while the one under test is at work."""
+        import timeline_copy as tc
+        return tc.execute(tc.parser().parse_args(["--path", str(self.table), "--dest",
+                                                  str(dest)]))
+
+    def fail_after(self, dest, action, code="INVALID_ARGUMENT", error=None):
+        """A copy to ``dest`` that fails once its timeline is written and ``action`` has run."""
+        def dump(*_, **__):
+            action()
+            raise error or OSError("disk full")
+        with mock.patch("json.dump", side_effect=dump):
+            return self.error("timeline_copy", code, "--path", str(self.table), "--dest",
+                              str(dest), "--export-json")
+
+    @staticmethod
+    def contents(folder):
+        return {p.relative_to(folder).as_posix(): p.read_text()
+                for p in Path(folder).rglob("*") if p.is_file()}
+
+    def test_a_failed_copy_keeps_a_copy_beside_it(self):
+        for error, code in ((None, "INVALID_ARGUMENT"), (KeyboardInterrupt(), "TOOL_ERROR")):
+            new = self.root / ("new-" + code)
+            with self.subTest(code):
+                self.fail_after(new / "x" / "a", lambda new=new: self.copy_beside(new / "b"),
+                                code, error)
+                self.assertEqual(self.contents(new / "b"), self.TIMELINE)
+                self.assertEqual(os.listdir(new), ["b"])
+
+    def test_a_failed_copy_does_not_disturb_a_copy_in_progress(self):
+        import timeline_copy as tc
+        new = self.root / "new"
+        started, resume, results = threading.Event(), threading.Event(), []
+        real_copy_file = tc.copy_file
+
+        def copy_file(*args):
+            size = real_copy_file(*args)
+            if threading.current_thread() is other:
+                started.set()
+                resume.wait(30)
+            return size
+
+        def start_other():
+            other.start()
+            self.assertTrue(started.wait(30))
+
+        other = threading.Thread(target=lambda: results.append(self.copy_beside(new / "b")))
+        with mock.patch.object(tc, "copy_file", copy_file):
+            try:
+                self.fail_after(new / "a", start_other)
+            finally:
+                resume.set()
+                other.join(30)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(self.contents(new / "b"), self.TIMELINE)
+        self.assertEqual(os.listdir(new), ["b"])
+
+    def test_two_copies_to_one_dest(self):
+        import timeline_copy as tc
+        real_check = tc.check_dest
+        for exists in (False, True):
+            dest = self.root / ("copy-%s" % exists)
+            if exists:
+                dest.mkdir()
+
+            def check(path, table, dest=dest):
+                checked = real_check(path, table)
+                with mock.patch.object(tc, "check_dest", real_check):
+                    self.copy_beside(dest)
+                (dest / ".hoodie" / "hoodie.properties").write_text("the other copy")
+                return checked
+
+            with self.subTest(exists=exists), mock.patch.object(tc, "check_dest", check):
+                err = self.error("timeline_copy", "INVALID_ARGUMENT", "--path", str(self.table),
+                                 "--dest", str(dest))
+                self.assertIn("not an empty folder", err["message"])
+                self.assertEqual(self.contents(dest), dict(
+                    self.TIMELINE, **{".hoodie/hoodie.properties": "the other copy"}))
+
+    def test_a_failed_copy_keeps_files_it_did_not_write(self):
+        for exists in (False, True):
+            dest = self.root / ("copy-%s" % exists)
+            if exists:
+                dest.mkdir()
+
+            def add_notes(dest=dest):
+                (dest / "notes.txt").write_text("mine")
+                (dest / ".hoodie" / "timeline" / "notes.txt").write_text("mine too")
+
+            with self.subTest(exists=exists):
+                self.fail_after(dest, add_notes)
+                self.assertEqual(self.contents(dest), {"notes.txt": "mine",
+                                                       ".hoodie/timeline/notes.txt": "mine too"})
+
+    def test_a_dest_replaced_by_another_copy(self):
+        dest = self.root / "copy"
+
+        def replace():
+            shutil.rmtree(dest)
+            self.copy_beside(dest)
+
+        self.fail_after(dest, replace)
+        self.assertEqual(self.contents(dest), self.TIMELINE)
+
+    def test_a_dest_removed_during_the_copy_is_not_reported_as_complete(self):
+        import timeline_copy as tc
+        real_copy_file = tc.copy_file
+        for last in (False, True):
+            dest = self.root / ("copy-%s" % last)
+
+            def copy_file(fs, source, copy, name, dest=dest, last=last):
+                size = real_copy_file(fs, source, copy, name)
+                if name.endswith("manifest_1" if last else "hoodie.properties"):
+                    shutil.rmtree(dest)
+                return size
+
+            with self.subTest(last=last), mock.patch.object(tc, "copy_file", copy_file):
+                self.error("timeline_copy", "INVALID_ARGUMENT", "--path", str(self.table),
+                           "--dest", str(dest))
+                self.assertFalse(dest.exists())
+
+    def test_a_dest_that_is_created_only_in_part(self):
+        new = self.root / "new"
+        real_mkdir = os.mkdir
+
+        def mkdir(path, *args, **kwargs):
+            if os.path.basename(path) == "b":
+                raise PermissionError("denied")
+            real_mkdir(path, *args, **kwargs)
+
+        with mock.patch("os.mkdir", mkdir):
+            self.error("timeline_copy", "INVALID_ARGUMENT", "--path", str(self.table), "--dest",
+                       str(new / "a" / "b"))
+        self.assertFalse(new.exists())
+
+    def test_a_failed_cleanup_keeps_the_first_error(self):
+        dest = self.root / "copy"
+        locked = dest / ".hoodie" / "timeline" / "history"
+        self.addCleanup(lambda: locked.exists() and os.chmod(locked, 0o755))
+        err = self.fail_after(dest, lambda: os.chmod(locked, 0o555))
+        self.assertIn("instants/", err["message"])
+        self.assertEqual(self.contents(dest), {".hoodie/timeline/history/manifest_1": "m"})
+
+    def test_a_failed_copy_to_a_linked_dest(self):
+        target = self.root / "target"
+        target.mkdir()
+        dest = self.root / "link"
+        os.symlink(str(target), str(dest))
+        self.fail_after(dest, lambda: (target / "notes.txt").write_text("mine"))
+        self.assertTrue(dest.is_symlink())
+        self.assertEqual(self.contents(target), {"notes.txt": "mine"})
+        self.assertEqual(os.listdir(target), ["notes.txt"])
 
     def test_paths_that_differ_only_in_case(self):
         import timeline_copy as tc

@@ -52,7 +52,6 @@ import contextlib
 import json
 import os
 import re
-import shutil
 import stat
 import sys
 import unicodedata
@@ -261,9 +260,13 @@ def check_dest(dest, local_table):
                            % (dest, type(exc).__name__),
                            "Give a folder that can be read.") from None
     if busy:
-        raise lt.ToolError("INVALID_ARGUMENT", "--dest %s exists and is not an empty folder."
-                           % dest, "Give a new folder, or an empty one.")
+        raise dest_in_use(dest)
     return dest
+
+
+def dest_in_use(dest):
+    return lt.ToolError("INVALID_ARGUMENT", "--dest %s exists and is not an empty folder."
+                        % dest, "Give a new folder, or an empty one.")
 
 
 def dest_error(name, exc):
@@ -281,11 +284,75 @@ def writing(name):
         raise dest_error(name, exc) from None
 
 
-def copy_file(fs, source, target, name):
+class Copy:
+    """The folders and files this run creates for --dest. A failed run removes these and nothing
+    else, since other copies can be written to the same folders at the same time."""
+
+    def __init__(self, dest):
+        self.dest = dest
+        self.meta = os.path.join(dest, META_FOLDER)
+        self.made = {}  # path -> the function that removes it, in the order they were created
+        self.pin = None
+
+    def start(self):
+        """Create --dest and its .hoodie folder. Of several runs with one --dest, only the one
+        that creates .hoodie goes on; the others get a FileExistsError."""
+        missing, current = [], self.dest
+        while not os.path.exists(current) and current not in missing:
+            missing.append(current)
+            current = os.path.dirname(current)
+        for folder in reversed(missing):
+            with contextlib.suppress(FileExistsError):
+                self._mkdir(folder)
+        self._mkdir(self.meta)
+        # An open folder keeps its inode, so one created in its place cannot look the same.
+        with contextlib.suppress(OSError):  # Windows cannot open a folder
+            self.pin = os.open(self.meta, os.O_RDONLY)
+
+    def _mkdir(self, folder):
+        os.mkdir(folder)
+        self.made[folder] = os.rmdir
+
+    def intact(self):
+        """Whether --dest still holds the .hoodie folder this run created."""
+        try:
+            found = os.stat(self.meta)
+            return self.pin is None or os.path.samestat(os.fstat(self.pin), found)
+        except OSError:
+            return False
+
+    def open(self, name, mode, **kwargs):
+        """Create a file. A folder removed since this run created it is not created again: the
+        copy would lack the files it held."""
+        if not self.intact():
+            raise FileNotFoundError(self.meta)
+        *folders, base = name.split("/")
+        folder = self.dest
+        for part in folders:
+            folder = os.path.join(folder, part)
+            if folder not in self.made:
+                self._mkdir(folder)
+        target = os.path.join(folder, base)
+        out = open(target, mode, **kwargs)
+        self.made[target] = os.remove
+        return out
+
+    def remove(self):
+        if os.path.lexists(self.meta) and not self.intact():
+            return  # another copy has taken the place of this one
+        for path, remove in reversed(self.made.items()):
+            with contextlib.suppress(OSError):  # such as a folder that holds someone else's file
+                remove(path)
+
+    def close(self):
+        if self.pin is not None:
+            os.close(self.pin)
+
+
+def copy_file(fs, source, copy, name):
     with fs.open_input_stream(source) as src:
         with writing(name):
-            os.makedirs(os.path.dirname(target), exist_ok=True)
-            out = open(target, "wb")
+            out = copy.open(name, "xb")
         try:
             while chunk := src.read(CHUNK):
                 with writing(name):
@@ -293,10 +360,11 @@ def copy_file(fs, source, target, name):
         finally:
             with writing(name):  # closing writes what is still buffered
                 out.close()
-    return os.path.getsize(target)
+    with writing(name):
+        return os.path.getsize(out.name)
 
 
-def export_json(table, dest, actions, budget):
+def export_json(table, copy, actions, budget):
     """One JSON file per instant of the active and archived timelines, within ``budget``
     bytes."""
     timeline = ts.timeline_of(table)
@@ -315,14 +383,12 @@ def export_json(table, dest, actions, budget):
         body = {"instant": entry.instant, "action": entry.action, "state": entry.state,
                 "completion_time": entry.completion_time, "timeline": entry.timeline,
                 "metadata": contents}
-        target = os.path.join(dest, name)
         try:
-            os.makedirs(os.path.dirname(target), exist_ok=True)
-            with open(target, "w", encoding="utf-8") as out:
+            with copy.open(name, "x", encoding="utf-8") as out:
                 # NaN and Infinity are kept as the stored JSON of table version 6 holds them.
                 json.dump(body, out, indent=2, sort_keys=True)
                 out.write("\n")
-            size = os.path.getsize(target)
+            size = os.path.getsize(out.name)
         except OSError as exc:
             raise dest_error(name, exc) from None
         rows.append([name, size, "hudi-rs"])
@@ -334,18 +400,6 @@ def export_json(table, dest, actions, budget):
                                "Pass a larger --max-bytes if the local disk has room, or narrow "
                                "--export-json with --action.")
     return sorted(rows, key=lambda r: r[0]), entries, warnings
-
-
-def _first_missing(dest):
-    """The outermost folder of ``dest`` that does not exist yet, or None when ``dest`` exists."""
-    missing, current = None, dest
-    while not os.path.exists(current):
-        missing = current
-        parent = os.path.dirname(current)
-        if parent == current:
-            break
-        current = parent
-    return missing
 
 
 def check_local_table(local, path):
@@ -407,19 +461,6 @@ def _nearest_existing(path):
     return path
 
 
-def _clean(dest, created):
-    if created:
-        shutil.rmtree(created, ignore_errors=True)
-        return
-    for entry in os.listdir(dest):
-        target = os.path.join(dest, entry)
-        if os.path.isdir(target) and not os.path.islink(target):
-            shutil.rmtree(target, ignore_errors=True)
-        else:
-            with contextlib.suppress(OSError):
-                os.remove(target)
-
-
 def execute(args):
     if args.action and not args.export_json:
         raise lt.ToolError("INVALID_ARGUMENT", "--action applies to --export-json only.",
@@ -458,19 +499,20 @@ def execute(args):
                            "The timeline holds %d bytes in %d files, more than --max-bytes %d."
                            % (total, len(files), args.max_bytes),
                            "Pass a larger --max-bytes if the local disk has room.")
-    created = _first_missing(dest)
+    copy = Copy(dest)
     try:
-        os.makedirs(dest, exist_ok=True)
-    except OSError as exc:
-        raise lt.ToolError("INVALID_ARGUMENT", "Cannot create --dest %s (%s)."
-                           % (dest, type(exc).__name__),
-                           "Give a folder that can be written.") from None
-    try:
+        try:
+            copy.start()
+        except FileExistsError:
+            raise dest_in_use(dest) from None
+        except OSError as exc:
+            raise lt.ToolError("INVALID_ARGUMENT", "Cannot create or write --dest %s (%s)."
+                               % (dest, type(exc).__name__),
+                               "Give a folder that can be written.") from None
         rows, exported, export_warnings = [], [], []
         for relative, _ in files:
             try:
-                target = os.path.join(dest, *relative.split("/"))
-                size = copy_file(fs, root + "/" + relative, target, relative)
+                size = copy_file(fs, root + "/" + relative, copy, relative)
             except (OSError, UnicodeError) as exc:
                 raise lt.ToolError(
                     "TABLE_NOT_READABLE", "Cannot copy %s (%s); nothing was kept."
@@ -479,12 +521,17 @@ def execute(args):
                     "during the copy is gone: run the copy again.") from None
             rows.append([relative, size, "storage"])
         if args.export_json:
-            json_rows, exported, export_warnings = export_json(table, dest, args.action,
+            json_rows, exported, export_warnings = export_json(table, copy, args.action,
                                                                args.max_bytes - total)
             rows += json_rows
+        if not copy.intact():
+            raise lt.ToolError("INVALID_ARGUMENT", "--dest %s was removed or replaced during the "
+                               "copy." % dest, "Run the copy again, to a folder of its own.")
     except BaseException:
-        _clean(dest, created)
+        copy.remove()
         raise
+    finally:
+        copy.close()
     warnings = ["Copied %d files (%d bytes) to %s." % (len(rows), sum(r[1] for r in rows), dest)]
     if links:
         warnings.append("Skipped %d links under .hoodie; links are not followed." % links)
