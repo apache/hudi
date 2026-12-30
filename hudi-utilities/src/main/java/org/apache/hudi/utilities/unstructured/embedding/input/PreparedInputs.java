@@ -84,11 +84,11 @@ public final class PreparedInputs implements Serializable, Closeable {
   private transient Long taskInlineLimit;
   /**
    * The background writes of this task's out-of-line payloads of at most {@link OutOfLineWritePool#MAX_PENDING_BYTES}; kept
-   * once closed, so a write after {@link #close} is refused rather than given new threads. Volatile: the task's completion may
-   * close it from another thread.
+   * once closed, so a write after {@link #close} is refused rather than given new threads. An atomic reference: the task's
+   * completion may close it from another thread.
    */
   private transient AtomicReference<OutOfLineWritePool> writes = new AtomicReference<>();
-  /** Set by {@link #close}: a write after it is refused, never given a new pool. */
+  /** Set by {@link #close}: an out-of-line payload after it is refused, on the pool (never given a new one) or on the task's thread. */
   private transient volatile boolean closed;
 
   /**
@@ -130,6 +130,10 @@ public final class PreparedInputs implements Serializable, Closeable {
       // read whole here, so a payload not of its size fails as before, before anything is marked; written in the background
       byte[] bytes = readWhole(payload, sizeBytes, contentType);
       return outOfLine(PayloadWriter.write(writer(target), writes(), target, bytes), sizeBytes);
+    }
+    if (closed) {
+      // refused as a background write is by its closed pool: nothing is marked or created once the store is closed
+      throw new EmbeddingPayloadWriteException(target.row, PayloadWriter.STEP_CREATE, "the input store is closed", null);
     }
     OutOfLineWritePool pool = writes.get();
     if (pool != null) {

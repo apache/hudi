@@ -24,7 +24,7 @@ import org.apache.hudi.utilities.unstructured.embedding.source.SourceFailures;
 import java.io.IOException;
 
 /**
- * A storage failure reading a file's source that is not the file's own fault — a throttled, reset or timed-out read, an access
+ * A storage failure reading a file's source that is not the file's own fault: a throttled, reset or timed-out read, an access
  * denial, anything but the source's confirmed absence, its truncation or a malformed reference ({@link SourceFailures}). Thrown by
  * a preprocessor's {@code open} or while its chunks are read, after the source's in-round open retries, it is an interruption
  * (transient, or the platform's): the prep framework propagates it (also from a cause or suppressed

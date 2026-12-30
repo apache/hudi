@@ -160,8 +160,8 @@ public class Chunk {
     }
 
     /**
-     * A derived model input to store in {@code prepared_image} (a video frame): its bytes, read once, whole, by the framework, which
-     * stores them inline; their exact size and content type.
+     * A derived model input to store in {@code prepared_image} (a video frame): its bytes, read once by the framework, which
+     * stores them inline or, above the inline threshold, in a managed file; their exact size and content type.
      *
      * @throws IllegalArgumentException if {@code payloadSizeBytes} is negative
      */

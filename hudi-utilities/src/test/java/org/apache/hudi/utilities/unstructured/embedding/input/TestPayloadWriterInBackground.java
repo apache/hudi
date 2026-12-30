@@ -18,6 +18,7 @@
 
 package org.apache.hudi.utilities.unstructured.embedding.input;
 
+import org.apache.hudi.common.config.TypedProperties;
 import org.apache.hudi.common.fs.FSUtils;
 import org.apache.hudi.common.model.IOType;
 import org.apache.hudi.common.util.Option;
@@ -26,6 +27,7 @@ import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.storage.hadoop.HoodieHadoopStorage;
 import org.apache.hudi.table.marker.TimelineServerBasedWriteMarkers;
+import org.apache.hudi.utilities.unstructured.embedding.image.ImageContentTypes;
 import org.apache.hudi.utilities.unstructured.storage.OutOfLineWritePool;
 import org.apache.hudi.utilities.unstructured.storage.OutOfLineWriter;
 
@@ -58,6 +60,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 /**
@@ -170,6 +173,22 @@ class TestPayloadWriterInBackground {
         () -> PayloadWriter.write(writer, pool, target, bytes));
     assertTrue(refused.getMessage().contains("closed"), refused.getMessage());
     assertTrue(marked.isEmpty(), "nothing marked");
+  }
+
+  /** A payload above the pool's bound, streamed on the task's thread, is refused after close as a background one is. */
+  @Test
+  void streamedPayloadAfterTheStoreIsClosedIsAWriteFailure() {
+    PayloadDestination destination = mock(PayloadDestination.class);
+    PreparedInputs inputs = new PreparedInputs(new TypedProperties(), INSTANT, destination);
+    inputs.close();
+    long size = OutOfLineWritePool.MAX_PENDING_BYTES + 1L;
+    EmbeddingPayloadWriteException refused = assertThrows(EmbeddingPayloadWriteException.class,
+        () -> inputs.prepare(ROW + 7, "p", ImageContentTypes.PNG, () -> {
+          throw new AssertionError("the payload is not opened");
+        }, size));
+    assertEquals(PayloadWriter.STEP_CREATE, refused.getStep());
+    assertTrue(refused.getMessage().contains("the input store is closed"), refused.getMessage());
+    verifyNoInteractions(destination);
   }
 
   @Test

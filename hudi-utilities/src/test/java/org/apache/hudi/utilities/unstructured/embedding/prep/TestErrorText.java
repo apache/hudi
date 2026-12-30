@@ -24,7 +24,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 
 /** {@link ErrorText#truncate}: error text cut to a column's char limit, never inside a surrogate pair. */
-public class TestErrorText {
+class TestErrorText {
 
   @Test
   void keepsTextThatFits() {
