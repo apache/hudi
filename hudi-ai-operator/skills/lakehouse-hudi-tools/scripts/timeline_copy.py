@@ -321,6 +321,10 @@ class Copy:
         except OSError:
             return False
 
+    def complete(self):
+        """Whether everything this run created is still there."""
+        return self.intact() and all(map(os.path.lexists, self.made))
+
     def open(self, name, mode, **kwargs):
         """Create a file. A folder removed since this run created it is not created again: the
         copy would lack the files it held."""
@@ -524,9 +528,10 @@ def execute(args):
             json_rows, exported, export_warnings = export_json(table, copy, args.action,
                                                                args.max_bytes - total)
             rows += json_rows
-        if not copy.intact():
-            raise lt.ToolError("INVALID_ARGUMENT", "--dest %s was removed or replaced during the "
-                               "copy." % dest, "Run the copy again, to a folder of its own.")
+        if not copy.complete():
+            raise lt.ToolError("INVALID_ARGUMENT", "--dest %s, or files in it, were removed or "
+                               "replaced during the copy." % dest,
+                               "Run the copy again, to a folder of its own.")
     except BaseException:
         copy.remove()
         raise

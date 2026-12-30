@@ -1279,6 +1279,25 @@ class TimelineCopyTest(ToolCase):
                            "--dest", str(dest))
                 self.assertFalse(dest.exists())
 
+    def test_files_removed_during_the_copy_are_not_reported_as_complete(self):
+        import timeline_copy as tc
+        real_copy_file = tc.copy_file
+        for removed in ("hoodie.properties", "timeline"):
+            dest = self.root / ("copy-" + removed)
+
+            def copy_file(fs, source, copy, name, dest=dest, removed=removed):
+                size = real_copy_file(fs, source, copy, name)
+                if name.endswith("manifest_1"):
+                    target = dest / ".hoodie" / removed
+                    shutil.rmtree(target) if target.is_dir() else target.unlink()
+                return size
+
+            with self.subTest(removed), mock.patch.object(tc, "copy_file", copy_file):
+                err = self.error("timeline_copy", "INVALID_ARGUMENT", "--path", str(self.table),
+                                 "--dest", str(dest))
+                self.assertIn("during the copy", err["message"])
+                self.assertFalse(dest.exists())
+
     def test_a_dest_that_is_created_only_in_part(self):
         new = self.root / "new"
         real_mkdir = os.mkdir
