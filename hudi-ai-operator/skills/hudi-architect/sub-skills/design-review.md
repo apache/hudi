@@ -32,8 +32,8 @@ List what is missing first. A check without its input is **not checked**, never 
 
 ## Check the settings
 
-Write `$writer` as one flat JSON object with the `writer` and `tuning` groups, and `$table` with the
-`table` group. Leave out `--table-config` if that group is empty.
+Save the `writer` and `tuning` groups as one flat JSON object in a file, and the `table` group in a
+second file. `$writer` and `$table` are the paths of these files. Leave out `--table-config` if that group is empty.
 
 ```sh
 python3 "$config_dir/scripts/config_review.py" --engine spark --writer-props "$writer" --table-config "$table"
@@ -44,7 +44,8 @@ python3 "$config_dir/scripts/config_review.py" --engine spark --writer-props "$w
 | `UNKNOWN_KEY` | Misspelled, or not in the catalog's release. Must fix or explain |
 | `CONTRADICTION` | Two settings disagree. Must fix |
 | `GATE_OFF` | The setting does nothing without another one. Must fix |
-| `RETENTION_WARNING`, `DEPRECATED` | Should fix |
+| `RETENTION_WARNING` | No change needed. Archival keeps more commits by itself. Mention it |
+| `DEPRECATED` | Should fix |
 | Any other code | Report it with its reason |
 
 **No rows does not mean that the settings are right.** The tool does not check that values are
@@ -58,12 +59,11 @@ These lose or duplicate data, or stop the job:
 
 | Check | What must hold |
 | --- | --- |
-| More than one process writes | Needs `hoodie.write.concurrency.mode` other than `SINGLE_WRITER`, a lock provider that works across jobs, and failed-write cleaning set to `LAZY`, in **every** job |
+| More than one process writes | Needs `hoodie.write.concurrency.mode` other than `SINGLE_WRITER` and a lock provider that works across jobs, in **every** job |
 | Records are updated | Needs a record key, an ordering field that can tell two versions apart, and `upsert` as the operation |
 | The partition value of a record can change | Needs a global index. Any other leaves two copies |
-| A record-level index is chosen | Needs its index type **and** the matching enable setting |
 | Merge-on-read is chosen | Something must run compaction |
-| Retention | Covers `retentionHours`, the longest query and the slowest incremental reader |
+| Retention | Covers `retentionHours`, the longest query and the slowest incremental reader. To turn commits into hours, add up the commits of **all** writers |
 | Every value | Is valid for its setting. Sizes are plain numbers. Look up any you are unsure of |
 
 ### Should fix
@@ -73,13 +73,14 @@ These work but miss a requirement or cost more than needed:
 | Check | What must hold |
 | --- | --- |
 | Freshness | The commit interval fits `freshnessSeconds`. For a reader of base files only, add the time between compactions |
+| Failed writes | With several writers `hoodie.clean.failed.writes.policy` is `LAZY`. Hudi 1.2.0 changes `EAGER` to `LAZY` itself, so the design should say what really happens |
 | Partitions | The column matches a filter in `queryPatterns`, and the count and size pass the limits in [partition-design](partition-design.md) |
 | Table type | Fits the update pattern. Append-only data does not need merge-on-read |
 | Readers | Each engine in `engines` can read the table type and find the table in its catalog |
-| Record-level index | Sized for the records expected in two to three years, with a regular `index-check` |
+| Record-level index | Its type **and** the matching enable setting are both present. Otherwise the writer falls back to a slower index. Sized for the records expected in two to three years, with a regular `index-check` |
 | Duplicates | If two jobs can insert the same new key, the design says how that is prevented |
 | Each setting | Has a reason, or is left out because the default fits |
-| Choices fixed at creation | Are listed in `durability` and confirmed by the user |
+| Choices fixed at creation | Are listed in `durability` and confirmed by the user, or marked as assumed if the user wanted no questions |
 
 Each finding quotes the requirement and the choice that conflict. Do not report a preference as a
 finding. If two designs would both work, say so and leave the choice alone.
@@ -102,6 +103,7 @@ Start with one verdict:
 | Verdict | When |
 | --- | --- |
 | **Ready** | Every check was made and nothing must be fixed |
+| **Ready if the assumptions hold** | Nothing must be fixed, but a must-fix check rests on an assumption. Name it |
 | **Needs changes** | At least one finding must be fixed |
 | **Cannot judge yet** | Nothing must be fixed so far, but a must-fix check lacks its input |
 
