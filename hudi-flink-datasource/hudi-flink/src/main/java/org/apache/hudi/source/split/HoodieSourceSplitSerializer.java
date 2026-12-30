@@ -152,8 +152,6 @@ public class HoodieSourceSplitSerializer implements SimpleVersionedSerializer<Ho
         writeChanges(out, changes);
       }
     }
-
-    out.flush();
   }
 
   private static void releaseBuffer(ByteArrayOutputStreamWithPos buffer) {

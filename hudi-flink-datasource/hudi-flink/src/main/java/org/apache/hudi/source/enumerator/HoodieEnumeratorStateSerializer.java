@@ -32,6 +32,7 @@ import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
 
@@ -50,11 +51,14 @@ public class HoodieEnumeratorStateSerializer implements SimpleVersionedSerialize
 
   @Override
   public byte[] serialize(HoodieSplitEnumeratorState obj) throws IOException {
-    ByteArrayOutputStreamWithPos baos = new ByteArrayOutputStreamWithPos();
+    Collection<HoodieSourceSplitState> splitStates = obj.getPendingSplitStates();
+    // Pre-size for the pending splits and let this buffer grow at 1.5x with an explicit
+    // byte-array limit: ByteArrayOutputStreamWithPos doubles capacity, so a checkpoint near
+    // 1 GiB overflows the doubled capacity instead of failing cleanly.
+    CheckpointByteArrayOutputStream baos = new CheckpointByteArrayOutputStream(splitStates.size());
     DataOutputStream out = new DataOutputStream(baos);
 
     // Serialize pending split states
-    Collection<HoodieSourceSplitState> splitStates = obj.getPendingSplitStates();
     out.writeInt(splitStates.size());
     for (HoodieSourceSplitState splitState : splitStates) {
       // Write the split directly into the checkpoint buffer: reserve its length, write the split,
@@ -121,6 +125,53 @@ public class HoodieEnumeratorStateSerializer implements SimpleVersionedSerialize
       }
 
       return new HoodieSplitEnumeratorState(splitStates, lastEnumeratedInstant, lastEnumeratedInstantOffset);
+    }
+  }
+
+  /**
+   * Checkpoint buffer with a bounded initial capacity for the pending splits and 1.5x growth
+   * guarded by the maximum byte-array size. The 1.5x factor keeps the transient copy of a
+   * large checkpoint smaller than the 2x spike of {@link ByteArrayOutputStreamWithPos}, and
+   * the explicit limit turns an oversized state into a clear error instead of a capacity
+   * overflow.
+   */
+  private static final class CheckpointByteArrayOutputStream extends ByteArrayOutputStreamWithPos {
+    private static final int MAX_ARRAY_SIZE = Integer.MAX_VALUE - 8;
+    private static final long INITIAL_BYTES_PER_SPLIT = 512L;
+    private static final int MAX_INITIAL_CAPACITY = 1 << 24;
+
+    CheckpointByteArrayOutputStream(int splitCount) {
+      super(initialCapacity(splitCount));
+    }
+
+    private static int initialCapacity(int splitCount) {
+      long estimate = Math.max(splitCount, 1L) * INITIAL_BYTES_PER_SPLIT;
+      return (int) Math.min(estimate, MAX_INITIAL_CAPACITY);
+    }
+
+    @Override
+    public void write(int b) {
+      growIfNeeded(count + 1);
+      super.write(b);
+    }
+
+    @Override
+    public void write(byte[] bytes, int offset, int length) {
+      growIfNeeded(count + length);
+      super.write(bytes, offset, length);
+    }
+
+    private void growIfNeeded(int minCapacity) {
+      if (minCapacity <= buffer.length) {
+        return;
+      }
+      long grown = Math.max((long) minCapacity, (long) buffer.length + (buffer.length >> 1));
+      int newCapacity = (int) Math.min(grown, MAX_ARRAY_SIZE);
+      if (newCapacity < minCapacity) {
+        throw new OutOfMemoryError(
+            "Checkpoint state exceeds the maximum byte array size of " + MAX_ARRAY_SIZE + " bytes");
+      }
+      buffer = Arrays.copyOf(buffer, newCapacity);
     }
   }
 }

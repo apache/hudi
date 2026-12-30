@@ -539,6 +539,33 @@ public class TestHoodieEnumeratorStateSerializer {
     assertEquals(HoodieSourceSplitStatus.UNASSIGNED, restored.get(1).getStatus());
   }
 
+  @Test
+  public void testSerializedStateGrowsPastInitialCapacity() throws IOException {
+    // Each split carries eight long log paths, so the payload exceeds the initial capacity
+    // estimated from the split count and exercises the growth path of the checkpoint buffer.
+    List<String> logPaths = new ArrayList<>();
+    for (int i = 0; i < 8; i++) {
+      logPaths.add("/test/table/partition/file-000000000000000000000000000000000000000000000000000000000" + i);
+    }
+    List<HoodieSourceSplitState> splitStates = new ArrayList<>();
+    for (int i = 0; i < 16; i++) {
+      HoodieSourceSplit split = new HoodieSourceSplit(i, null, Option.of(logPaths),
+          "/test/table", "/partition", "payload_combine", "20240122120000", "file-" + i, Option.empty());
+      splitStates.add(new HoodieSourceSplitState(split, HoodieSourceSplitStatus.UNASSIGNED));
+    }
+
+    HoodieSplitEnumeratorState original = new HoodieSplitEnumeratorState(
+        splitStates, Option.of("20240122120000"), Option.empty());
+    byte[] serialized = serializer.serialize(original);
+    HoodieSplitEnumeratorState deserialized = serializer.deserialize(serializer.getVersion(), serialized);
+
+    List<HoodieSourceSplitState> restored = new ArrayList<>(deserialized.getPendingSplitStates());
+    assertEquals(splitStates.size(), restored.size());
+    for (int i = 0; i < splitStates.size(); i++) {
+      assertEquals(splitStates.get(i).getSplit(), restored.get(i).getSplit());
+    }
+  }
+
   /**
    * Helper method to create a test HoodieSourceSplit.
    */
