@@ -60,7 +60,8 @@ found through them).
 before tools that read the timeline or data, say so with `support_detail`, and offer the Spark
 SQL procedure. For `iceberg`, `supported` is null: switch to the
 Iceberg tools, which read the format version. `TABLE_NOT_FOUND` means neither format is at the
-path. Never infer the format from a name.
+path; `TABLE_NOT_READABLE` can mean that only the Iceberg check could not run, so the format is
+unknown. Never infer the format from a name.
 
 ## catalog_lookup.py
 
@@ -85,7 +86,8 @@ Catalog addresses: `--metastore-uri` (else `HIVE_METASTORE_URIS` or `hive-site.x
 
 **Reading it.** Only `not_registered` means the catalog does not have it. `unreachable`,
 `not_configured` and `client_missing` leave registration unknown. A null `partition_count`
-means there were more than `--max-partitions` (at most 32766 for the Hive metastore). With `--path`, a warning says when the scan
+means there were more than `--max-partitions` (at most 32766 for the Hive metastore) or, as a
+warning then says, that the partitions could not be read. With `--path`, a warning says when the scan
 stopped at `--max-tables`. Never register or sync from this lookup.
 
 ## sync_validate.py
@@ -110,6 +112,8 @@ names partitions with files that are not registered and registered partitions wi
 A timestamp registered as `bigint` is a MATCH: that is how the sync registers timestamps by
 default. Names are compared ignoring case, as the catalogs store them in lower case.
 `CATALOG_NOT_REACHABLE` means no catalog could be read, so nothing was checked;
-`TABLE_NOT_FOUND` means the catalogs answered and none has a registration of the table. Storage partitions are read from the latest file slices, which lists the table:
+`TABLE_NOT_FOUND` means the catalogs that answered have no registration of the table; its
+message names any that did not answer. `partitions` is UNCHECKED, with the reason, when the
+catalog's partitions could not be read. Storage partitions are read from the latest file slices, which lists the table:
 expect it to take longer on a table with many partitions. Hand the mismatches to
 `catalog-sync-debugger`; never sync or repair from this tool.
