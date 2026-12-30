@@ -25,6 +25,7 @@ import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.testutils.HoodieTestTable;
 import org.apache.hudi.common.testutils.HoodieTestUtils;
 import org.apache.hudi.common.util.Option;
+import org.apache.hudi.core.index.record.HoodieRecordIndex;
 import org.apache.hudi.metadata.MetadataPartitionType;
 
 import org.junit.jupiter.api.BeforeEach;
@@ -32,9 +33,11 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
+import java.util.Collections;
 import java.util.Map;
 import java.util.TreeMap;
 
+import static org.apache.hudi.metadata.HoodieTableMetadataUtil.createRecordIndexDefinition;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -125,15 +128,14 @@ public class TestRecordIndexSizingCheck {
 
   @Test
   public void partitionedRecordIndexRequiresThePartitionedSizingKeys() throws Exception {
-    // given a writer that enables the partitioned record index but only supplies the global sizing keys
+    // given a partitioned index and a writer that only supplies the global sizing keys
     HoodieTableMetaClient metaClient = tableWithRecordIndexListed();
-    TypedProperties props = globalSizingProps();
-    props.setProperty(HoodieMetadataConfig.RECORD_LEVEL_INDEX_ENABLE_PROP.key(), "true");
+    createRecordIndexDefinition(metaClient, Collections.singletonMap(HoodieRecordIndex.IS_PARTITIONED_OPTION, "true"));
 
     // when the check runs
-    HealthCheckResult result = check.check(new HealthCheckContext(metaClient, props, false));
+    HealthCheckResult result = check.check(new HealthCheckContext(metaClient, globalSizingProps(), false));
 
-    // then it asks for the partitioned key, since that is what the writer sizes with
+    // then the definition determines which sizing key is missing
     assertEquals(HealthStatus.SKIPPED, result.getStatus());
     assertTrue(result.getSummary().contains(
         HoodieMetadataConfig.RECORD_LEVEL_INDEX_MIN_FILE_GROUP_COUNT_PROP.key()), result.getSummary());

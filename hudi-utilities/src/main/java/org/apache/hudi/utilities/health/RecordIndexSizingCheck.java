@@ -24,6 +24,7 @@ import org.apache.hudi.common.config.TypedProperties;
 import org.apache.hudi.common.engine.HoodieLocalEngineContext;
 import org.apache.hudi.common.model.FileSlice;
 import org.apache.hudi.common.model.HoodieBaseFile;
+import org.apache.hudi.common.model.HoodieIndexDefinition;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.util.ConfigUtils;
@@ -57,11 +58,10 @@ import static org.apache.hudi.metadata.HoodieTableMetadataUtil.RECORD_INDEX_AVER
  * has to be re-bootstrapped with corrected sizing, which is disruptive and is spelled out in the
  * findings.
  *
- * <p>A partitioned record index is sized per data partition, not as a whole, so for that layout
- * the count comparison is made per data partition and the worst one is reported. Which layout the
- * writer sizes for is read from its configuration and which layout is on storage is read from the
- * index's file-group names; if the two disagree, the count comparison is skipped and the report says
- * so, while the file-group size rule still runs.
+ * <p>The record index definition determines the layout. Older indexes without a definition are
+ * global. For a partitioned index the check compares counts per data partition and reports the
+ * worst one. If the file-group names contradict the expected layout, the check skips the count
+ * comparison and still checks file-group sizes.
  *
  * <p>The record count is estimated from the index's own footprint on storage divided by the same
  * average record size the writer sizes with, so that no data file is scanned. The estimate is
@@ -112,14 +112,10 @@ public class RecordIndexSizingCheck implements HealthCheck {
     }
 
     TypedProperties props = context.getProps();
-    // The layout is a fact about the table, so read it from the index definition on storage rather
-    // than from a writer property. The property describes what a writer wants, defaults to false
-    // when unset, and would silently send a partitioned table down the global branch -- picking the
-    // wrong sizing keys, naming the wrong keys in the skip message, and skipping the per-data-
-    // partition comparison entirely under --apply-all-defaults.
-    Option<Boolean> layoutOnStorage = partitionedIndexOnStorage(context.getMetaClient());
-    boolean partitionedIndex = layoutOnStorage.orElseGet(
-        () -> ConfigUtils.getBooleanWithAltKeys(props, HoodieMetadataConfig.RECORD_LEVEL_INDEX_ENABLE_PROP));
+    // Before Hudi stored record index definitions, only global record indexes existed.
+    Option<HoodieIndexDefinition> definition = context.getMetaClient().getIndexForMetadataPartition(PARTITION_NAME_RECORD_INDEX);
+    boolean partitionedIndex = definition.map(HoodieRecordIndex::isPartitioned).orElse(false);
+    String layout = partitionedIndex ? "partitioned" : "global";
     ConfigProperty<Integer> minCountProp = partitionedIndex
         ? HoodieMetadataConfig.RECORD_LEVEL_INDEX_MIN_FILE_GROUP_COUNT_PROP
         : HoodieMetadataConfig.GLOBAL_RECORD_LEVEL_INDEX_MIN_FILE_GROUP_COUNT_PROP;
@@ -141,29 +137,22 @@ public class RecordIndexSizingCheck implements HealthCheck {
         Long.parseLong(configValue(props, HoodieMetadataConfig.RECORD_INDEX_MAX_FILE_GROUP_SIZE_BYTES_PROP)));
 
     HealthCheckResult.Builder result = HealthCheckResult.builder(NAME)
-        .config("observed.index.layout", partitionedIndex ? "partitioned" : "global")
+        .config("observed.index.layout", layout)
         .config("observed.index.layout.source",
-            layoutOnStorage.isPresent() ? "index definition on storage" : "writer properties")
+            definition.isPresent() ? "index definition on storage" : "global (no record index definition)")
         .config(minCountProp.key(), sizing.minFileGroupCount)
         .config(maxCountProp.key(), sizing.maxFileGroupCount)
         .config(HoodieMetadataConfig.RECORD_INDEX_MAX_FILE_GROUP_SIZE_BYTES_PROP.key(), sizing.maxFileGroupSizeBytes)
         .config(HoodieMetadataConfig.RECORD_INDEX_GROWTH_FACTOR_PROP.key(), sizing.growthFactor)
         .config("effective.average.record.size.bytes", RECORD_INDEX_AVERAGE_RECORD_SIZE);
 
-    // A writer configured for a layout the table does not have is worth saying out loud: the index
-    // keeps the shape it was initialized with, so the writer's sizing keys are not the ones
-    // governing it.
-    if (layoutOnStorage.isPresent()
-        && props.containsKey(HoodieMetadataConfig.RECORD_LEVEL_INDEX_ENABLE_PROP.key())
-        && ConfigUtils.getBooleanWithAltKeys(props, HoodieMetadataConfig.RECORD_LEVEL_INDEX_ENABLE_PROP)
-            != layoutOnStorage.get()) {
+    ConfigProperty<Boolean> partitionedProp = HoodieMetadataConfig.RECORD_LEVEL_INDEX_ENABLE_PROP;
+    if (ConfigUtils.containsConfigProperty(props, partitionedProp)
+        && ConfigUtils.getBooleanWithAltKeys(props, partitionedProp) != partitionedIndex) {
       result.finding(String.format(
-          "The index on storage is %s, but the writer sets %s=%s. The layout is fixed at "
-              + "initialization, so the index keeps the shape it has and the %s sizing keys are the "
-              + "ones governing it.",
-          partitionedIndex ? "partitioned" : "global",
-          HoodieMetadataConfig.RECORD_LEVEL_INDEX_ENABLE_PROP.key(), !layoutOnStorage.get(),
-          partitionedIndex ? "partitioned" : "global"));
+          "The index on storage is %s, but the writer sets %s=%s. The layout is fixed at initialization, "
+              + "so the check uses the %s sizing keys.",
+          layout, partitionedProp.key(), !partitionedIndex, layout));
     }
 
     if (sizing.maxFileGroupSizeBytes < RECORD_INDEX_AVERAGE_RECORD_SIZE) {
@@ -264,15 +253,14 @@ public class RecordIndexSizingCheck implements HealthCheck {
    * Compares the file-group count against the writer's sizing estimate, at the granularity the
    * writer sizes at: the whole index for a global record index, each data partition for a
    * partitioned one (the worst data partition is returned). Echoes what it compared, or why it
-   * did not, into the result. Empty when the writer's configured layout disagrees with the layout
-   * on storage, since neither estimate would be comparable to the observed count then.
+   * did not, into the result. Empty when the file-group names disagree with the expected layout.
    */
   static Option<CountComparison> compareFileGroupCount(RecordIndexFootprint footprint, boolean partitionedIndex,
                                                        SizingConfig sizing, HealthCheckResult.Builder result) {
     boolean layoutKnown = footprint.fileGroupCount > 0;
     if (layoutKnown && footprint.partitionedLayout != partitionedIndex) {
       result.config("effective.count.comparison", String.format(
-          "skipped: writer configuration says a %s record index but the index on storage is %s",
+          "skipped: expected a %s record index but the file-group names indicate a %s index",
           partitionedIndex ? "partitioned" : "global", footprint.partitionedLayout ? "partitioned" : "global"));
       return Option.empty();
     }
@@ -342,20 +330,6 @@ public class RecordIndexSizingCheck implements HealthCheck {
     return preamble + " Drop it with 'metadata delete-record-index' in hudi-cli (or HoodieIndexer --mode dropindex "
         + "--index-types RECORD_INDEX; note the hudi-cli command takes a backup by default), correct the sizing "
         + "configuration, then rebuild it with HoodieIndexer --mode scheduleAndExecute --index-types RECORD_INDEX.";
-  }
-
-  /**
-   * The index layout as recorded on storage, when the table has an index definition for the record
-   * index. {@code HoodieRecordIndex.IS_PARTITIONED_OPTION} is written at initialization, so it
-   * describes the index that exists rather than the one a writer is configured for.
-   *
-   * @return empty when no record-index definition is present, in which case the caller falls back
-   *         to the writer property.
-   */
-  private static Option<Boolean> partitionedIndexOnStorage(HoodieTableMetaClient metaClient) {
-    return metaClient.getIndexMetadata()
-        .map(metadata -> metadata.getIndexDefinitions().get(PARTITION_NAME_RECORD_INDEX))
-        .map(HoodieRecordIndex::isPartitioned);
   }
 
   /**

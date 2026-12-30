@@ -224,11 +224,13 @@ reported:
   slack. Log files push a group past the maximum transiently between metadata compactions, so
   alerting at exactly the maximum would fire on healthy tables.
 
-A partitioned record index is sized per data partition, so for that layout the count comparison is
-made per data partition and the worst one is reported (`observed.worst.data.partition`). The layout
-the writer sizes for is read from its configuration and the layout on storage from the index's
-file-group names; if they disagree, the count comparison is skipped, `effective.count.comparison`
-says why, and only the file-group size rule runs.
+The check reads the layout from the `record_index` definition. Older tables without that
+definition have a global index. If the writer explicitly sets `hoodie.metadata.record.level.index.enable`
+to a conflicting value, the check reports the mismatch and keeps using the table's layout.
+For a partitioned index it compares counts per data partition and reports the worst one
+(`observed.worst.data.partition`). If the file-group names contradict the table's layout,
+`effective.count.comparison` explains why the count comparison was skipped. The file-group
+size rule still runs.
 
 Both share one remedy, and it is disruptive: the index must be re-bootstrapped. Drop it with
 `metadata delete-record-index` in `hudi-cli` (or `HoodieIndexer --mode dropindex --index-types
@@ -239,7 +241,7 @@ completes and the drop cannot be undone in place, so plan it as a maintenance wi
 Governing properties: `hoodie.metadata.global.record.level.index.min.filegroup.count`,
 `hoodie.metadata.global.record.level.index.max.filegroup.count`,
 `hoodie.metadata.record.index.max.filegroup.size`, `hoodie.metadata.record.index.growth.factor`.
-When `hoodie.metadata.record.level.index.enable` is `true` the partitioned keys
+For a partitioned index the keys
 `hoodie.metadata.record.level.index.min.filegroup.count` and
 `hoodie.metadata.record.level.index.max.filegroup.count` govern instead. The pre-rename spellings
 of the count keys are accepted.
