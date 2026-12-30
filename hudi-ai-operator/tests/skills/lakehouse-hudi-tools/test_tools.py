@@ -267,6 +267,15 @@ class WriterPropsSecretsTest(unittest.TestCase):
             "a: b\npassword: |\n  SEKRET==\n",
             'val m = Map.of("a", "b", "password", "SEKRET")\n',
             '{"a": {"b password": "SEKRET"}, "SEKRET x": 1}',
+            'x = o.option("fs.azure.account.key." + a, "SEKRET")\n',
+            'x = o.option("%s" , pw or "SEKRET")\n' % key,
+            'x = ("%s" -> pw, "SEKRET")\n' % key,
+            "- name: DB_PASSWORD\n  value: SEKRET\n",
+            'x=["--password", "SEKRET"]\n',
+            'x=[{"Name": "DB_PASSWORD", "Value": "SEKRET"}]\n',
+            '{"key": "%s", "value": "SEKRET"}' % key,
+            '{"a": [{"key": "%s", "value": "SEKRET"}]}' % key,
+            "hoodie.url=jdbc:postgresql://DOM\\\\u:SEKRET@h/x\n",
         ]
         for text in texts:
             for argv in ((), ("--format", "properties")):
@@ -287,6 +296,20 @@ class WriterPropsSecretsTest(unittest.TestCase):
         self.assertEqual(out["warnings"], [
             "1 entries skipped: the key is not a configuration name."])
 
+    def test_a_json_key_and_value_pair_is_one_setting(self):
+        out, rows = self.rows('{"a": {"key": "fs.s3a.secret.key", "value": "SEKRET"}, '
+                              '"b": {"Name": "hoodie.a", "Value": 1}, "c": {"value": 2}}')
+        self.assertEqual([(r["key"], r["value"], r["redacted"]) for r in rows], [
+            ("fs.s3a.secret.key", "***", True), ("hoodie.a", "1", False), ("c.value", "2", False)])
+        self.assertNotIn("warnings", out)
+
+    def test_many_flink_options_are_fast_and_keep_their_lines(self):
+        text = "WITH (\n" + "".join("'k%d' = 'v',\n" % i for i in range(60000)) + ")"
+        start = time.monotonic()
+        entries, _ = importlib.import_module("writer_props_read").parse_flink_with(text)
+        self.assertLess(time.monotonic() - start, 3)
+        self.assertEqual((entries[0], entries[-1]), (("k0", "v", 2), ("k59999", "v", 60001)))
+
     def test_ordinary_values_are_shown_as_given(self):
         values = {
             "hoodie.datasource.write.recordkey.field": "id,token,user.token,ts",
@@ -294,6 +317,8 @@ class WriterPropsSecretsTest(unittest.TestCase):
                                    '{"name":"ts","type":"long"}]}',
             "hoodie.deltastreamer.schemaprovider.registry.url": "https://h:8081,https://h2:8081",
             "spark.driver.extraJavaOptions": "-Da=b -XX:+UseG1GC",
+            "spark.y": '{"fields":["token","id"]}',
+            "spark.z": "'token'",
             "spark.x": '{"url":"https://x.com","email":"a@b.com"}',
         }
         _, rows = self.rows("".join("%s=%s\n" % kv for kv in values.items()))

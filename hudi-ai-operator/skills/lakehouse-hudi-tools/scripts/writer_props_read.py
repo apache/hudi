@@ -48,8 +48,8 @@ PLAIN_KEY = re.compile(r"\w[\w.\-]*")
 XML = re.compile(r"(?m)^[ \t]*<(?:\?xml|configuration|property|name|value)\b")
 PRIVATE_KEY = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----"
                          r"|\Z)", re.DOTALL)
-# "name", "value" among the arguments of a call; "name", "field": in JSON is not one.
-QUOTED_PAIR = re.compile(r"[\"']([\w.\-]+)[\"'](?=\s*,\s*[\"'][^\"']*[\"'](?!\s*:))")
+# A quoted name. In code, any expression after it can hold its value.
+QUOTED_NAME = re.compile(r"[\"']([\w.\-]+)[\"']")
 CONF_FLAGS = ("--conf", "-c", "--hoodie-conf", "--props-override")
 
 
@@ -119,7 +119,8 @@ def parse_properties(text):
 
 def _add_property(logical, line, entries, bad):
     key, value = _split(logical)
-    if key and (value.strip("=") or
+    # "value" is the second line of a name and value pair, whose first line names it.
+    if key and key.lower() != "value" and (value.strip("=") or
                 (not value and "." in key and logical.rstrip()[-1:] in ("=", ":"))):
         entries.append((key, value, line))
     else:
@@ -285,8 +286,11 @@ def parse_sql_set(text):
 
 
 def parse_flink_with(text):
-    entries = [(m.group(1).replace("''", "'"), m.group(2).replace("''", "'"),
-                _line_of(text, m.start())) for m in FLINK_PAIR.finditer(text)]
+    entries, line, counted = [], 1, 0
+    for m in FLINK_PAIR.finditer(text):
+        line += text.count("\n", counted, m.start())
+        counted = m.start()
+        entries.append((m.group(1).replace("''", "'"), m.group(2).replace("''", "'"), line))
     return entries, []
 
 
@@ -304,6 +308,12 @@ def parse_json(text):
 
     def walk(prefix, value):
         if isinstance(value, dict):
+            names = {str(k).lower(): k for k in value}
+            name = names.get("key", names.get("name"))
+            if "value" in names and isinstance(value.get(name), str):
+                # {"key": "a", "value": "b"} is the setting a = b
+                walk(value[name], value[names["value"]])
+                value = {k: v for k, v in value.items() if k not in (name, names["value"])}
             for k, v in value.items():
                 walk(prefix + "." + str(k) if prefix else str(k), v)
         else:
@@ -332,8 +342,17 @@ PARSERS = {"properties": parse_properties, "spark-submit": parse_spark_submit,
            "sql-set": parse_sql_set, "flink-with": parse_flink_with, "json": parse_json}
 
 
+def _is_data(value):
+    """Whether a value is a JSON object or list, or one quoted name, and so not code."""
+    try:
+        return isinstance(json.loads(value), (dict, list))
+    except (ValueError, RecursionError):
+        return QUOTED_NAME.fullmatch(value.strip()) is not None
+
+
 def shown_value(key, value):
-    if is_secret(key) or any(is_secret(m.group(1)) for m in QUOTED_PAIR.finditer(value)):
+    if is_secret(key) or (not _is_data(value) and
+                          any(is_secret(m.group(1)) for m in QUOTED_NAME.finditer(value))):
         return lt.MASK
     return lt.redact(value)
 
