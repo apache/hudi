@@ -136,7 +136,7 @@ Further reader facts, Spark:
 | `CREATE INDEX` fails asking for a lock provider | When the metadata table exists the command runs with optimistic concurrency control, so `hoodie.write.lock.provider` must be set in the session (`InProcessLockProvider` is enough with no other writer) | `table-services/indexing` |
 | Secondary index lookups stop working after a writer change | A writer without the record-level index enabled deleted `record_index` (auto delete), which secondary lookups need. The secondary partition itself is removed only by `DROP INDEX` | `indexes/metadata-table` |
 | Commits slower after adding indexes | Each index adds a metadata table write to every commit; wide tables with all columns in column stats are the common case | CAP-004 |
-| Query results differ with data skipping on and off | Index out of step with the data table | `indexes/metadata-table`, failure pattern 026 |
+| Query results differ with data skipping on and off | Index out of step with the data table | `indexes/metadata-table`, HUDI-RCA-026 |
 
 ## Choosing
 

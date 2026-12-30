@@ -130,10 +130,10 @@ global `hoodie.metadata.global.record.level.index.min.filegroup.count` (`10`) an
 
 | Symptom | Usual cause | See |
 |---|---|---|
-| A completed data table write is newer than the latest metadata instant, with no writer running | A write did not reach the metadata table. A later write does not replay it; confirm with the validator | hudi-mdt-health `mdt-sync`; failure pattern 026 |
-| Queries miss files, or list files that are gone | Metadata listing differs from storage | failure pattern 026 (classify the direction before rebuilding) |
-| Validator reports `Validation of latest file slices for partition ... failed` or `Validation of record index content failed` | Same | failure pattern 026 |
-| `HoodieMetadataException: Failed to retrieve files in partition` | Metadata table unreadable or inconsistent | failure pattern 026 |
+| A completed data table write is newer than the latest metadata instant, with no writer running | A write did not reach the metadata table. A later write does not replay it; confirm with the validator | hudi-mdt-health `mdt-sync`; HUDI-RCA-026 |
+| Queries miss files, or list files that are gone | Metadata listing differs from storage | HUDI-RCA-026 (classify the direction before rebuilding) |
+| Validator reports `Validation of latest file slices for partition ... failed` or `Validation of record index content failed` | Same | HUDI-RCA-026 |
+| `HoodieMetadataException: Failed to retrieve files in partition` | Metadata table unreadable or inconsistent | HUDI-RCA-026 |
 | Metadata table has far more than 10 delta commits since its last compaction | A pending data table instant from a dead writer, already written to the metadata table, is holding compaction back | hudi-mdt-health `mdt-compaction`; `table-services/rollback-and-savepoints`. Do not rebuild for this |
 | An index partition disappeared | A writer without that index enabled ran with auto delete on | this topic |
 | Record-level index lookups slow, file groups far above 1 GB | Index built with too few file groups | hudi-mdt-health `record-index`; drop, fix sizing, rebuild |
@@ -158,7 +158,7 @@ listings only.
 Stop all writers before dropping or rebuilding the whole metadata table. A rebuild
 drops every index partition; each must be enabled again to come back. A rebuild does
 not fix the case where the metadata table lists files that storage no longer has
-(failure pattern 026).
+(HUDI-RCA-026).
 
 ## Choosing
 

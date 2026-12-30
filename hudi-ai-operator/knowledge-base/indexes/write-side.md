@@ -158,9 +158,9 @@ Partition changes on update, global types only:
 | Symptom | Usual cause | See |
 |---|---|---|
 | Upsert time grows with table size while batch size is flat | `SIMPLE` or `GLOBAL_SIMPLE` reading keys from every base file in scope | CAP-001; `indexes/metadata-table` for the record-level index |
-| Heap OOM in a shuffle read during tagging, no Hudi class in the trace | Tagging stage has too few partitions or skewed keys | failure pattern 014 (confirm the index type first) |
+| Heap OOM in a shuffle read during tagging, no Hudi class in the trace | Tagging stage has too few partitions or skewed keys | HUDI-RCA-014 (confirm the index type first) |
 | Bloom index slow on random keys (UUIDs) | Key ranges overlap in every file, so nothing is pruned | Choosing, below |
-| A key appears more than once | Insert or bulk insert operation; non-global index with a key that changed partition; writers using different index types | failure pattern 013 |
+| A key appears more than once | Insert or bulk insert operation; non-global index with a key that changed partition; writers using different index types | HUDI-RCA-013 |
 | Bucket file groups very large or very uneven | Bucket count set for an earlier table size; skewed partitions | CAP-002; `operating/health-signals` |
 | Slow writes right after choosing the record-level index | Index not built yet, writer fell back to `GLOBAL_SIMPLE` | `table-services/indexing` |
 | Flink job state keeps growing | `FLINK_STATE` holds every key; `index.state.ttl` default `0` keeps them forever | Choosing, below |
