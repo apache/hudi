@@ -101,7 +101,8 @@ class TruncateTableProcedure extends BaseProcedure
         .setRegisterOnlyBootstrapEnable(false)
         .initTable(HadoopFSUtils.getStorageConf(sparkSession.sessionState.newHadoopConf), catalogTable.tableLocation)
 
-      catalogTable.tableConfig.clearMetadataPartitions(metaClient)
+      // on the new config: the old one would write back what was just removed
+      metaClient.getTableConfig.clearMetadataPartitions(metaClient)
       logInfo(s"Success to execute truncate table procedure for ${tableNameStr}")
       Seq(Row("SUCCESS", System.currentTimeMillis() - startTime))
 
