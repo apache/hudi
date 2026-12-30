@@ -41,6 +41,7 @@ properties file; have both ready.
 - Read access to the table's base path.
 - For Python, use Python 3.10+ and `python -m pip install hudi==0.7.0`, or run each script
   with `uv run` to use its declared dependency. This release reads table versions 6, 8 and 9.
+  Deep record index sizing also needs PyArrow filesystem access to the table's index definitions.
 - For Java, use the `hudi-utilities-bundle` jar from the corresponding Hudi release.
 
 ## Files
@@ -52,7 +53,7 @@ properties file; have both ready.
 ## Testing from the repository root
 
 ```bash
-python -m pip install 'jsonschema>=4.18,<5'
+python -m pip install 'jsonschema>=4.18,<5' 'pyarrow>=18.1.0'
 python -m unittest discover -s hudi-ai-operator/tests/skills/hudi-table-health -v
 ```
 

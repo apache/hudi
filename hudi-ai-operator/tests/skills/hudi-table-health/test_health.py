@@ -19,6 +19,7 @@
 
 import json
 import sys
+import tempfile
 import unittest
 from contextlib import redirect_stdout
 from io import StringIO
@@ -243,9 +244,16 @@ class HealthTools(unittest.TestCase):
         self.assertNotIn("private", str(rows))
         self.assertEqual(rows["compaction"]["status"], "HEALTHY")
 
-    def test_record_index_requires_visible_groups(self):
+    def record_index_table(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        root = Path(folder.name).resolve()
+        self.table.base_url = root.as_uri()
         self.options["hoodie.table.metadata.partitions"] = "files,record_index"
-        mdt = self.start_patch("health_context.open_table").return_value
+        return root, self.start_patch("health_context.open_table").return_value
+
+    def test_record_index_requires_visible_groups(self):
+        _, mdt = self.record_index_table()
         mdt.get_file_slices.return_value = []
         self.assertEqual(self.checks("record-index", "--depth", "deep")["record-index"]["status"], "SKIPPED")
         current = group(480, 241)
@@ -256,9 +264,43 @@ class HealthTools(unittest.TestCase):
                           "hoodie.metadata.record.index.max.filegroup.size=480")["record-index"]
         self.assertEqual(row["status"], "UNHEALTHY")
 
+    def test_record_index_layout_comes_from_definition(self):
+        root, mdt = self.record_index_table()
+        item = group(480)
+        item.partition_path = "record_index"
+        item.file_id = "record-index-p%3D0-0000-0"
+        mdt.get_file_slices.return_value = [item]
+        args = ("--depth", "deep", "--hoodie-conf", "hoodie.metadata.record.level.index.enable=true")
+
+        # Legacy tables have no definition. Neither the writer nor the file ID selects the layout.
+        self.assertEqual(self.checks("record-index", *args)["record-index"]["evidence"]["ideal"], 10)
+        default = root / ".hoodie/.index_defs/index.json"
+        default.parent.mkdir(parents=True)
+        default.write_text('{"indexDefinitions":{"files":{}}}')
+        self.assertEqual(self.checks("record-index", *args)["record-index"]["evidence"]["ideal"], 10)
+        default.write_text('{"indexDefinitions":{"record_index":{"indexOptions":{"isPartitioned":"true"}}}}')
+        self.assertEqual(self.checks("record-index", *args)["record-index"]["evidence"]["ideal"], 1)
+
+        self.options["hoodie.table.index.defs.path"] = "custom.json"
+        (root / "custom.json").write_text(
+            '{"indexDefinitions":{"record_index":{"indexOptions":{"isPartitioned":"false"}}}}')
+        self.assertEqual(self.checks("record-index", *args)["record-index"]["evidence"]["ideal"], 10)
+
+    def test_unusable_index_definition_skips_sizing_before_listing(self):
+        root, mdt = self.record_index_table()
+        (root / "broken.json").write_text("invalid")
+        for path in ("../outside.json", "%2e%2e/outside.json", "missing.json", "broken.json"):
+            with self.subTest(path=path):
+                self.options["hoodie.table.index.defs.path"] = path
+                row = self.checks("record-index", "--depth", "deep")["record-index"]
+                self.assertEqual(row["status"], "SKIPPED")
+        mdt.get_file_slices.assert_not_called()
+
     def test_record_index_uses_stored_layout_and_sizes_each_partition(self):
-        self.options["hoodie.table.metadata.partitions"] = "files,record_index"
-        mdt = self.start_patch("health_context.open_table").return_value
+        root, mdt = self.record_index_table()
+        self.options["hoodie.table.index.defs.path"] = "indexes.json"
+        (root / "indexes.json").write_text(
+            '{"indexDefinitions":{"record_index":{"indexOptions":{"isPartitioned":"true"}}}}')
         groups = [group(14 * 1024 ** 3 // 10) for _ in range(8)]
         for i, item in enumerate(groups):
             item.partition_path = "record_index"

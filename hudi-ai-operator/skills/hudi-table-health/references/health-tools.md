@@ -70,7 +70,11 @@ Use the operator's values in place of the examples below.
   (`hoodie.metadata.global.record.level.index.min.filegroup.count` and
   `hoodie.metadata.global.record.level.index.max.filegroup.count`),
   `hoodie.metadata.record.index.max.filegroup.size` and `hoodie.metadata.record.index.growth.factor`.
-  File group IDs determine the layout. For a partitioned index the check uses
+  The check reads `record_index.indexOptions.isPartitioned` from the index definitions
+  at `hoodie.table.index.defs.path` (default `.hoodie/.index_defs/index.json`).
+  Older tables without a record index definition use global sizing regardless of
+  writer settings. If a configured file is missing or unreadable, sizing is skipped.
+  For a partitioned index the check groups file IDs by data partition and uses
   `hoodie.metadata.record.level.index.min.filegroup.count` and
   `hoodie.metadata.record.level.index.max.filegroup.count` per data partition.
   It reports the number of failing partitions and sizing evidence for one example.

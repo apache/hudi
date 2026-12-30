@@ -17,6 +17,7 @@
 
 """Health signals for the metadata table and registered index partitions."""
 
+import json
 import math
 from collections import defaultdict
 from urllib.parse import unquote
@@ -90,18 +91,36 @@ def index_coverage(ctx):
                    missing=sorted(missing), building=sorted(building))
 
 
+def is_partitioned_record_index(ctx):
+    from pyarrow.fs import FileSystem, FileType
+
+    # Follow HoodieTableMetaClient.getIndexDefinitionPath and the table-relative
+    # path checks in hudi-mdt-health's index_defs_read.py.
+    key = "hoodie.table.index.defs.path"
+    relative = ctx.options.get(key, ".hoodie/.index_defs/index.json")
+    if (any(part in ("", ".", "..") for part in relative.split("/"))
+            or unquote(relative) != relative or "\\" in relative or ":" in relative):
+        raise Skip("Unsafe relative path in hoodie.table.index.defs.path.")
+    try:
+        fs, root = FileSystem.from_uri(ctx.table.base_url)
+        path = root.rstrip("/") + "/" + relative
+        if fs.get_file_info(path).type == FileType.NotFound:
+            if key in ctx.options:
+                raise Skip("The configured index definition file is missing.")
+            return False  # Older global record indexes predate the definitions file.
+        with fs.open_input_stream(path) as stream:
+            definitions = json.load(stream)["indexDefinitions"]
+        options = definitions.get("record_index", {}).get("indexOptions", {})
+        return {"true": True, "false": False}[str(options.get("isPartitioned", False)).lower()]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        raise Skip("Cannot read the record index definition. Check its contents and storage access.") from None
+
+
 def record_index(ctx):
     if "record_index" not in ctx.partitions:
         raise Skip("Record index is not initialized.")
     ctx.require_deep()
-    groups = [s for s in ctx.mdt.get_file_slices() if s.partition_path == "record_index"]
-    # HoodieTableMetadataUtil.verifyRLIFile counts four dashes for
-    # record-index-<escaped data partition>-<group>-0.
-    layouts = {s.file_id.count("-") == 4 for s in groups}
-    if len(layouts) > 1:
-        raise Skip("Record index file groups have inconsistent layouts.")
-    partitioned = layouts.pop() if groups else ctx.prop(
-        "hoodie.metadata.record.level.index.enable", False, required=False)
+    partitioned = is_partitioned_record_index(ctx)
     prefix = "hoodie.metadata.record.level" if partitioned else "hoodie.metadata.global.record.level"
     minimum = ctx.prop(prefix + ".index.min.filegroup.count", 1 if partitioned else 10)
     maximum = ctx.prop(prefix + ".index.max.filegroup.count", 10 if partitioned else 10000)
@@ -112,6 +131,7 @@ def record_index(ctx):
                         "Check the configured file group counts.")
     if limit < 48:
         raise Skip("A file group cannot fit the 48-byte average index record.")
+    groups = [s for s in ctx.mdt.get_file_slices() if s.partition_path == "record_index"]
     if not groups:
         raise Skip("No record index file groups exposed by hudi-rs (#21217).")
     if not partitioned:
@@ -119,7 +139,11 @@ def record_index(ctx):
 
     by_partition = defaultdict(list)
     for group in groups:
-        partition = unquote(group.file_id.split("-")[-3])
+        # record-index-<escaped data partition>-<group>-0
+        parts = group.file_id.split("-")
+        if len(parts) != 5 or not parts[-3]:
+            raise Skip("Cannot identify the data partition of a record index file group.")
+        partition = unquote(parts[-3])
         by_partition[partition].append(group)
 
     # Keep the evidence bounded and report a failing partition ahead of
