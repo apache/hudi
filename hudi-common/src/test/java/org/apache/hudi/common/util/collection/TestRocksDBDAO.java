@@ -637,6 +637,25 @@ public class TestRocksDBDAO {
   }
 
   @Test
+  void testAnotherIteratorCanOpenDuringSeek() {
+    dbManager.put("default", 1, "one");
+    RocksIterator cursor = mock(RocksIterator.class);
+    ExecutorService executor = Executors.newSingleThreadExecutor();
+    try {
+      doAnswer(invocation -> {
+        // The first seek cannot finish until a second scan on the same DAO has opened.
+        try (ClosableIterator<?> other = executor.submit(() -> dbManager.closableIterator("default")).get(10, TimeUnit.SECONDS)) {
+          assertEquals(Pair.of(1, "one"), other.next());
+        }
+        return null;
+      }).when(cursor).seekToFirst();
+      assertFalse(iteratorWithCursor(cursor).hasNext());
+    } finally {
+      executor.shutdownNow();
+    }
+  }
+
+  @Test
   void testCloseCanFinishDuringDeserialization() {
     DefaultSerializer<String> serializer = spy(new DefaultSerializer<String>());
     ConcurrentHashMap<String, CustomSerializer<?>> serializers = new ConcurrentHashMap<>();

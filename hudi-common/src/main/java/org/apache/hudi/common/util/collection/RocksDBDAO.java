@@ -30,6 +30,7 @@ import org.apache.hudi.io.util.FileIOUtils;
 
 import lombok.AccessLevel;
 import lombok.Getter;
+import lombok.Locked;
 import lombok.extern.slf4j.Slf4j;
 import org.rocksdb.AbstractImmutableNativeReference;
 import org.rocksdb.ColumnFamilyDescriptor;
@@ -505,7 +506,9 @@ public class RocksDBDAO {
     return closableIterator(columnFamilyName);
   }
 
-  synchronized <T extends Serializable, R> ClosableIterator<Pair<T, R>> closableIterator(String columnFamilyName) {
+  // Allow concurrent seeks, but don't let close() miss a cursor between creation and registration.
+  @Locked.Read
+  <T extends Serializable, R> ClosableIterator<Pair<T, R>> closableIterator(String columnFamilyName) {
     ValidationUtils.checkArgument(!closed);
     IteratorWrapper<T, R> wrapper = new IteratorWrapper<>(getRocksDB().newIterator(managedHandlesMap.get(columnFamilyName)), getSerializerForColumnFamily(columnFamilyName));
     if (wrapper.hasNext()) {
@@ -624,12 +627,18 @@ public class RocksDBDAO {
     });
   }
 
+  // Wait for in-flight registrations and reject new ones before draining the cursors.
+  @Locked.Write
+  private void markClosed() {
+    closed = true;
+  }
+
   /**
    * Close the DAO object.
    */
   public synchronized void close() {
     if (!closed) {
-      closed = true;
+      markClosed();
       // A scan may have stopped early. RocksDB JNI can only free its cursor while the DB is open.
       openIterators.forEach(IteratorWrapper::closeFromDao);
       managedHandlesMap.values().forEach(AbstractImmutableNativeReference::close);
