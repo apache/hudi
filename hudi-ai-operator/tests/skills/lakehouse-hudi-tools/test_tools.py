@@ -240,6 +240,67 @@ class WriterPropsFormatsTest(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 5)
 
 
+class WriterPropsSecretsTest(unittest.TestCase):
+
+    rows = WriterPropsTest.rows
+
+    def test_no_secret_is_shown_from_text_that_is_not_plain_properties(self):
+        key = "fs.s3a.secret.key"
+        texts = [
+            'df.write.format("hudi") \\\n  .option("%s", "SEKRET") \\\n  .save(p)\n' % key,
+            'x = df.write \\\n  .option("%s","SEKRET")\n' % key,
+            '(df.write.format("hudi")\n  .option("%s","SEKRET")\n  .option("a", "b"))\n' % key,
+            '  .option(\n    "%s",\n    "SEKRET"\n  )\n' % key,
+            '  .options(Map(\n    "a" -> "b",\n    "%s" -> "SEKRET"))\n' % key,
+            'opts = {\n  "%s": "SEKRET",\n  "password":\n    "SEKRET"\n}\n' % key,
+            'spark.conf.set("%s", "SEKRET")\n' % key,
+            "<property>\n<name>%s</name>\n<value>SEKRET</value>\n</property>\n" % key,
+            "<configuration><property><name>%s</name><value>SEKRET</value>\n" % key,
+            "a=1\n<property>\n<name>%s</name>\n<value>\nSEKRET SEKRET\n</value>\n" % key,
+            "run_sync_tool.sh --user hive --pass SEKRET\n",
+            "run_sync_tool.sh --user hive \\\n  --pass SEKRET \\\n  --database d\n",
+            "run_sync_tool.sh --user hive\n  --pass SEKRET\n  --database d\n",
+            "ssl.key=-----BEGIN PRIVATE KEY-----\nSEKRET\nSEKRET==\n-----END PRIVATE KEY-----\n",
+            "%s=\\\n  SEKRET\n" % key,
+            "a: b\npassword: |\n  SEKRET\n",
+            "a: b\npassword: |\n  SEKRET=\n",
+            "a: b\npassword: |\n  SEKRET==\n",
+            'val m = Map.of("a", "b", "password", "SEKRET")\n',
+            '{"a": {"b password": "SEKRET"}, "SEKRET x": 1}',
+        ]
+        for text in texts:
+            for argv in ((), ("--format", "properties")):
+                with self.subTest(text=text, argv=argv):
+                    out, _ = self.rows(text, *argv)
+                    self.assertNotIn("SEKRET", json.dumps(out))
+
+    def test_lines_that_are_not_settings_are_listed_and_the_rest_is_read(self):
+        out, rows = self.rows('hoodie.a=1\ndf.write.format("hudi")\n  .option("x","y")\n'
+                              'bare\nhoodie.empty=\nhoodie.b 2\n"hoodie.c": 3\n')
+        self.assertEqual([(r["key"], r["value"], r["line"]) for r in rows], [
+            ("hoodie.a", "1", 1), ("hoodie.empty", "", 5), ("hoodie.b", "2", 6),
+            ("hoodie.c", "3", 7)])
+        self.assertEqual(out["warnings"], [
+            "3 line(s) not understood as properties and skipped: 2, 3, 4"])
+        out, rows = self.rows('{"hoodie.a": 1, "not a key": 2}')
+        self.assertEqual([(r["key"], r["value"]) for r in rows], [("hoodie.a", "1")])
+        self.assertEqual(out["warnings"], [
+            "1 entries skipped: the key is not a configuration name."])
+
+    def test_ordinary_values_are_shown_as_given(self):
+        values = {
+            "hoodie.datasource.write.recordkey.field": "id,token,user.token,ts",
+            "hoodie.write.schema": '{"fields":[{"name":"token","type":"string"},'
+                                   '{"name":"ts","type":"long"}]}',
+            "hoodie.deltastreamer.schemaprovider.registry.url": "https://h:8081,https://h2:8081",
+            "spark.driver.extraJavaOptions": "-Da=b -XX:+UseG1GC",
+            "spark.x": '{"url":"https://x.com","email":"a@b.com"}',
+        }
+        _, rows = self.rows("".join("%s=%s\n" % kv for kv in values.items()))
+        self.assertEqual({r["key"]: r["value"] for r in rows}, values)
+        self.assertFalse(any(r["redacted"] for r in rows))
+
+
 class EnvironmentCheckTest(unittest.TestCase):
 
     def test_probe_and_cache(self):

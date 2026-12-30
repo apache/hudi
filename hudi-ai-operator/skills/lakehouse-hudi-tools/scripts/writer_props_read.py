@@ -26,7 +26,8 @@
 Reads a properties or spark-defaults file, spark-submit or Hudi Streamer arguments
 (--conf k=v, --hoodie-conf k=v), SQL SET statements, a Flink SQL WITH clause or a flat JSON
 object. Secret values are replaced by ***. Every entry is kept with its line; when a key is set
-more than once, the last one is effective and a warning names the others.
+more than once, the last one is effective and a warning names the others. Lines that hold no
+setting, such as writer code or XML, are counted in a warning and not shown.
 """
 
 import json
@@ -42,6 +43,13 @@ FLINK_PAIR = re.compile(r"'((?:[^']|'')+)'\s*=\s*'((?:[^']|'')*)'")
 SQL_SET = re.compile(r"^\s*SET\s+([^=\s]+)\s*=\s*(.*?)\s*$", re.IGNORECASE | re.DOTALL)
 # Keys that hold a credential without naming it a secret, beside the helper's secret keys.
 CREDENTIAL_KEY = re.compile(r"(?i)user[_.\-]?info|basic[_.\-]?auth|jaas[_.\-]?config")
+# A configuration name. Anything else in its place is code or markup, which may hold a secret.
+PLAIN_KEY = re.compile(r"\w[\w.\-]*")
+XML = re.compile(r"(?m)^[ \t]*<(?:\?xml|configuration|property|name|value)\b")
+PRIVATE_KEY = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----"
+                         r"|\Z)", re.DOTALL)
+# "name", "value" among the arguments of a call; "name", "field": in JSON is not one.
+QUOTED_PAIR = re.compile(r"[\"']([\w.\-]+)[\"'](?=\s*,\s*[\"'][^\"']*[\"'](?!\s*:))")
 CONF_FLAGS = ("--conf", "-c", "--hoodie-conf", "--props-override")
 
 
@@ -82,8 +90,15 @@ def _line_of(text, offset):
 
 def parse_properties(text):
     """Java properties (also spark-defaults, which separates with whitespace):
-    (entries [(key, value, line)], unparsed line numbers)."""
+    (entries [(key, value, line)], unparsed line numbers). A word alone on its line, base64
+    padding included, is not read as a key without a value: it can be a secret that was split
+    from its key. Only a dotted key may have an empty value."""
     entries, bad, logical, start = [], [], None, 0
+    xml = XML.search(text)
+    if xml:
+        first = _line_of(text, xml.start())
+        entries, bad = parse_properties(text[:xml.start()])
+        return entries, bad + list(range(first, first + len(text[xml.start():].splitlines())))
     for number, raw in enumerate(text.splitlines(), 1):
         line = raw.lstrip(" \t\f")
         if logical is None:
@@ -95,16 +110,20 @@ def parse_properties(text):
         if (len(logical) - len(logical.rstrip("\\"))) % 2 == 1:
             logical = logical[:-1]
             continue
-        key, value = _split(logical)
-        if key:
-            entries.append((key, value, start))
-        else:
-            bad.append(start)
+        _add_property(logical, start, entries, bad)
         logical = None
     if logical is not None:
-        key, value = _split(logical)
-        entries.append((key, value, start)) if key else bad.append(start)
+        _add_property(logical, start, entries, bad)
     return entries, bad
+
+
+def _add_property(logical, line, entries, bad):
+    key, value = _split(logical)
+    if key and (value.strip("=") or
+                (not value and "." in key and logical.rstrip()[-1:] in ("=", ":"))):
+        entries.append((key, value, line))
+    else:
+        bad.append(line)
 
 
 def _split(line):
@@ -313,6 +332,12 @@ PARSERS = {"properties": parse_properties, "spark-submit": parse_spark_submit,
            "sql-set": parse_sql_set, "flink-with": parse_flink_with, "json": parse_json}
 
 
+def shown_value(key, value):
+    if is_secret(key) or any(is_secret(m.group(1)) for m in QUOTED_PAIR.finditer(value)):
+        return lt.MASK
+    return lt.redact(value)
+
+
 def read_input(args):
     if args.file:
         try:
@@ -335,7 +360,8 @@ def read_input(args):
 
 
 def execute(args):
-    text = read_input(args)
+    # A private key spans lines, each of which would pass for a property.
+    text = PRIVATE_KEY.sub(lambda m: lt.MASK + "\n" * m.group().count("\n"), read_input(args))
     source = detect(text) if args.format == "auto" else args.format
     warnings = []
     try:
@@ -352,20 +378,26 @@ def execute(args):
         entries, bad = PARSERS[source](text)
     # A quoted key, as SQL writes `fs.s3a.secret.key`, is the key without its quotes.
     entries = [(_strip_key(k), v, n) for k, v, n in entries]
+    bad = sorted(set(bad + [n for k, _, n in entries if not PLAIN_KEY.fullmatch(k) and n]))
+    unnumbered = sum(1 for k, _, n in entries if not PLAIN_KEY.fullmatch(k) and not n)
+    entries = [e for e in entries if PLAIN_KEY.fullmatch(e[0])]
     if bad:
         warnings.append("%d line(s) not understood as %s and skipped: %s"
                         % (len(bad), source, ", ".join(map(str, bad[:20]))))
+    if unnumbered:
+        warnings.append("%d entries skipped: the key is not a configuration name." % unnumbered)
     last = {}
     for index, (key, _, _) in enumerate(entries):
         last[key] = index
     seen = {}
     rows = []
     for index, (key, value, line) in enumerate(entries):
-        shown = "***" if is_secret(key) else lt.redact(value)
+        shown = shown_value(key, value)
         kind = scope(key)
         if source == "flink-with" and kind == "other":
             kind = "flink"
-        rows.append([key, shown, kind, source, line, last[key] == index, shown != value])
+        rows.append([key, shown, kind, source, line, last[key] == index,
+                     shown != value or lt.MASK in value])
         seen.setdefault(key, []).append(line)
     for key, lines in seen.items():
         if len(lines) > 1:

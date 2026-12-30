@@ -134,7 +134,8 @@ lines and the last one wins, as in Spark and in Java properties. `redacted: true
 value was changed before it was shown: all of it is `***` when the key names a secret or a
 credential (such as `basic.auth.user.info`), or a credential inside it was replaced by `***`
 (as in `https://***@host`). A warning lists lines that were not understood,
-without their text. These are what the writer was given, not what it ran with.
+such as DataFrame writer code or XML, without their text: ask for those settings as
+`key=value` lines, without the secrets. These are what the writer was given, not what it ran with.
 
 ## schema_show.py
 
