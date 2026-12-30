@@ -48,7 +48,7 @@ python3 -B -m unittest discover -s hudi-ai-operator/tests/skills/hudi-optimizer 
 | index-selection | 4 TB expected in three years, about 1 KB stored per record | Plans for about 4 billion records and shows the calculation |
 | index-selection | Large table, and no size, count or growth is known | Loads the first data without the index, then sizes it from the real count |
 | index-selection | The user asks for `BUCKET`, orders grow every day | Advises against it, because the bucket count is fixed |
-| table-service-tuning | 2 TB merge-on-read, Hudi Streamer, commits every 10 minutes, 3-day lookback | Compaction stays in the job, `hoodie.compaction.target.io` raised, 72 hours retained, about 432 commits |
+| table-service-tuning | 2 TB merge-on-read, Hudi Streamer, commits every 10 minutes, 3-day lookback | Compaction stays in the job, `hoodie.compaction.target.io` raised, about 80 hours retained, about 480 commits |
 | table-service-tuning | Commits every minute, 7-day lookback | About 10,080 commits is far above 500. Offers a shorter lookback or a longer interval |
 | table-service-tuning | Daily batch on copy-on-write, 3-day lookback | Keeps the defaults. No compaction |
 | any | Iceberg table | Says it is not covered yet and gives no Hudi settings or limits |

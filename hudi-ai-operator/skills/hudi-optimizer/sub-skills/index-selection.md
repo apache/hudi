@@ -72,7 +72,8 @@ python3 "$optimizer_dir/scripts/index_sizing.py" --records "$records" --growth-f
 ```
 
 The projection already includes growth, so the factor is 1. The 512 MB target leaves room below
-Hudi's 1 GB limit for each file group. If the average key length is known, add `--key-bytes`.
+Hudi's 1 GB limit for each file group. For a global index, add `--key-bytes` if the average key length
+is known. The tool rejects it with `--partitioned`.
 
 Read `estimatedGroups` and set the minimum **and** the maximum to that number, so that Hudi does not
 estimate its own:
@@ -81,6 +82,9 @@ estimate its own:
 | --- | --- |
 | `GLOBAL_RECORD_LEVEL_INDEX` | `hoodie.metadata.global.record.level.index.min.filegroup.count` and `hoodie.metadata.global.record.level.index.max.filegroup.count` |
 | `RECORD_LEVEL_INDEX` | `hoodie.metadata.record.level.index.min.filegroup.count` and `hoodie.metadata.record.level.index.max.filegroup.count`, for **each partition** |
+
+A note that the entries exceed the target bytes is harmless here. It comes from rounding, and the target
+leaves room.
 
 If `bound` is `maximum`, the index would need more groups than allowed. Leave it open for review.
 
@@ -91,8 +95,8 @@ and build it. See `table-services/indexing`.
 
 Always recommend this, above all when the count is an estimate. Run `index-check` from the health
 check every month, and after a large backfill. It compares the file groups with the current size
-of the index. If that check is not installed, still record the need for it. If they are too few, the index must be dropped and rebuilt with a higher count, so
-plan that before writes slow down.
+of the index. If that check is not installed, still record the need for it. If they are too few, the
+index must be dropped and rebuilt with a higher count, so plan that before writes slow down.
 
 ## Return
 

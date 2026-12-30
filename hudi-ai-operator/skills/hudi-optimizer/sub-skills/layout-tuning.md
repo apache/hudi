@@ -43,8 +43,11 @@ Merge-on-read makes writes cheaper and adds compaction, which must keep running 
 without limit. Ask whether the team can run and watch it. If not, recommend copy-on-write and say
 when that would stop being enough.
 
-Check the readers in `engines`. One that reads only base files, such as BigQuery, sees
-merge-on-read data as of the last compaction.
+Check the readers in `engines`. One that reads only base files sees merge-on-read data
+as of the last compaction. BigQuery does, and Trino documents only read-optimized queries. If that is
+too old for `freshnessSeconds`, this check **overrides the table above**. Choose copy-on-write if commits
+still fit their interval, and name commit time as what to measure. Otherwise stay on merge-on-read and
+compact more often.
 
 The type is fixed at creation. Ask the user to confirm it.
 
@@ -86,6 +89,7 @@ Add to the bundle only what differs from the default:
 ```
 
 Always state the table type and the operation, even when they are the default. Without a record key a
-Spark DataFrame job otherwise uses `bulk_insert`. Add to `durability` that changing it
+Spark DataFrame job otherwise uses `bulk_insert`. Hudi Streamer ignores both properties. It needs
+`--table-type`, and `--op` for anything but `UPSERT`, so put those flags in `operations`. Add to `durability` that changing it
 rewrites the table. Add to `revisit` what to measure, such as commit time against the commit
 interval for copy-on-write.
