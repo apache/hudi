@@ -159,9 +159,12 @@ public abstract class DebeziumSource extends RowSource {
               .map(obj -> convertor.fromJson(obj.value()))
               .rdd(), schemaStr, sparkSession);
     } else {
+      // The deserializer hands back each record in the shape of the schema it was written with, while the
+      // conversion below reads fields by position using the schema fetched for this batch. Resolve every
+      // record to that schema first, so a batch spanning a source schema change converts correctly.
       kafkaData = AvroConversionUtils.createDataFrame(
           KafkaUtils.createRDD(sparkContext, offsetGen.getKafkaParams(), offsetRanges, LocationStrategies.PreferConsistent())
-              .map(obj -> (GenericRecord) obj.value())
+              .map(obj -> convertor.resolveToSchema((GenericRecord) obj.value()))
               .rdd(), schemaStr, sparkSession);
     }
 

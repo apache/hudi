@@ -31,11 +31,18 @@ import org.apache.hudi.utilities.streamer.SourceFormatAdapter;
 import org.apache.hudi.utilities.testutils.KafkaTestUtils;
 import org.apache.hudi.utilities.testutils.UtilitiesTestBase;
 
+import io.confluent.kafka.schemaregistry.testutil.MockSchemaRegistry;
+import io.confluent.kafka.serializers.KafkaAvroDeserializer;
+import io.confluent.kafka.serializers.KafkaAvroSerializer;
 import org.apache.avro.Schema;
 import org.apache.avro.generic.GenericData;
 import org.apache.avro.generic.GenericRecord;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
+import org.apache.kafka.clients.producer.KafkaProducer;
+import org.apache.kafka.clients.producer.Producer;
+import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.common.serialization.StringDeserializer;
+import org.apache.kafka.common.serialization.StringSerializer;
 import org.apache.spark.api.java.JavaSparkContext;
 import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Row;
@@ -48,15 +55,23 @@ import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 
 import java.io.IOException;
+import java.util.List;
+import java.util.Properties;
 import java.util.UUID;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.params.provider.Arguments.arguments;
 import static org.mockito.Mockito.mock;
 
 public abstract class TestAbstractDebeziumSource extends UtilitiesTestBase {
+
+  // last column of the "Value" record in the schemas of the subclasses, and the column the evolved schema adds after it
+  private static final String LAST_VALUE_COLUMN = "{\"default\": null,\"name\": \"public\",\"type\": [\"null\",\"boolean\"]}";
+  private static final String ADDED_COLUMN = "added_column";
 
   private final String testTopicName = "hoodie_test_" + UUID.randomUUID();
 
@@ -151,6 +166,86 @@ public abstract class TestAbstractDebeziumSource extends UtilitiesTestBase {
     assertTrue(result.columns().length > 0);
   }
 
+  /**
+   * The Avro deserializer returns every event in the shape of the schema it was written with, while the source
+   * converts the whole batch to rows with the single schema it fetches from the registry. Once a column is added to
+   * the upstream table, a batch holds events written before and after the change: both have to be read correctly,
+   * with the events written before the change taking the default of the added column.
+   */
+  @Test
+  public void testAvroEventsWrittenBeforeAndAfterSchemaChange() throws Exception {
+    // a scope of its own keeps this test's registrations out of the registry shared by the other mock:// tests
+    final String registryUrl = "mock://" + testTopicName;
+    final String evolvedSchema = getSchema().replace(LAST_VALUE_COLUMN,
+        LAST_VALUE_COLUMN + ",{\"default\": null,\"name\": \"" + ADDED_COLUMN + "\",\"type\": [\"null\",\"string\"]}");
+    assertNotEquals(getSchema(), evolvedSchema);
+
+    try {
+      testUtils.createTopic(testTopicName, 1);
+      TypedProperties props = createPropsForJsonSource();
+      props.setProperty("hoodie.streamer.source.kafka.value.deserializer.class", KafkaAvroDeserializer.class.getName());
+      props.setProperty("schema.registry.url", registryUrl);
+
+      // the registry serves the evolved schema as soon as the first event after the schema change is produced
+      SchemaProvider schemaProvider = new MockSchemaRegistryProvider(props, jsc, evolvedSchema);
+      SourceFormatAdapter debeziumSource = new SourceFormatAdapter(
+          UtilHelpers.createSource(getSourceClass(), props, jsc, sparkSession, metrics, new DefaultStreamContext(schemaProvider, Option.empty())));
+
+      sendAvroDebeziumEvents(registryUrl, getSchema(), "1", "2");
+      sendAvroDebeziumEvents(registryUrl, evolvedSchema, "3");
+
+      Dataset<Row> fetched = debeziumSource.fetchNewDataInRowFormat(Option.empty(), 10).getBatch().get();
+      List<Row> rows = fetched.select("id", "type", ADDED_COLUMN).orderBy("id").collectAsList();
+      assertEquals(3, rows.size());
+      for (int i = 0; i < rows.size(); i++) {
+        assertEquals(String.valueOf(i + 1), rows.get(i).getString(0));
+        assertEquals("after_type", rows.get(i).getString(1));
+      }
+      assertNull(rows.get(0).get(2));
+      assertNull(rows.get(1).get(2));
+      assertEquals("added_3", rows.get(2).getString(2));
+      validateMetaFields(fetched);
+    } finally {
+      MockSchemaRegistry.dropScope(testTopicName);
+    }
+  }
+
+  private void sendAvroDebeziumEvents(String registryUrl, String schemaStr, String... ids) {
+    Properties config = new Properties();
+    config.put("bootstrap.servers", testUtils.brokerAddress());
+    config.put("key.serializer", StringSerializer.class.getName());
+    config.put("value.serializer", KafkaAvroSerializer.class.getName());
+    config.put("schema.registry.url", registryUrl);
+    config.put("auto.register.schemas", "true");
+    try (Producer<String, GenericRecord> producer = new KafkaProducer<>(config)) {
+      for (String id : ids) {
+        producer.send(new ProducerRecord<>(testTopicName, id, generateAvroInsertEvent(schemaStr, id)));
+      }
+    }
+  }
+
+  private GenericRecord generateAvroInsertEvent(String schemaStr, String id) {
+    Schema schema = new Schema.Parser().parse(schemaStr);
+    GenericRecord rec = new GenericData.Record(schema);
+    rec.put(DebeziumConstants.INCOMING_OP_FIELD, Operation.INSERT.op);
+    rec.put(DebeziumConstants.INCOMING_TS_MS_FIELD, 100L);
+
+    Schema.Field afterField = schema.getField(DebeziumConstants.INCOMING_AFTER_FIELD);
+    Schema afterSchema = afterField.schema().getTypes().get(afterField.schema().getIndexNamed(getIndexName().concat(".ghschema.gharchive.Value")));
+    GenericRecord afterRecord = new GenericData.Record(afterSchema);
+    afterRecord.put("id", id);
+    afterRecord.put("date", "1/1/2021");
+    afterRecord.put("type", "after_type");
+    afterRecord.put("payload", "after_payload");
+    afterRecord.put("timestamp", 3000L);
+    if (afterSchema.getField(ADDED_COLUMN) != null) {
+      afterRecord.put(ADDED_COLUMN, "added_" + id);
+    }
+    rec.put(DebeziumConstants.INCOMING_AFTER_FIELD, afterRecord);
+
+    return generateMetaFields(rec);
+  }
+
   private GenericRecord generateDebeziumEvent(Operation op) {
     Schema schema = new Schema.Parser().parse(getSchema());
     String indexName = getIndexName().concat(".ghschema.gharchive.Value");
@@ -190,8 +285,12 @@ public abstract class TestAbstractDebeziumSource extends UtilitiesTestBase {
     private final String schema;
 
     public MockSchemaRegistryProvider(TypedProperties props, JavaSparkContext jssc, TestAbstractDebeziumSource source) {
+      this(props, jssc, source.getSchema());
+    }
+
+    public MockSchemaRegistryProvider(TypedProperties props, JavaSparkContext jssc, String schema) {
       super(props, jssc);
-      schema = source.getSchema();
+      this.schema = schema;
     }
 
     @Override

@@ -26,10 +26,17 @@ import org.apache.hudi.common.util.StringUtils;
 import com.google.protobuf.Message;
 import com.twitter.bijection.Injection;
 import com.twitter.bijection.avro.GenericAvroCodecs;
+import org.apache.avro.Schema;
+import org.apache.avro.generic.GenericDatumReader;
+import org.apache.avro.generic.GenericDatumWriter;
 import org.apache.avro.generic.GenericRecord;
 import org.apache.avro.generic.GenericRecordBuilder;
+import org.apache.avro.io.BinaryEncoder;
+import org.apache.avro.io.DecoderFactory;
+import org.apache.avro.io.EncoderFactory;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 
+import java.io.ByteArrayOutputStream;
 import java.io.Serializable;
 import java.util.Arrays;
 
@@ -74,6 +81,14 @@ public class AvroConvertor implements Serializable {
    * To be lazily initialized on executors.
    */
   private transient Injection<GenericRecord, byte[]> recordInjection;
+
+  /**
+   * Writer schema of the last record seen by {@link #resolveToSchema}, with the datum writer and
+   * resolving datum reader built for it. To be lazily initialized on executors.
+   */
+  private transient Schema lastWriterSchema;
+  private transient GenericDatumWriter<GenericRecord> writerSchemaDatumWriter;
+  private transient GenericDatumReader<GenericRecord> resolvingDatumReader;
 
   public AvroConvertor(String schemaStr) {
     this(schemaStr, SANITIZE_SCHEMA_FIELD_NAMES.defaultValue(), SCHEMA_FIELD_NAME_INVALID_CHAR_MASK.defaultValue());
@@ -156,6 +171,46 @@ public class AvroConvertor implements Serializable {
       }
     }
 
+  }
+
+  /**
+   * Resolves a record that was decoded with its own writer schema onto this convertor's schema,
+   * following Avro schema resolution: fields are matched by name, fields the record does not have
+   * take the default of this schema, and fields this schema does not have are dropped.
+   *
+   * <p>A deserializer such as Confluent's {@code KafkaAvroDeserializer} returns each record in the
+   * shape it was written with, so the records produced around a schema change differ in shape.
+   * Anything that later reads such records by field position with a single schema needs them
+   * resolved first. A record already written with this convertor's schema is returned as is.
+   */
+  public GenericRecord resolveToSchema(GenericRecord record) {
+    if (record == null) {
+      return null;
+    }
+    initSchema();
+    Schema readerSchema = schema.toAvroSchema();
+    Schema writerSchema = record.getSchema();
+    // records come in offset order, so the writer schema changes only a few times per partition
+    if (writerSchema != lastWriterSchema) {
+      boolean sameSchema = writerSchema.equals(readerSchema);
+      writerSchemaDatumWriter = sameSchema ? null : new GenericDatumWriter<>(writerSchema);
+      resolvingDatumReader = sameSchema ? null : new GenericDatumReader<>(writerSchema, readerSchema);
+      lastWriterSchema = writerSchema;
+    }
+    if (resolvingDatumReader == null) {
+      return record;
+    }
+    try {
+      // Avro applies its resolution rules while decoding: encode with the writer schema, decode with both
+      ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+      BinaryEncoder encoder = EncoderFactory.get().binaryEncoder(bytes, null);
+      writerSchemaDatumWriter.write(record, encoder);
+      encoder.flush();
+      return resolvingDatumReader.read(null, DecoderFactory.get().binaryDecoder(bytes.toByteArray(), null));
+    } catch (Exception e) {
+      throw new HoodieSchemaException("Failed to resolve avro record written with schema " + writerSchema
+          + " to schema " + readerSchema, e);
+    }
   }
 
   public GenericRecord fromProtoMessage(Message message) {
