@@ -34,7 +34,7 @@ limitations under the License.
 
 ## Always true
 
-- Compaction applies to merge-on-read tables only. A copy-on-write table has no log files and never compacts.
+- Compaction applies to merge-on-read tables only.
 - It has two steps, schedule and execute. A scheduled plan that never executes stays pending and blocks archival.
 - A Spark batch write to a merge-on-read table compacts inline by default, although `hoodie.compact.inline` reads `false`.
 - A compaction job that runs outside the writing job needs a lock provider on both.
@@ -45,8 +45,6 @@ A merge-on-read table writes updates and deletes to log files next to each base
 file, which keeps writes fast. Compaction merges a file group's log files into a new
 base file. It bounds how many log files a snapshot query must merge at read time.
 
-- Applies to merge-on-read tables only. A copy-on-write table has no log files and
-  never compacts.
 - It does not change what the table contains. It changes how much work a read does.
 - It is not clustering. Clustering reorganizes base files across file groups to
   improve file sizes and sort order; compaction works inside one file group.
