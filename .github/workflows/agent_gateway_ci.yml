@@ -43,6 +43,19 @@ permissions:
   contents: read
 
 jobs:
+  knowledge-base-check:
+    name: hudi-ai-operator knowledge base headers and references
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install PyYAML
+        run: pip install pyyaml
+      - name: Validate knowledge base
+        run: python hudi-ai-operator/knowledge-base/validate_knowledge_base.py
+
   superset-spark-connect-tests:
     name: Superset Spark Connect dialect tests (PyArrow ${{ matrix.pyarrow }})
     runs-on: ubuntu-24.04
