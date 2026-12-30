@@ -84,7 +84,7 @@ Class names are under `org.apache.hudi.client.transaction.lock` unless shown.
 | `org.apache.hudi.aws.transaction.lock.DynamoDBBasedLockProvider` | A DynamoDB table | Settings under `hoodie.write.lock.dynamodb.*`; partition key given explicitly |
 | `org.apache.hudi.aws.transaction.lock.DynamoDBBasedImplicitPartitionKeyLockProvider` | A DynamoDB table | Derives the partition key from the table base path and name |
 | `org.apache.hudi.hive.transaction.lock.HiveMetastoreBasedLockProvider` | Hive metastore locks (which use ZooKeeper) | Known for stale locks and `ALREADY_ACQUIRED` errors. Not a first choice |
-| `StorageBasedLockProvider` | Conditional writes on a lock file under `.hoodie` | No extra service. S3, GCS and Azure, with the matching cloud bundle. Settings `hoodie.write.lock.storage.validity.timeout.secs` (`300`), `.renew.interval.secs` (`30`), marked since 1.0.2 in code; confirm the user's release has it before recommending |
+| `StorageBasedLockProvider` | Conditional writes on a lock file under `.hoodie` | No extra service, but newer than the other providers. S3, GCS and Azure, with the matching cloud bundle. Settings `hoodie.write.lock.storage.validity.timeout.secs` (`300`), `.renew.interval.secs` (`30`), marked since 1.0.2 in code; confirm the user's release has it before recommending |
 | `FileSystemBasedLockProvider` | A lock file created atomically | Only for storage with atomic create and delete. Lock file can need manual removal after a crash; `hoodie.write.lock.filesystem.expire` (`0`, never) |
 | `NoopLockProvider` | Nothing | Takes no lock. Never for a production table |
 
@@ -132,7 +132,9 @@ Lock wait settings: `hoodie.write.lock.wait_time_ms` (`60000`),
 - One job, services inline: change nothing.
 - One job with async services inside it: `SINGLE_WRITER`; make sure the in-process lock is in effect.
 - Any second process, including a standalone table service job: OCC, one distributed lock provider, identical lock settings in every process, and retries on conflict.
-- Provider: the storage-based one where the release and object store support it, since it needs no extra service; otherwise ZooKeeper, or DynamoDB on AWS.
+- Provider, if the platform already has a lock service that works for this storage: use that one.
+- Provider on AWS otherwise: DynamoDB, with `DynamoDBBasedImplicitPartitionKeyLockProvider`. It has years of production use. If the user does not want a managed service, suggest `StorageBasedLockProvider` and say that it is new.
+- Provider on GCS or Azure with no lock service: `StorageBasedLockProvider`, with the same note, or set up ZooKeeper if the user wants a provider with a longer record.
 - NBCC only when the table is already merge-on-read with a simple bucket index and lock contention between ingestion writers is the measured problem.
 - Prefer shorter lock waits to longer ones. A long wait turns a quick, retryable failure into what looks like a hang.
 
