@@ -939,6 +939,21 @@ class TimelineCopyTest(ToolCase):
         text = (dest / ("instants/%s.commit.completed.json" % T2)).read_text()
         self.assertIn("NaN", text)
 
+    def test_a_file_that_cannot_be_written_is_a_dest_error(self):
+        dest = self.root / "copy"
+        real_open = open
+
+        def full_disk(path, mode="r", **kwargs):
+            if "w" in mode and str(path).startswith(str(dest)):
+                raise OSError(28, "No space left on device")
+            return real_open(path, mode, **kwargs)
+
+        with mock.patch("builtins.open", full_disk):
+            err = self.error("timeline_copy", "INVALID_ARGUMENT", "--path", str(self.table),
+                             "--dest", str(dest))
+        self.assertIn("in --dest", err["message"])
+        self.assertFalse(dest.exists())
+
     def test_a_failed_copy_leaves_nothing(self):
         dest = self.root / "copy"
         with mock.patch("json.dump", side_effect=OSError("disk full")):

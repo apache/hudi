@@ -51,8 +51,8 @@ Every tool prints one JSON object (see the [README](../README.md)). In all of th
 | `timeline_copy.py` | `evidence-collection` | A local copy of the timeline |
 
 The tools from `commits_show.py` on read the timeline through `hudi-rs` calls that no release has
-yet. With `hudi-rs` 0.7.0 they return `CAPABILITY_NOT_AVAILABLE`: offer the Spark SQL procedure
-that each entry names.
+yet. With `hudi-rs` 0.7.0 they return `CAPABILITY_NOT_AVAILABLE` (`timeline_copy.py` only with
+`--export-json`): offer the Spark SQL procedure that each entry names.
 
 ## table_detect.py
 

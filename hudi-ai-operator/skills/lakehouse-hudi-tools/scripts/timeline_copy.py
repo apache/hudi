@@ -266,14 +266,32 @@ def check_dest(dest, local_table):
     return dest
 
 
-def copy_file(fs, source, target):
-    os.makedirs(os.path.dirname(target), exist_ok=True)
-    with fs.open_input_stream(source) as src, open(target, "wb") as out:
-        while True:
-            chunk = src.read(CHUNK)
-            if not chunk:
-                break
-            out.write(chunk)
+def dest_error(name, exc):
+    return lt.ToolError("INVALID_ARGUMENT", "Cannot write %s in --dest (%s); nothing was kept."
+                        % (name, type(exc).__name__),
+                        "Give a --dest with room that can be written.")
+
+
+@contextlib.contextmanager
+def writing(name):
+    """Report a failed write as a problem with --dest, not with the table."""
+    try:
+        yield
+    except OSError as exc:
+        raise dest_error(name, exc) from None
+
+
+def copy_file(fs, source, target, name):
+    with fs.open_input_stream(source) as src:
+        with writing(name):
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            out = open(target, "wb")
+        with out:
+            while chunk := src.read(CHUNK):
+                with writing(name):
+                    out.write(chunk)
+            with writing(name):
+                out.close()
     return os.path.getsize(target)
 
 
@@ -305,9 +323,7 @@ def export_json(table, dest, actions, budget):
                 out.write("\n")
             size = os.path.getsize(target)
         except OSError as exc:
-            raise lt.ToolError("INVALID_ARGUMENT", "Cannot write %s in --dest (%s); nothing was "
-                               "kept." % (name, type(exc).__name__),
-                               "Give a --dest with room that can be written.") from None
+            raise dest_error(name, exc) from None
         rows.append([name, size, "hudi-rs"])
         budget -= size
         if budget < 0:
@@ -453,13 +469,13 @@ def execute(args):
         for relative, _ in files:
             try:
                 target = os.path.join(dest, *relative.split("/"))
-                size = copy_file(fs, root + "/" + relative, target)
+                size = copy_file(fs, root + "/" + relative, target, relative)
             except (OSError, UnicodeError) as exc:
                 raise lt.ToolError(
                     "TABLE_NOT_READABLE", "Cannot copy %s (%s); nothing was kept."
                     % (relative, type(exc).__name__),
-                    "Check read access to the table and room in --dest. A file that a writer "
-                    "archived or cleaned during the copy is gone: run the copy again.") from None
+                    "Check read access to the table. A file that a writer archived or cleaned "
+                    "during the copy is gone: run the copy again.") from None
             rows.append([relative, size, "storage"])
         if args.export_json:
             json_rows, exported, export_warnings = export_json(table, dest, args.action,
