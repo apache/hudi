@@ -75,11 +75,18 @@ def find_by_path(catalog, path, databases, max_tables, warnings):
 def summary_row(catalog_name, table, path, max_partitions, catalog, warnings):
     count = None
     if table.partition_keys:
-        parts, more = catalog.partitions(table.database, table.name, max_partitions)
+        try:
+            parts, more = catalog.partitions(table.database, table.name, max_partitions)
+        except lt.ToolError as exc:
+            if exc.code != "CATALOG_NOT_REACHABLE":
+                raise
+            warnings.append("%s; partition_count of %s is left unknown."
+                            % (exc.message, table.qualified_name))
+            parts, more = None, False
         if more:
             warnings.append("%s has more than %d partitions; partition_count is left unknown."
                             % (table.qualified_name, max_partitions))
-        else:
+        elif parts is not None:
             count = len(parts)
     else:
         count = 0
@@ -91,13 +98,17 @@ def summary_row(catalog_name, table, path, max_partitions, catalog, warnings):
 
 
 def status_row(catalog_name, status, detail, database=None, name=None):
-    return [catalog_name, status, database, name] + [None] * 9 + [detail]
+    return [catalog_name, status, database, name] + [None] * 9 + [lt.redact(detail)]
 
 
 def lookup(args):
     if bool(args.path) == bool(args.table):
         raise lt.ToolError("INVALID_ARGUMENT", "Pass exactly one of --path and --table.",
                            "Run catalog_lookup.py --help for usage.")
+    # A malformed location matches nothing, itself included.
+    if args.path and not cc.same_location(args.path, args.path):
+        raise lt.ToolError("INVALID_ARGUMENT", "The path is not a valid location.",
+                           "Pass a local path or a URI such as s3://bucket/table.")
     database, name = cc.split_name(args.table) if args.table else (None, None)
     wanted = cc.CATALOGS if args.catalog == "all" else (args.catalog,)
     warnings, found, rows, statuses = [], [], [], []
