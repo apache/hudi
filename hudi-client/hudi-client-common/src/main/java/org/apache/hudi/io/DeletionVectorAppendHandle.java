@@ -28,14 +28,17 @@ import org.apache.hudi.common.engine.TaskContextSupplier;
 import org.apache.hudi.common.model.FileSlice;
 import org.apache.hudi.common.model.HoodieBaseFile;
 import org.apache.hudi.common.model.HoodieDeltaWriteStat;
+import org.apache.hudi.common.model.HoodieFileGroupId;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.model.HoodieRecordLocation;
 import org.apache.hudi.common.model.HoodieWriteStat.RuntimeStats;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.util.Option;
+import org.apache.hudi.common.util.collection.Pair;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.exception.HoodieAppendException;
 import org.apache.hudi.exception.HoodieNotSupportedException;
+import org.apache.hudi.metadata.SecondaryIndexRecordGenerationUtils;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.table.HoodieTable;
 import org.apache.hudi.table.action.DeletionVectorCommits;
@@ -176,6 +179,21 @@ public class DeletionVectorAppendHandle<T, I, K, O> extends HoodieAppendHandle<T
     runtimeStats.setTotalUpsertTime(timer.endTimer());
     stat.setRuntimeStats(runtimeStats);
     statuses.add(writeStatus);
+  }
+
+  @Override
+  protected void trackSecondaryIndexStats() {
+    if (positions.isEmpty()) {
+      return;
+    }
+    try {
+      Pair<FileSlice, FileSlice> previousAndCurrent = SecondaryIndexRecordGenerationUtils.getFileSlicesOfDeletionVector(
+          storage, new HoodieFileGroupId(partitionPath, fileId), writeStatus.getStat());
+      SecondaryIndexStreamingTracker.trackSecondaryIndexStats(Option.of(previousAndCurrent.getLeft()), previousAndCurrent.getRight(), writeStatus,
+          hoodieTable, secondaryIndexDefns, config, instantTime, writeSchemaWithMetaFields);
+    } catch (IOException e) {
+      throw new HoodieAppendException("Failed to update the secondary indexes with the deletes of file group " + fileId, e);
+    }
   }
 
   private DeletionVectorWriteResult writeDeletionVector(StoragePath dvFile) {

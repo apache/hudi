@@ -32,7 +32,6 @@ import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieIOException;
 import org.apache.hudi.exception.HoodieNotSupportedException;
 import org.apache.hudi.index.HoodieIndex;
-import org.apache.hudi.metadata.MetadataPartitionType;
 import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.storage.StoragePathInfo;
@@ -40,7 +39,6 @@ import org.apache.hudi.storage.StoragePathInfo;
 import lombok.extern.slf4j.Slf4j;
 
 import java.io.IOException;
-import java.util.Collection;
 import java.util.Collections;
 import java.util.EnumSet;
 import java.util.HashSet;
@@ -48,7 +46,6 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 import java.util.stream.Collectors;
-import java.util.stream.Stream;
 
 /**
  * The driver side of writes that store their deletes as deletion vectors, see
@@ -67,9 +64,9 @@ public final class DeletionVectorCommits {
   }
 
   /**
-   * Refuses a write that would delete or rewrite rows without deletion vectors, or whose deletes would not reach an
-   * index, before it writes data or builds an index. A bulk insert writes only new file groups, except with a bucket
-   * index, where it can append to the log files of existing buckets.
+   * Refuses a write that would delete or rewrite rows without deletion vectors, before it writes data or builds an index.
+   * A bulk insert writes only new file groups, except with a bucket index, where it can append to the log files of
+   * existing buckets.
    */
   public static void checkWriteSupported(HoodieWriteConfig config, HoodieTableMetaClient metaClient, WriteOperationType operationType) {
     if (!isEnabled(metaClient)) {
@@ -88,17 +85,6 @@ public final class DeletionVectorCommits {
           + HoodieTableConfig.DELETION_VECTORS_ENABLE.key() + " enabled requires "
           + HoodieWriteConfig.WRITE_UPDATES_AS_DELETES_AND_INSERTS.key() + " to be enabled");
     }
-    boolean insertsOnly = operationType == WriteOperationType.INSERT || operationType == WriteOperationType.INSERT_PREPPED;
-    if (!insertsOnly && hasSecondaryIndex(config, metaClient.getTableConfig())) {
-      throw new HoodieNotSupportedException("Operation " + operationType + " on a table with "
-          + HoodieTableConfig.DELETION_VECTORS_ENABLE.key() + " enabled does not support a secondary index");
-    }
-  }
-
-  private static boolean hasSecondaryIndex(HoodieWriteConfig config, HoodieTableConfig tableConfig) {
-    return config.isSecondaryIndexEnabled()
-        || Stream.of(tableConfig.getMetadataPartitions(), tableConfig.getMetadataPartitionsInflight()).flatMap(Collection::stream)
-        .anyMatch(partition -> partition.startsWith(MetadataPartitionType.SECONDARY_INDEX.getPartitionPath()));
   }
 
   /**

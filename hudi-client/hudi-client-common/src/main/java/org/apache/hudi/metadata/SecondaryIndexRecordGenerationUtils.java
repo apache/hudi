@@ -18,6 +18,8 @@
 
 package org.apache.hudi.metadata;
 
+import org.apache.hudi.common.DeletionVectorRef;
+import org.apache.hudi.common.DeletionVectorWriteResult;
 import org.apache.hudi.common.config.HoodieMetadataConfig;
 import org.apache.hudi.common.config.TypedProperties;
 import org.apache.hudi.common.data.HoodieData;
@@ -29,6 +31,7 @@ import org.apache.hudi.common.fs.FSUtils;
 import org.apache.hudi.common.model.FileSlice;
 import org.apache.hudi.common.model.HoodieBaseFile;
 import org.apache.hudi.common.model.HoodieCommitMetadata;
+import org.apache.hudi.common.model.HoodieDeltaWriteStat;
 import org.apache.hudi.common.model.HoodieFileFormat;
 import org.apache.hudi.common.model.HoodieFileGroupId;
 import org.apache.hudi.common.model.HoodieIndexDefinition;
@@ -57,7 +60,9 @@ import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.core.io.storage.HoodieIOFactory;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieIOException;
+import org.apache.hudi.exception.HoodieNotSupportedException;
 import org.apache.hudi.metadata.model.FileSliceAndPartition;
+import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.storage.StoragePathInfo;
 
@@ -111,7 +116,7 @@ public class SecondaryIndexRecordGenerationUtils {
                                                                                       HoodieWriteConfig writeConfig,
                                                                                       HoodieCommitMetadata commitMetadata) {
     // Secondary index cannot support logs having inserts with current offering. So, lets validate that.
-    if (allWriteStats.stream().anyMatch(writeStat -> {
+    if (allWriteStats.stream().filter(writeStat -> !StringUtils.isNullOrEmpty(writeStat.getPath())).anyMatch(writeStat -> {
       String fileName = FSUtils.getFileName(writeStat.getPath(), writeStat.getPartitionPath());
       return FSUtils.isLogFile(fileName) && writeStat.getNumInserts() > 0;
     })) {
@@ -242,6 +247,20 @@ public class SecondaryIndexRecordGenerationUtils {
     String partition = fileGroupId.getPartitionPath();
     StoragePath basePath = dataMetaClient.getBasePath();
 
+    if (writeStats.stream().anyMatch(writeStat -> StringUtils.isNullOrEmpty(writeStat.getPath()))) {
+      // the write deleted rows with a deletion vector, which are found like those that new log files delete
+      ValidationUtils.checkArgument(writeStats.size() == 1, "Only one deletion vector and no file expected per file group per commit. "
+          + "Partition " + partition + ", fileId " + fileId);
+      if (writeStats.get(0).getNumDeletes() == 0) {
+        return Collections.emptyList();
+      }
+      Pair<FileSlice, FileSlice> previousAndCurrent = getFileSlicesOfDeletionVector(dataMetaClient.getStorage(), fileGroupId, writeStats.get(0));
+      return compareSecondaryKeys(
+          getRecordKeyToSecondaryKey(dataMetaClient, readerContextFactory.getContext(), previousAndCurrent.getLeft(), tableSchema, indexDefinition, instantTime, props, false),
+          getRecordKeyToSecondaryKey(dataMetaClient, readerContextFactory.getContext(), previousAndCurrent.getRight(), tableSchema, indexDefinition, instantTime, props, false),
+          indexDefinition);
+    }
+
     // validate that for a given fileId, either we have 1 parquet file or N log files.
     AtomicInteger totalParquetFiles = new AtomicInteger();
     AtomicInteger totalLogFiles = new AtomicInteger();
@@ -275,6 +294,8 @@ public class SecondaryIndexRecordGenerationUtils {
       HoodieWriteStat stat = writeStats.get(0);
       StoragePathInfo baseFilePathInfo = new StoragePathInfo(new StoragePath(basePath, stat.getPath()), stat.getFileSizeInBytes(), false, (short) 0, 0, 0);
       currentFileSliceForFileId.setBaseFile(new HoodieBaseFile(baseFilePathInfo));
+      // no commit after the one that writes the file can have deleted rows of it yet
+      currentFileSliceForFileId = currentFileSliceForFileId.withDeletionVector(null);
     } else { // log files are added in current commit
       // add new log files to existing latest file slice and compute the secondary index to primary key mapping.
       currentFileSliceForFileId = fileSliceOption.map(FileSlice::new).orElseGet(() -> new FileSlice(partition, instantTime, fileId));
@@ -285,6 +306,35 @@ public class SecondaryIndexRecordGenerationUtils {
     }
     recordKeyToSecondaryKeyForCurrentFileSlice =
         getRecordKeyToSecondaryKey(dataMetaClient, readerContextFactory.getContext(), currentFileSliceForFileId, tableSchema, indexDefinition, instantTime, props, true);
+    return compareSecondaryKeys(recordKeyToSecondaryKeyForPreviousFileSlice, recordKeyToSecondaryKeyForCurrentFileSlice, indexDefinition);
+  }
+
+  /**
+   * Returns the file slice a deletion vector is for, with the deletion vector before a write and with the one the write
+   * replaced it with. The write stat has all of it: the table format does not resolve the new deletion vector before the
+   * commit, and the latest file slice of the file group can have files that have nothing to do with it, as a change log.
+   *
+   * @throws HoodieNotSupportedException if the write stat has no deletion vector, as in commit metadata read from the timeline
+   */
+  public static Pair<FileSlice, FileSlice> getFileSlicesOfDeletionVector(HoodieStorage storage, HoodieFileGroupId fileGroupId, HoodieWriteStat writeStat) throws IOException {
+    if (!(writeStat instanceof HoodieDeltaWriteStat) || ((HoodieDeltaWriteStat) writeStat).getDeletionVectors().isEmpty()) {
+      throw new HoodieNotSupportedException("Cannot update a secondary index with the " + writeStat.getNumDeletes() + " deletes of file group "
+          + fileGroupId + ", as the write stat has neither a file nor a deletion vector. "
+          + "Create the index again while no other write runs, after dropping it if it exists.");
+    }
+    HoodieDeltaWriteStat deltaWriteStat = (HoodieDeltaWriteStat) writeStat;
+    DeletionVectorWriteResult deletionVector = deltaWriteStat.getDeletionVectors().get(0);
+    // the name of a file written outside Hudi has neither the file ID nor the commit time, which is the previous commit
+    // of a stat with a deletion vector
+    HoodieBaseFile baseFile = new HoodieBaseFile(storage.getPathInfo(new StoragePath(deletionVector.dataFilePath())),
+        fileGroupId.getFileId(), writeStat.getPrevCommit(), null);
+    FileSlice fileSlice = new FileSlice(fileGroupId, baseFile.getCommitTime(), baseFile, Collections.emptyList());
+    return Pair.of(fileSlice.withDeletionVector(deltaWriteStat.getPreviousDeletionVector()), fileSlice.withDeletionVector(deletionVector.ref()));
+  }
+
+  private static List<HoodieRecord> compareSecondaryKeys(Map<String, String> recordKeyToSecondaryKeyForPreviousFileSlice,
+                                                         Map<String, String> recordKeyToSecondaryKeyForCurrentFileSlice,
+                                                         HoodieIndexDefinition indexDefinition) {
     // Need to find what secondary index record should be deleted, and what should be inserted.
     // For each entry in recordKeyToSecondaryKeyForCurrentFileSlice, if it is not present in recordKeyToSecondaryKeyForPreviousFileSlice, then it should be inserted.
     // For each entry in recordKeyToSecondaryKeyForCurrentFileSlice, if it is present in recordKeyToSecondaryKeyForPreviousFileSlice, then it should be updated.
@@ -429,11 +479,15 @@ public class SecondaryIndexRecordGenerationUtils {
   }
 
   public static <T> HoodieData<HoodieRecord> readSecondaryKeysFromFileSlices(HoodieEngineContext engineContext,
-                                                                             List<FileSliceAndPartition> fileSlices,
+                                                                             List<FileSliceAndPartition> allFileSlices,
                                                                              int secondaryIndexMaxParallelism,
                                                                              String activeModule, HoodieTableMetaClient metaClient,
                                                                              HoodieIndexDefinition indexDefinition,
                                                                              TypedProperties props) {
+    // a file slice without log files whose deletion vector deletes all rows of its base file has no rows
+    List<FileSliceAndPartition> fileSlices = allFileSlices.stream()
+        .filter(slice -> slice.getFileSlice().hasLogFiles() || !hasBaseFileWithoutRows(slice.getFileSlice()))
+        .collect(Collectors.toList());
     if (fileSlices.isEmpty()) {
       return engineContext.emptyHoodieData();
     }
@@ -442,8 +496,9 @@ public class SecondaryIndexRecordGenerationUtils {
     engineContext.setJobStatus(activeModule, "Secondary Index: reading secondary keys from " + fileSlices.size() + " file slices");
     HoodieFileFormat baseFileFormat = metaClient.getTableConfig().getBaseFileFormat();
     // a file slice without a base file has only log files, and the base file of a bootstrapped file group is a skeleton
-    // file with only the meta columns: the schema of both is the table schema. It is resolved once here rather than in
-    // every task, because resolving it loads the timeline
+    // file with only the meta columns: the schema of both is the table schema. So is the one of a file slice whose
+    // deletion vector deletes all rows of its base file, which the table format can have removed. It is resolved once
+    // here rather than in every task, because resolving it loads the timeline
     Option<HoodieSchema> tableSchema = fileSlices.stream().anyMatch(slice -> !hasDataBaseFile(slice.getFileSlice()))
         ? Option.of(resolveTableSchema(metaClient))
         : Option.empty();
@@ -462,7 +517,12 @@ public class SecondaryIndexRecordGenerationUtils {
   }
 
   private static boolean hasDataBaseFile(FileSlice fileSlice) {
-    return fileSlice.getBaseFile().isPresent() && !fileSlice.getBaseFile().get().getBootstrapBaseFile().isPresent();
+    return fileSlice.getBaseFile().isPresent() && !fileSlice.getBaseFile().get().getBootstrapBaseFile().isPresent()
+        && !hasBaseFileWithoutRows(fileSlice);
+  }
+
+  private static boolean hasBaseFileWithoutRows(FileSlice fileSlice) {
+    return fileSlice.getDeletionVector().map(DeletionVectorRef::deletesAllRows).orElse(false);
   }
 
   private static HoodieSchema resolveTableSchema(HoodieTableMetaClient metaClient) {
