@@ -252,8 +252,6 @@ public class TestParquetSplitReaderUtil {
     Path path = new Path(file.getAbsolutePath());
     Configuration conf = new Configuration();
     SimpleGroupFactory factory = new SimpleGroupFactory(schema);
-    Binary amount = Binary.fromConstantByteArray(ByteBuffer.allocate(4).putInt(-12345).array());
-    Binary total = Binary.fromConstantByteArray(ByteBuffer.allocate(8).putLong(999999999999999999L).array());
     // The V1 writer does not support dictionary encoding for fixed-length byte arrays.
     try (ParquetWriter<Group> writer = ExampleParquetWriter.builder(path).withType(schema).withConf(conf)
         .withWriterVersion(dictionary ? WriterVersion.PARQUET_2_0 : WriterVersion.PARQUET_1_0)
@@ -262,8 +260,11 @@ public class TestParquetSplitReaderUtil {
         Group record = factory.newGroup();
         Group info = record.addGroup("info");
         if (i % 3 != 0) {
-          record.add("amount", amount);
-          info.add("total", total);
+          // Use different dictionary ID sequences for the two columns.
+          int amount = i % 3 == 1 ? -12345 : 67890;
+          long total = i % 2 == 0 ? -123456789012345678L : 999999999999999999L;
+          record.add("amount", Binary.fromConstantByteArray(ByteBuffer.allocate(4).putInt(amount).array()));
+          info.add("total", Binary.fromConstantByteArray(ByteBuffer.allocate(8).putLong(total).array()));
         }
         writer.write(record);
       }
@@ -282,8 +283,8 @@ public class TestParquetSplitReaderUtil {
         assertEquals(count % 3 == 0, row.isNullAt(0));
         assertEquals(count % 3 == 0, info.isNullAt(0));
         if (count % 3 != 0) {
-          assertEquals("-123.45", row.getDecimal(0, 9, 2).toString());
-          assertEquals("9999999999999999.99", info.getDecimal(0, 18, 2).toString());
+          assertEquals(count % 3 == 1 ? "-123.45" : "678.90", row.getDecimal(0, 9, 2).toString());
+          assertEquals(count % 2 == 0 ? "-1234567890123456.78" : "9999999999999999.99", info.getDecimal(0, 18, 2).toString());
         }
         count++;
       }

@@ -20,6 +20,7 @@ package org.apache.hudi.table.format.cow.vector;
 
 import org.apache.flink.formats.parquet.utils.ParquetSchemaConverter;
 import org.apache.flink.table.data.DecimalData;
+import org.apache.flink.table.data.DecimalDataUtils;
 import org.apache.flink.table.data.columnar.vector.BytesColumnVector;
 import org.apache.flink.table.data.columnar.vector.ColumnVector;
 import org.apache.flink.table.data.columnar.vector.DecimalColumnVector;
@@ -40,16 +41,6 @@ import static org.apache.flink.util.Preconditions.checkArgument;
 public class ParquetDecimalVector
     implements DecimalColumnVector, WritableLongVector, WritableIntVector, WritableBytesVector {
 
-  private static final int MAX_COMPACT_PRECISION = 18;
-  private static final long[] POWERS_OF_TEN = new long[MAX_COMPACT_PRECISION + 1];
-
-  static {
-    POWERS_OF_TEN[0] = 1;
-    for (int i = 1; i <= MAX_COMPACT_PRECISION; i++) {
-      POWERS_OF_TEN[i] = POWERS_OF_TEN[i - 1] * 10;
-    }
-  }
-
   private final ColumnVector vector;
 
   public ParquetDecimalVector(ColumnVector vector) {
@@ -69,14 +60,14 @@ public class ParquetDecimalVector
           "Reading decimal type occur unsupported vector type: %s",
           vector.getClass());
       BytesColumnVector.Bytes bytes = ((BytesColumnVector) vector).getBytes(i);
-      if (precision > 0 && precision <= MAX_COMPACT_PRECISION && bytes.len > 0 && bytes.len <= Long.BYTES) {
+      if (precision > 0 && DecimalData.isCompact(precision) && bytes.len > 0 && bytes.len <= Long.BYTES) {
         // Parquet stores two's complement in big-endian order. Only the first byte extends the sign.
         long unscaled = bytes.data[bytes.offset];
         for (int j = 1; j < bytes.len; j++) {
           unscaled = (unscaled << Byte.SIZE) | (bytes.data[bytes.offset + j] & 0xffL);
         }
         // Unlike fromUnscaledBytes, fromUnscaledLong does not check precision.
-        long limit = POWERS_OF_TEN[precision];
+        long limit = DecimalDataUtils.power10(precision);
         if (unscaled <= -limit || unscaled >= limit) {
           return null;
         }
