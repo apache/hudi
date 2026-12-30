@@ -42,25 +42,26 @@ Skip this for copy-on-write. For merge-on-read the default depends on the writer
   base-files-only reader can be. If this exceeds `freshnessSeconds` for such a reader, lower
   `hoodie.compact.inline.max.delta.commits` or move the reader to the snapshot table.
 - **From about 1 TB**, raise `hoodie.compaction.target.io`. It limits one run to 500 GB, and log
-  files can then grow faster than they are compacted. The value is in **megabytes**.
+  files can then grow faster than they are compacted. Use 2 to 5 TB. The value is in **megabytes**, so
+  2 TB is `2097152`.
 
 ### Cleaning
 
-Cleaning is on by default. What it keeps is how far back readers can go, so set it from
-`retentionHours`. The default keeps 10 commits.
+Cleaning is on by default. What it keeps is how far back readers can go. The default keeps 10 commits.
+
+Start from the longest of `retentionHours`, the longest query and the largest delay of an incremental
+reader. Add about 10 percent, so that a reader at the limit still finds its files. Call this
+`$keep_hours`.
 
 | Commit interval | Set |
 | --- | --- |
-| Shorter than a day | `hoodie.clean.policy` to `KEEP_LATEST_BY_HOURS` and `hoodie.clean.hours.retained` to `retentionHours` |
-| A day or longer | `hoodie.clean.commits.retained` to the commits in `retentionHours`, if that is more than 10 |
+| Shorter than a day | `hoodie.clean.policy` to `KEEP_LATEST_BY_HOURS` and `hoodie.clean.hours.retained` to `$keep_hours` |
+| A day or longer | `hoodie.clean.commits.retained` to the commits in `$keep_hours`, if that is more than 10 |
 
-Check two things:
-
-- **Commits kept** is `retentionHours` divided by the commit interval in hours. Above about 500, a
-  long timeline slows every operation. Show the number and offer a shorter lookback or a longer
-  commit interval.
-- **The slowest reader.** Retention must be longer than the longest query and the largest delay of
-  any incremental reader. Late updates still land correctly after the retention period.
+**Check the commits kept:** `$keep_hours` times the commits per hour of all writers together. Above about 500, a
+long timeline slows every operation. Show the number and offer a shorter lookback or a longer commit
+interval. If you set a number of commits, say that reruns and extra jobs shorten the lookback. Late
+updates still land correctly after the retention period.
 
 Do not use `KEEP_LATEST_FILE_VERSIONS`. It gives no time guarantee to readers.
 
@@ -87,8 +88,8 @@ lookback on a 2 TB merge-on-read table:
 ```json
 {"bundle": {"writer": {
   "hoodie.clean.policy": "KEEP_LATEST_BY_HOURS",
-  "hoodie.clean.hours.retained": "72",
-  "hoodie.compaction.target.io": "104857600"}}}
+  "hoodie.clean.hours.retained": "80",
+  "hoodie.compaction.target.io": "2097152"}}}
 ```
 
 Say which services run, in which job and how often. Add to `operations` what to watch, such as
