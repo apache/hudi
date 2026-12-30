@@ -35,6 +35,8 @@ Skip this for copy-on-write. For merge-on-read the default depends on the writer
 | Hudi Streamer, Structured Streaming | On, in the same job | Nothing |
 | Spark batch job | On, after a commit | Nothing |
 | Spark batch job with a separate compaction job | Off until it is set up | `hoodie.compact.inline` to `false` and `hoodie.compact.schedule.inline` to `true` in the ingestion job. Both jobs need a lock |
+| Structured Streaming with a separate compaction job | Compacts in the ingestion job | `hoodie.datasource.write.streaming.disable.compaction` to `true`. The separate job also schedules compaction. Both need a lock |
+| Hudi Streamer with a separate compaction job | Compacts in the ingestion job | The flag `--disable-compaction`, not a property. The separate job also schedules compaction. Both need a lock |
 
 - Never set `hoodie.datasource.compaction.async.enable` to `true` for a batch job. It has no
   background thread, so nothing would compact.
