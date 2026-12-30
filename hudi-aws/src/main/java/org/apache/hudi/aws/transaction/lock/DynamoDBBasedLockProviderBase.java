@@ -23,6 +23,7 @@ import org.apache.hudi.aws.utils.DynamoTableUtils;
 import org.apache.hudi.common.config.LockConfiguration;
 import org.apache.hudi.common.lock.LockProvider;
 import org.apache.hudi.common.lock.LockState;
+import org.apache.hudi.common.util.CloseableUtils;
 import org.apache.hudi.common.util.StringUtils;
 import org.apache.hudi.config.DynamoDbBasedLockConfig;
 import org.apache.hudi.exception.HoodieLockException;
@@ -91,9 +92,10 @@ public abstract class DynamoDBBasedLockProviderBase implements LockProvider<Lock
     } else {
       this.ownedDynamoDBClient = null;
     }
+    AmazonDynamoDBLockClient lockClient = null;
     try {
       // build the dynamoDb lock client
-      this.client = new AmazonDynamoDBLockClient(
+      lockClient = new AmazonDynamoDBLockClient(
           AmazonDynamoDBLockClientOptions.builder(dynamoDB, tableName)
               .withTimeUnit(TimeUnit.MILLISECONDS)
               .withLeaseDuration(leaseDuration)
@@ -101,15 +103,16 @@ public abstract class DynamoDBBasedLockProviderBase implements LockProvider<Lock
               .withCreateHeartbeatBackgroundThread(true)
               .build());
 
-      if (!this.client.lockTableExists()) {
+      if (!lockClient.lockTableExists()) {
         createLockTableInDynamoDB(dynamoDB, tableName);
       }
-    } catch (RuntimeException e) {
-      if (ownedDynamoDBClient != null) {
-        IoUtils.closeQuietly(ownedDynamoDBClient, log);
-      }
+    } catch (Throwable e) {
+      // the lock client starts its heartbeat thread in its constructor
+      CloseableUtils.closeSuppressing(lockClient, e);
+      CloseableUtils.closeSuppressing(ownedDynamoDBClient, e);
       throw e;
     }
+    this.client = lockClient;
   }
 
   public abstract String getDynamoDBPartitionKey(LockConfiguration lockConfiguration);

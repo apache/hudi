@@ -18,6 +18,7 @@
 
 package org.apache.hudi.aws.credentials;
 
+import org.apache.hudi.common.util.CloseableUtils;
 import org.apache.hudi.common.util.StringUtils;
 import org.apache.hudi.common.util.VisibleForTesting;
 import org.apache.hudi.config.HoodieAWSConfig;
@@ -56,8 +57,8 @@ public class HoodieConfigAWSAssumedRoleCredentialsProvider implements AwsCredent
             .stsClient(stsClient)
             .refreshRequest(buildAssumeRoleRequest(props))
             .build();
-    } catch (RuntimeException e) {
-      IoUtils.closeQuietly(stsClient, log);
+    } catch (Throwable e) {
+      CloseableUtils.closeSuppressing(stsClient, e);
       throw e;
     }
   }

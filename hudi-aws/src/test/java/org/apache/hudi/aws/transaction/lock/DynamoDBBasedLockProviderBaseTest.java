@@ -29,10 +29,21 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mock;
 import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
 import software.amazon.awssdk.services.dynamodb.model.BillingMode;
+import software.amazon.awssdk.services.dynamodb.model.CreateTableRequest;
+import software.amazon.awssdk.services.dynamodb.model.DescribeTableRequest;
+import software.amazon.awssdk.services.dynamodb.model.DynamoDbException;
+import software.amazon.awssdk.services.dynamodb.model.ResourceNotFoundException;
 
 import java.util.Properties;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 import static org.apache.hudi.common.config.LockConfiguration.LOCK_ACQUIRE_WAIT_TIMEOUT_MS_PROP_KEY;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 class DynamoDBBasedLockProviderBaseTest {
   private static final LockConfiguration LOCK_CONFIGURATION;
@@ -79,5 +90,37 @@ class DynamoDBBasedLockProviderBaseTest {
       // Otherwise it should be anything but NPE.
       Assertions.assertNotEquals(java.lang.NullPointerException.class, e.getClass());
     }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void testFailedTableInitializationStopsHeartbeatThread(boolean failOnDescribeTable) {
+    DynamoDbClient dynamoDbClient = mock(DynamoDbClient.class);
+    DynamoDbException denied = (DynamoDbException) DynamoDbException.builder().message("AccessDenied").build();
+    if (failOnDescribeTable) {
+      when(dynamoDbClient.describeTable(any(DescribeTableRequest.class))).thenThrow(denied);
+    } else {
+      when(dynamoDbClient.describeTable(any(DescribeTableRequest.class)))
+          .thenThrow(ResourceNotFoundException.builder().message("not found").build());
+      when(dynamoDbClient.createTable(any(CreateTableRequest.class))).thenThrow(denied);
+    }
+    Set<Thread> heartbeatThreadsBefore = heartbeatThreads();
+
+    DynamoDbException thrown = Assertions.assertThrows(DynamoDbException.class,
+        () -> new DynamoDBBasedLockProvider(LOCK_CONFIGURATION, new HadoopStorageConfiguration(true), dynamoDbClient));
+
+    Assertions.assertSame(denied, thrown);
+    Set<Thread> leaked = heartbeatThreads();
+    leaked.removeAll(heartbeatThreadsBefore);
+    Assertions.assertTrue(leaked.isEmpty(), "Heartbeat threads left running: " + leaked);
+    // the injected client belongs to the caller
+    verify(dynamoDbClient, never()).close();
+  }
+
+  private static Set<Thread> heartbeatThreads() {
+    // the lock client names its heartbeat thread before starting it, so this does not depend on scheduling
+    return Thread.getAllStackTraces().keySet().stream()
+        .filter(thread -> thread.isAlive() && thread.getName().startsWith("dynamodb-lock-client"))
+        .collect(Collectors.toSet());
   }
 }
