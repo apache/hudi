@@ -46,6 +46,7 @@ import org.apache.hudi.common.table.timeline.HoodieTimeline;
 import org.apache.hudi.common.table.timeline.TimelineUtils;
 import org.apache.hudi.common.table.view.FileSystemViewManager;
 import org.apache.hudi.common.table.view.HoodieTableFileSystemView;
+import org.apache.hudi.common.util.CleanerUtils;
 import org.apache.hudi.common.util.ExternalFilePathUtil;
 import org.apache.hudi.common.util.HoodieStorageUtils;
 import org.apache.hudi.common.util.Option;
@@ -136,9 +137,16 @@ public class ZeroCopyBootstrapPartitionRegistrar {
   public static String register(BaseHoodieWriteClient<?, ?, ?, ?> writeClient, Option<String> sourceBasePath,
                                 List<String> relativePartitionPaths, Option<Map<String, String>> extraMetadata) {
     List<String> partitions = distinct(relativePartitionPaths);
-    // validate everything before the table config is changed
     HoodieTableMetaClient metaClient = HoodieTableMetaClient.builder()
         .setConf(writeClient.getEngineContext().getStorageConf().newInstance()).setBasePath(writeClient.getConfig().getBasePath()).build();
+    // as starting the commit does, but before the table properties are read and set: rolling back a first registration
+    // that failed removes them
+    HoodieTableMetaClient loadedMetaClient = metaClient;
+    if (CleanerUtils.rollbackFailedWrites(writeClient.getConfig().getFailedWritesCleanPolicy(), HoodieTimeline.COMMIT_ACTION,
+        () -> writeClient.rollbackFailedWrites(loadedMetaClient))) {
+      metaClient = HoodieTableMetaClient.reload(metaClient);
+    }
+    // validate everything before the table config is changed
     removeIfEverythingUnregistered(writeClient.getTransactionManager(), metaClient);
     // commits completed by now are covered by the checks below; later ones are checked at commit, under the lock
     HoodieTimeline checkedCommits = metaClient.getActiveTimeline().getCommitsTimeline().filterCompletedInstants();

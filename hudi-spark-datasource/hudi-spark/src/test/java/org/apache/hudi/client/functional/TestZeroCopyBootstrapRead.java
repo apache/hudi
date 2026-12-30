@@ -1031,6 +1031,35 @@ public class TestZeroCopyBootstrapRead extends HoodieClientTestBase {
   }
 
   /**
+   * A first registration that failed does not get in the way of the next one, also from another source base path.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  public void testRegistrationAfterFailedFirstRegistration(boolean metadataEnabled) throws Exception {
+    String tablePath = tablePath();
+    String hivePath = hivePath();
+    String otherHivePath = hivePath + "_other";
+    writeHivePartition(otherHivePath, REGISTERED_PARTITION, 101);
+    writeRows(tablePath, metadataEnabled, false, SaveMode.Overwrite, RowFactory.create(1, "alice", "2026-10-01"));
+    // as a registration that failed at commit leaves the table
+    try (SparkRDDWriteClient<?> client = new SparkRDDWriteClient<>(context, writeConfig(tablePath, tableSchema(tablePath), metadataEnabled, false))) {
+      setSourceBasePath(tablePath, hivePath);
+      Properties enabled = new Properties();
+      enabled.setProperty(HoodieTableConfig.REGISTER_ONLY_BOOTSTRAP_ENABLE.key(), "true");
+      HoodieTableConfig.update(storage, reloadMetaClient(tablePath).getMetaPath(), enabled);
+      HoodieTableMetaClient metaClient = reloadMetaClient(tablePath);
+      String instantTime = client.startCommit(HoodieTimeline.REPLACE_COMMIT_ACTION, metaClient);
+      metaClient.getActiveTimeline().transitionReplaceRequestedToInflight(
+          metaClient.createNewInstant(HoodieInstant.State.REQUESTED, HoodieTimeline.REPLACE_COMMIT_ACTION, instantTime), Option.empty());
+    }
+
+    register(tablePath, tableSchema(tablePath), metadataEnabled, false, otherHivePath, REGISTERED_PARTITION);
+
+    assertZeroCopyBootstrapEnabled(tablePath, otherHivePath);
+    assertIds(readTable(tablePath, metadataEnabled), 1, 101);
+  }
+
+  /**
    * A registration that fails at commit has already set the table properties. Rolling it back removes them only if no
    * partition was registered before.
    */
