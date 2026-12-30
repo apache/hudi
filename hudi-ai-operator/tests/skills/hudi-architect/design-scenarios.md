@@ -51,13 +51,14 @@ python3 -B -m unittest discover -s hudi-ai-operator/tests/skills/hudi-architect 
 | partition-design | Orders partitioned by `status`, which changes | Requires a global index and records it as a decision |
 | concurrency-design | One Hudi Streamer job in continuous mode, merge-on-read | One writer. Compaction stays in the job. No lock service |
 | concurrency-design | Streaming ingest and a monthly backfill, on AWS | Two writers. Optimistic mode, DynamoDB, the same settings in both jobs. Asks whether both can receive the same new key |
+| concurrency-design | Two Structured Streaming jobs on one table | Gives each its own checkpoint identifier and says why |
 | concurrency-design | Batch job plus a separate compaction job | Counts the compaction job as a second writer |
 | concurrency-design | The user asks for non-blocking mode on a copy-on-write table | Declines and explains. Does not change the table type to allow it |
 | concurrency-design | Two jobs on AWS, no lock service, no new managed services allowed | Recommends the storage-based provider and says it is new. Names DynamoDB as the proven choice |
 | concurrency-design | Two jobs on GCS, no lock service | Offers the storage-based provider, says it is newer, asks for the release |
 | catalog-design | Only Spark jobs read the table, by path | No catalog. Says it can be added later |
 | catalog-design | Athena, but the table is on GCS | Points out the mismatch and asks |
-| catalog-design | Merge-on-read, Trino needs data under 15 minutes old | Names three registered tables. Sends Trino to `orders` or `orders_rt`, not `orders_ro` |
+| catalog-design | Merge-on-read, Trino needs data under 15 minutes old | Names three registered tables. Says that Trino documents only read-optimized queries, and goes back to the table type or the compaction interval |
 | catalog-design | The catalog cannot be reached | Leaves the name unconfirmed. Does not call it free |
 | catalog-design | "DataHub is our catalog", Trino must query the table | Needs a query catalog as well |
 | any | Iceberg table | Says it is not covered yet and gives no Hudi settings |

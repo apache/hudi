@@ -77,7 +77,10 @@ A merge-on-read table also uses the `_ro` and `_rt` names. The lookup checks tho
 - **Glue, or frequent commits:** set `hoodie.datasource.meta_sync.condition.sync` to `true`, so the
   catalog changes only when the schema or the partitions do.
 - **BigQuery:** set `hoodie.gcp.bigquery.sync.use_bq_manifest_file` to `true` and hive-style
-  partitioning. It reads base files only, so a merge-on-read table looks stale until compaction.
+  partitioning. Ask for the values of `hoodie.gcp.bigquery.sync.project_id`,
+  `hoodie.gcp.bigquery.sync.dataset_name` and `hoodie.gcp.bigquery.sync.dataset_location`. The dataset
+  must exist. A partitioned table also needs `hoodie.gcp.bigquery.sync.source_uri_prefix`, or it is
+  registered without partition columns. It reads base files only, so a merge-on-read table looks stale until compaction.
 - **Partition values:** Hudi chooses the extractor from the partitioning. Leave
   `hoodie.datasource.hive_sync.partition_extractor_class` out. With several partition columns,
   make sure no single value contains a `/`, or it is split into extra columns. Use `yyyy-MM-dd`.
@@ -95,8 +98,13 @@ bundle and put the flags in `operations`. Check any other setting with
 | Merge-on-read | `orders`, `orders_rt` | Current data, slower |
 | Merge-on-read | `orders_ro` | Faster, stale until compaction |
 
-For merge-on-read, name the one each reader in `queryPatterns` should use. Compare the delay of
-`_ro` with `freshnessSeconds`. The wrong name gives stale data with no error.
+**Check that the engine merges log files.** Spark, Athena and Presto do. Trino documents only
+read-optimized queries for merge-on-read, so there treat every name like `_ro` unless the user's
+version is shown to do more. For any other engine, check its documentation.
+
+For merge-on-read, name the one each reader in `engines` should use. If a reader sees only base files,
+compare the time between compactions with `freshnessSeconds`. If it is too long, go back to the table
+type or the compaction interval. The wrong name gives stale data with no error.
 
 ## Return
 

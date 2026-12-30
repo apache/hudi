@@ -69,7 +69,7 @@ it works for this storage. On AWS with no lock service yet, ask **whether a mana
 
 | Situation | Provider | Settings to ask for |
 | --- | --- | --- |
-| AWS, and a managed service is acceptable | `org.apache.hudi.aws.transaction.lock.DynamoDBBasedImplicitPartitionKeyLockProvider` | `hoodie.write.lock.dynamodb.table`, `hoodie.write.lock.dynamodb.region` |
+| AWS, and a managed service is acceptable | `org.apache.hudi.aws.transaction.lock.DynamoDBBasedImplicitPartitionKeyLockProvider` | `hoodie.write.lock.dynamodb.table`, `hoodie.write.lock.dynamodb.region`. Needs `hudi-aws-bundle` in every job |
 | ZooKeeper is available | `org.apache.hudi.client.transaction.lock.ZookeeperBasedImplicitBasePathLockProvider` | `hoodie.write.lock.zookeeper.url`, `hoodie.write.lock.zookeeper.port` |
 | AWS without a managed service, or GCS or Azure with no lock service | `org.apache.hudi.client.transaction.lock.StorageBasedLockProvider`, from 1.0.2 | None. Needs the cloud bundle |
 
@@ -94,6 +94,19 @@ writers from both inserting the same new key. Ask whether two jobs can receive t
 If they can, send each key to one job only, or consider a bucket index, where the key decides the
 file group. `insert` and `bulk_insert` never check for existing keys.
 
+## Keep streaming positions apart
+
+Hudi stores how far a streaming job has read in the commits of the table.
+
+- **Several Structured Streaming jobs:** give each its own
+  `hoodie.datasource.write.streaming.checkpoint.identifier`. With the shared default, one job skips
+  batches that it takes for its own and their data is lost without an error. A job that restarts with a
+  new checkpoint location needs a new identifier too.
+- **Several Hudi Streamer jobs:** do not suggest this. A job resumes from the latest position in the
+  table, which may belong to the other job. Prefer one job, or leave the design open for review.
+- **One Hudi Streamer job and a Spark job:** this is safe. When the Streamer resumes, it passes over
+  commits that carry no position.
+
 ## Return
 
 For more than one process add these to the writer group in `design.json`:
@@ -108,10 +121,12 @@ For more than one process add these to the writer group in `design.json`:
 ```
 
 - List every writer, and state in `operations` that **each one needs these same settings**, and
-  that they must change together.
+  that they must change together. Only the streaming identifier must differ.
 - With a record-level index on Hudi 1.2.0 or later, also set `hoodie.metadata.auto.delete.partitions`
   to `false`. Otherwise a job that lacks the index settings can delete the index.
 - Add to `risks` that a losing writer fails with a write conflict and the job must retry.
+  `hoodie.write.num.retries.on.conflict.failures` does this for Spark DataFrame writes only. Hudi
+  Streamer ignores it, so something must restart that job.
 - Leave `hoodie.write.lock.conflict.resolution.strategy` out. Hudi chooses it from the index type.
 - For one process, say that no lock service is needed and that adding a second job later means
   changing the settings of the first job too.
