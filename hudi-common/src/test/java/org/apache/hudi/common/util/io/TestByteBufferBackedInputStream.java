@@ -21,8 +21,11 @@ package org.apache.hudi.common.util.io;
 import org.apache.hudi.io.ByteBufferBackedInputStream;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
 
 import java.nio.ByteBuffer;
+import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -93,6 +96,35 @@ public class TestByteBufferBackedInputStream {
 
     // Try to seek past the stream boundary
     assertThrows(IllegalArgumentException.class, () -> stream.seek(8));
+  }
+
+  @Test
+  public void testCopyFromRejectsPositionsOutsideView() {
+    ByteBufferBackedInputStream stream = new ByteBufferBackedInputStream(new byte[8], 2, 4);
+    byte[] target = new byte[1];
+    assertThrows(IllegalArgumentException.class, () -> stream.copyFrom(-1, target, 0, 1));
+    assertThrows(IllegalArgumentException.class, () -> stream.copyFrom(1L << 32, target, 0, 1));
+  }
+
+  static Stream<ByteBuffer> bufferViews() {
+    byte[] bytes = {0, 1, 2, 3, 4, 5, 6};
+    ByteBuffer slice = ByteBuffer.wrap(bytes, 1, 5).slice();
+    ByteBuffer direct = ByteBuffer.allocateDirect(5).put(bytes, 1, 5).flip();
+    return Stream.of(slice, slice.asReadOnlyBuffer(), direct);
+  }
+
+  @ParameterizedTest
+  @MethodSource("bufferViews")
+  public void testCopyFromBufferView(ByteBuffer view) {
+    view.position(1);
+    ByteBufferBackedInputStream stream = new ByteBufferBackedInputStream(view);
+    assertEquals(2, stream.read());
+
+    byte[] target = new byte[4];
+    assertEquals(2, stream.copyFrom(2, target, 1, 3));
+    assertArrayEquals(new byte[] {0, 4, 5, 0}, target);
+    assertEquals(3, stream.read());
+    assertEquals(1, view.position());
   }
 
   @Test

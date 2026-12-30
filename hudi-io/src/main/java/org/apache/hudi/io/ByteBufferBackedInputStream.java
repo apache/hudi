@@ -120,8 +120,7 @@ public class ByteBufferBackedInputStream extends InputStream {
    * @return number of bytes copied
    */
   public int copyFrom(long pos, byte[] targetBuffer, int offset, int length) {
-    int bufferPos = bufferOffset + (int) pos;
-    if (bufferPos > buffer.limit()) {
+    if (pos < 0 || pos > buffer.limit() - bufferOffset) {
       throw new IllegalArgumentException(
           String.format("Can't read past the backing buffer boundary (offset %d, length %d)", pos, buffer.limit() - bufferOffset)
       );
@@ -130,10 +129,10 @@ public class ByteBufferBackedInputStream extends InputStream {
           String.format("Target buffer is too small (length %d, buffer size %d)", length, targetBuffer.length)
       );
     }
-    // Determine total number of bytes available to read
+    int bufferPos = bufferOffset + (int) pos;
     int available = Math.min(length, buffer.limit() - bufferPos);
-    // Get current buffer position in the backing array
-    System.arraycopy(buffer.array(), bufferPos, targetBuffer, offset, available);
+    // Read within the buffer view without moving the stream's cursor.
+    buffer.duplicate().position(bufferPos).get(targetBuffer, offset, available);
     return available;
   }
 }
