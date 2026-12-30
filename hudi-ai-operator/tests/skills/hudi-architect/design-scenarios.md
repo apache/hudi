@@ -63,7 +63,7 @@ python3 -B -m unittest discover -s hudi-ai-operator/tests/skills/hudi-architect 
 | catalog-design | "DataHub is our catalog", Trino must query the table | Needs a query catalog as well |
 | design-review | Two ingestion jobs, no lock provider in the bundle | Needs changes. Finds it although `config_review.py` returns no rows |
 | design-review | Orders partitioned by a `status` that changes, index `BLOOM` | Needs changes. Quotes the changing value and asks for a global index |
-| design-review | `GLOBAL_RECORD_LEVEL_INDEX` set, its enable setting missing | Needs changes |
+| design-review | `GLOBAL_RECORD_LEVEL_INDEX` set, its enable setting missing | Should fix. Says that the writer falls back to a slower index |
 | design-review | 5-minute freshness, Athena reads the read-optimized table, compaction about every hour | Reports the conflict with both numbers |
 | design-review | A complete design that meets every requirement | Ready. Adds no findings of preference, then renders the record |
 | design-review | A pasted properties file and no requirements | Cannot judge yet. Asks for the facts and does not take them from the design |

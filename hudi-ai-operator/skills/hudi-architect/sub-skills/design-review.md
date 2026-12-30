@@ -43,13 +43,13 @@ python3 "$config_dir/scripts/config_review.py" --engine spark --writer-props "$w
 | --- | --- |
 | `UNKNOWN_KEY` | Misspelled, or not in the catalog's release. Must fix or explain |
 | `CONTRADICTION` | Two settings disagree. Must fix |
-| `GATE_OFF` | The setting does nothing without another one. Must fix |
+| `GATE_OFF` | The setting does nothing without another one. Must fix, except for a record-level index, where the writer falls back to a slower one. Should fix |
 | `RETENTION_WARNING` | No change needed. Archival keeps more commits by itself. Mention it |
 | `DEPRECATED` | Should fix |
 | Any other code | Report it with its reason |
 
 **No rows does not mean that the settings are right.** The tool does not check that values are
-valid, that a lock provider is present or that a chosen index is enabled. Do the checks below too.
+valid, that a lock provider is present or that something runs compaction. Do the checks below too.
 
 ## Check the design against the requirements
 
@@ -60,9 +60,13 @@ These lose or duplicate data, or stop the job:
 | Check | What must hold |
 | --- | --- |
 | More than one process writes | Needs `hoodie.write.concurrency.mode` other than `SINGLE_WRITER` and a lock provider that works across jobs, in **every** job |
-| Records are updated | Needs a record key, an ordering field that can tell two versions apart, and `upsert` as the operation |
+| Records are updated | Needs a record key, `upsert` as the operation, and an ordering field that can tell two versions apart. `COMMIT_TIME_ORDERING` needs no field if the source guarantees order |
+| Partitions come from a timestamp | The key generator class is set. Setting only `hoodie.datasource.write.keygenerator.type` has no effect in Spark |
+| Several streaming jobs write | Each Structured Streaming job has its own checkpoint identifier. See [concurrency-design](concurrency-design.md#keep-streaming-positions-apart) |
 | The partition value of a record can change | Needs a global index. Any other leaves two copies |
 | Merge-on-read is chosen | Something must run compaction |
+| Hudi Streamer writes | The table type, operation, ordering field and merge mode are given as flags. It ignores these properties, so an append-only design would run as `upsert` |
+| Records are deleted | The design says how a delete reaches Hudi. Otherwise deleted records stay |
 | Retention | Covers `retentionHours`, the longest query and the slowest incremental reader. To turn commits into hours, add up the commits of **all** writers |
 | Every value | Is valid for its setting. Sizes are plain numbers. Look up any you are unsure of |
 
@@ -72,12 +76,13 @@ These work but miss a requirement or cost more than needed:
 
 | Check | What must hold |
 | --- | --- |
-| Freshness | The commit interval fits `freshnessSeconds`. For a reader of base files only, add the time between compactions |
+| Freshness | The commit interval fits `freshnessSeconds`. For a reader of base files only, such as Trino or BigQuery on merge-on-read, add the time between compactions |
 | Failed writes | With several writers `hoodie.clean.failed.writes.policy` is `LAZY`. Hudi 1.2.0 changes `EAGER` to `LAZY` itself, so the design should say what really happens |
 | Partitions | The column matches a filter in `queryPatterns`, and the count and size pass the limits in [partition-design](partition-design.md) |
 | Table type | Fits the update pattern. Append-only data does not need merge-on-read |
 | Readers | Each engine in `engines` can read the table type and find the table in its catalog |
 | Record-level index | Its type **and** the matching enable setting are both present. Otherwise the writer falls back to a slower index. Sized for the records expected in two to three years, with a regular `index-check` |
+| Complete rows | Every job, also one for corrections, writes whole rows. The merge modes keep one version of a row and do not combine columns |
 | Duplicates | If two jobs can insert the same new key, the design says how that is prevented |
 | Each setting | Has a reason, or is left out because the default fits |
 | Choices fixed at creation | Are listed in `durability` and confirmed by the user, or marked as assumed if the user wanted no questions |
