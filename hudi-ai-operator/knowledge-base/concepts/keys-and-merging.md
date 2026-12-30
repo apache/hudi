@@ -50,7 +50,7 @@ limitations under the License.
 |---|---|---|---|---|
 | Record key | `hoodie.table.recordkey.fields` | `hoodie.datasource.write.recordkey.field` | `primaryKey` | `hoodie.datasource.write.recordkey.field` |
 | Partition path | `hoodie.table.partition.fields` | `hoodie.datasource.write.partitionpath.field` | `PARTITIONED BY` | `hoodie.datasource.write.partitionpath.field` |
-| Key generator | `hoodie.table.keygenerator.type` or `hoodie.table.keygenerator.class` | `hoodie.datasource.write.keygenerator.class` or `.type` | Derived | Same keys as Spark |
+| Key generator | `hoodie.table.keygenerator.type` or `hoodie.table.keygenerator.class` | `hoodie.datasource.write.keygenerator.class` | Derived | `hoodie.datasource.write.keygenerator.class` or `.type` |
 | Ordering field | `hoodie.table.ordering.fields` (older name `hoodie.table.precombine.field`) | `hoodie.datasource.write.precombine.field` | `orderingFields` (older name `preCombineField`) | `ordering.fields` (older name `precombine.field`) |
 | Merge mode | `hoodie.record.merge.mode` | `hoodie.write.record.merge.mode` | `recordMergeMode` | `hoodie.write.record.merge.mode` |
 
@@ -64,10 +64,14 @@ business key later, and de-duplication settings are rejected for these tables.
 ## Key generators
 
 `hoodie.datasource.write.keygenerator.type` has the declared default `SIMPLE`. On
-Spark, when neither the class nor the type is set, the type is inferred from the
+Spark, when the class is not set, it is inferred from the
 fields: no partition field gives `NON_PARTITION`; one key field and one partition
 field give `SIMPLE`; more than one of either gives `COMPLEX`; a partition field
 written as `field:type` gives `CUSTOM`. Flink SQL sets the class from the table definition unless one is given: no partition field gives the non-partitioned generator; one date or timestamp partition field with at most one key field gives the timestamp-based one; more than one key or partition field gives the complex one.
+
+On Spark, set the class and not the type. DataFrame and Structured Streaming writes fill in the inferred
+class first, so `hoodie.datasource.write.keygenerator.type` is ignored without an error. With `TIMESTAMP`
+the table then gets one partition per raw timestamp value. Hudi Streamer honors the type.
 
 | Type | Class | Use |
 |---|---|---|
@@ -164,7 +168,7 @@ with what earlier writes assumed.
 ## Choosing
 
 - Key: the smallest set of columns that identifies a row for the table's whole life. Never a column that can change or be null.
-- One key column and one partition column: `SIMPLE`. Several: `COMPLEX`. No partitions: `NON_PARTITION`. Timestamp-derived partitions: `TIMESTAMP`, or `CUSTOM` when mixed with plain columns.
+- One key column and one partition column: `SIMPLE`. Several: `COMPLEX`. No partitions: `NON_PARTITION`. Timestamp-derived partitions: `TIMESTAMP`, or `CUSTOM` when mixed with plain columns or when the key has several columns. On Spark, set these two through the class.
 - Append-only data with no natural key: leave the record key unset.
 - Data can arrive late or out of order (streams, change data capture from several sources): set an ordering field and use event-time ordering.
 - The source guarantees order and the last write should win: commit-time ordering, with no ordering field.
