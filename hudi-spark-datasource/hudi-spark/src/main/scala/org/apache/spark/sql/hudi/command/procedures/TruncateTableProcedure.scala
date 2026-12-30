@@ -97,6 +97,8 @@ class TruncateTableProcedure extends BaseProcedure
       // ReInit hoodie.properties
       val metaClient = HoodieTableMetaClient.newTableBuilder()
         .fromTableConfig(tableConfig)
+        // the registry of zero copy bootstrap is deleted with the table path
+        .setRegisterOnlyBootstrapEnable(false)
         .initTable(HadoopFSUtils.getStorageConf(sparkSession.sessionState.newHadoopConf), catalogTable.tableLocation)
 
       catalogTable.tableConfig.clearMetadataPartitions(metaClient)

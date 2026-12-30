@@ -224,6 +224,36 @@ public class TestZeroCopyBootstrapRead extends HoodieClientTestBase {
     }
   }
 
+  /**
+   * A filter composes the partition path from the value, so a partition whose name is escaped differently from what the
+   * table writes would be left out of the result.
+   */
+  @Test
+  public void testPartitionEscapedUnlikeTheTableIsRejected() throws Exception {
+    String tablePath = tablePath();
+    String hivePath = hivePath();
+    writeHivePartition(hivePath, "datestr=a%23b", 101, 102);
+    createTable(tablePath);
+    Exception e = assertThrows(Exception.class, () -> register(tablePath, AVRO_SCHEMA, true, false, hivePath, "datestr=a%23b"));
+    assertTrue(rootCauseMessage(e).contains("filters on its value a#b would not find it"), rootCauseMessage(e));
+    assertFalse(reloadMetaClient(tablePath).getTableConfig().isRegisterOnlyBootstrapEnabled());
+
+    String encodedTablePath = tablePath + "_encoded";
+    HoodieTableMetaClient.newTableBuilder()
+        .setTableType(HoodieTableType.COPY_ON_WRITE)
+        .setTableName(TABLE_NAME)
+        .setRecordKeyFields("id")
+        .setPartitionFields("datestr")
+        .setHiveStylePartitioningEnable(true)
+        .setUrlEncodePartitioning(true)
+        .initTable(storageConf, encodedTablePath);
+    e = assertThrows(Exception.class, () -> register(encodedTablePath, AVRO_SCHEMA, true, false, hivePath, "datestr=a#b"));
+    assertTrue(rootCauseMessage(e).contains("filters on its value a#b would not find it"), rootCauseMessage(e));
+    register(encodedTablePath, AVRO_SCHEMA, true, false, hivePath, "datestr=a%23b");
+    assertIds(readTable(encodedTablePath, true).where("datestr = 'a#b'"), 101, 102);
+    assertIds(readTable(encodedTablePath, false).where("datestr = 'a#b'"), 101, 102);
+  }
+
   @Test
   public void testBucketIndexIsRejected() throws Exception {
     String tablePath = tablePath();

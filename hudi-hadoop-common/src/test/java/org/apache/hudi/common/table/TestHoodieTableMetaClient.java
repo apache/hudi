@@ -907,4 +907,17 @@ class TestHoodieTableMetaClient extends HoodieCommonTestHarness {
     Properties fromProperties = HoodieTableMetaClient.newTableBuilder().fromProperties(created.getTableConfig().getProps()).build();
     assertNull(fromProperties.getProperty("hoodie.test.additional.key"), "a builder set from any properties keeps defined configs only");
   }
+
+  @Test
+  void tableRebuiltFromItsConfigKeepsRegisterOnlyBootstrap() {
+    HoodieTableConfig tableConfig = new HoodieTableConfig();
+    tableConfig.setValue(HoodieTableConfig.NAME, "before");
+    tableConfig.setValue(HoodieTableConfig.TYPE, HoodieTableType.COPY_ON_WRITE.name());
+    String key = HoodieTableConfig.REGISTER_ONLY_BOOTSTRAP_ENABLE.key();
+    assertFalse(HoodieTableMetaClient.newTableBuilder().fromTableConfig(tableConfig).build().containsKey(key));
+
+    tableConfig.setValue(HoodieTableConfig.REGISTER_ONLY_BOOTSTRAP_ENABLE, "true");
+    assertEquals("true", HoodieTableMetaClient.newTableBuilder().fromTableConfig(tableConfig).setTableName("after").build().getProperty(key));
+    assertFalse(HoodieTableMetaClient.newTableBuilder().fromTableConfig(tableConfig).setRegisterOnlyBootstrapEnable(false).build().containsKey(key));
+  }
 }

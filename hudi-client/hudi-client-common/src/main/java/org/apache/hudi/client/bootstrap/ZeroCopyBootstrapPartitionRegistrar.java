@@ -41,6 +41,7 @@ import org.apache.hudi.common.table.timeline.TimelineUtils;
 import org.apache.hudi.common.util.ExternalFilePathUtil;
 import org.apache.hudi.common.util.HoodieStorageUtils;
 import org.apache.hudi.common.util.Option;
+import org.apache.hudi.common.util.PartitionPathEncodeUtils;
 import org.apache.hudi.common.util.StringUtils;
 import org.apache.hudi.common.util.VisibleForTesting;
 import org.apache.hudi.config.HoodieWriteConfig;
@@ -364,11 +365,13 @@ public class ZeroCopyBootstrapPartitionRegistrar {
   }
 
   /**
-   * Requires one path level per partition field, as {@code <field>=<value>} exactly when the table is hive-style.
+   * Requires one path level per partition field, as {@code <field>=<value>} exactly when the table is hive-style, and
+   * values escaped as the table writes them: a filter composes the path from the value, and would not find another one.
    */
   static void validatePartitionLayout(HoodieTableConfig tableConfig, List<String> partitions) {
     String[] fields = tableConfig.getPartitionFields().orElse(new String[0]);
     boolean hiveStyle = Boolean.parseBoolean(tableConfig.getHiveStylePartitioningEnable());
+    boolean urlEncoded = Boolean.parseBoolean(tableConfig.getUrlEncodePartitioning());
     for (String partition : partitions) {
       String[] levels = partition.split(StoragePath.SEPARATOR, -1);
       boolean matches = levels.length == fields.length;
@@ -378,6 +381,14 @@ public class ZeroCopyBootstrapPartitionRegistrar {
       if (!matches) {
         throw new HoodieException("Partition " + partition + " does not match the table's partitioning: fields "
             + Arrays.toString(fields) + ", hive-style " + hiveStyle);
+      }
+      for (int i = 0; i < levels.length; i++) {
+        String value = hiveStyle ? levels[i].substring(fields[i].length() + 1) : levels[i];
+        String decoded = PartitionPathEncodeUtils.unescapePathName(value);
+        if (!value.equals(urlEncoded ? PartitionPathEncodeUtils.escapePathName(decoded) : decoded)) {
+          throw new HoodieException("Partition " + partition + " cannot be registered: filters on its value " + decoded
+              + " would not find it, as the table has " + HoodieTableConfig.URL_ENCODE_PARTITIONING.key() + "=" + urlEncoded);
+        }
       }
     }
   }

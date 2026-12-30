@@ -1042,6 +1042,7 @@ public class HoodieTableMetaClient implements Serializable {
     private String bootstrapIndexClass;
     private String bootstrapBasePath;
     private Boolean bootstrapIndexEnable;
+    private Boolean registerOnlyBootstrapEnable;
     private Boolean populateMetaFields;
     private MetaFieldsMode metaFieldsMode;
     private ComplexKeyGenEncoding complexKeyGenEncoding;
@@ -1200,6 +1201,11 @@ public class HoodieTableMetaClient implements Serializable {
 
     public TableBuilder setBootstrapIndexEnable(Boolean bootstrapIndexEnable) {
       this.bootstrapIndexEnable = bootstrapIndexEnable;
+      return this;
+    }
+
+    public TableBuilder setRegisterOnlyBootstrapEnable(Boolean registerOnlyBootstrapEnable) {
+      this.registerOnlyBootstrapEnable = registerOnlyBootstrapEnable;
       return this;
     }
 
@@ -1385,11 +1391,13 @@ public class HoodieTableMetaClient implements Serializable {
     /**
      * Sets this builder from the config of an existing table, to write that table's properties again (a rename, a
      * truncate): as {@link #fromProperties(Properties)}, and keeps the properties {@link HoodieTableConfig} does not define,
-     * which the table was created with through {@link #setAdditionalProperties(Properties)}.
+     * which the table was created with through {@link #setAdditionalProperties(Properties)}. It also keeps that the table
+     * may have partitions registered by zero copy bootstrap; a caller that deletes them must unset it.
      */
     public TableBuilder fromTableConfig(HoodieTableConfig tableConfig) {
       Properties tableProperties = tableConfig.getProps();
       fromProperties(tableProperties);
+      setRegisterOnlyBootstrapEnable(tableConfig.isRegisterOnlyBootstrapEnabled());
       Set<String> definedKeys = definedTableConfigKeys();
       Properties additional = new Properties();
       tableProperties.stringPropertyNames().stream().filter(key -> !definedKeys.contains(key))
@@ -1655,6 +1663,10 @@ public class HoodieTableMetaClient implements Serializable {
 
       if (null != bootstrapBasePath) {
         tableConfig.setValue(HoodieTableConfig.BOOTSTRAP_BASE_PATH, bootstrapBasePath);
+      }
+
+      if (Boolean.TRUE.equals(registerOnlyBootstrapEnable)) {
+        tableConfig.setValue(HoodieTableConfig.REGISTER_ONLY_BOOTSTRAP_ENABLE, "true");
       }
 
       if (StringUtils.nonEmpty(orderingFields)) {
