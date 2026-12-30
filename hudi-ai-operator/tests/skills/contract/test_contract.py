@@ -400,6 +400,10 @@ class HelperTest(unittest.TestCase):
                 "- name: DB_PASSWORD\n  value: ***\n- name: A",
             'val password: String = "S3"': "val password: ***",
             'password: str | None = "S3"; x = 1': "password: ***; x = 1",
+            'password: Optional[str] = "S3"': "password: ***",
+            'val password: Option[String] = Some("S3")': "val password: ***)",
+            "open s3://b/t/token=abc": "open s3://b/t/token=***",
+            '"s3://b/token=abc", "x"': '"s3://b/token=***", "x"',
             'o.option("fs.azure.account.key." + a, "S3").save()':
                 'o.option("fs.azure.account.key." ***).save()',
             'o.option("fs.s3a.secret.key" , pw or "S3").save()':
@@ -411,10 +415,17 @@ class HelperTest(unittest.TestCase):
                 self.assertEqual(lt.redact(text), expected)
                 self.assertEqual(lt.redact(expected), expected)
 
-    def test_repeated_secret_paths_are_fast(self):
-        start = time.monotonic()
-        lt.redact("s3://token=" * 20000)
-        self.assertLess(time.monotonic() - start, 3)
+    def test_long_text_is_redacted_in_linear_time(self):
+        # Each takes well under a second in one pass, and 10 seconds or more when a part of the
+        # text is read again for every item.
+        for unit, count in (("s3://u:p@h/x ", 40000), ("s3://u:p@h/x,", 40000),
+                            ("https://tok@h/x ", 40000), ("s3://token=", 100000),
+                            (" s3://b/token=a", 140000)):
+            for redact in (lt.redact, lt.redact_uri):
+                with self.subTest(unit=unit, redact=redact.__name__):
+                    start = time.monotonic()
+                    redact(unit * count)
+                    self.assertLess(time.monotonic() - start, 8)
 
     def test_a_call_stays_runnable(self):
         call = "SELECT * FROM t WHERE token_count = 5 AND name = 'x'"
