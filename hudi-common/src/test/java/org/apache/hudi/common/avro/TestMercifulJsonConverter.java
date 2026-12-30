@@ -31,10 +31,12 @@ import org.apache.avro.generic.GenericFixed;
 import org.apache.avro.generic.GenericRecord;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 
 import java.io.IOException;
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.math.MathContext;
 import java.math.RoundingMode;
 import java.nio.ByteBuffer;
@@ -168,6 +170,21 @@ public class TestMercifulJsonConverter extends MercifulJsonConverterTestBase {
 
     GenericRecord real = CONVERTER.convert(json, schema);
     assertEquals(record, real);
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+      // Reads as a number, but only the decoded Base64 value fits decimal(9, 6).
+      "1120, -2.662988",
+      "112, 112.000000"
+  })
+  void decimalStringThatIsAlsoBase64(String inputValue, String expected) {
+    HoodieSchema schema = HoodieSchema.parse("{\"type\":\"record\",\"name\":\"decimalAsString\",\"fields\":[{\"name\":\"decimalField\","
+        + "\"type\":{\"type\":\"bytes\",\"logicalType\":\"decimal\",\"precision\":9,\"scale\":6}}]}");
+
+    GenericRecord real = CONVERTER.convert(String.format("{\"decimalField\":\"%s\"}", inputValue), schema);
+
+    assertEquals(new BigDecimal(expected).unscaledValue(), new BigInteger(((ByteBuffer) real.get("decimalField")).array()));
   }
 
   // tests cases where decimals with fraction `.0` can be interpreted as having scale > 0

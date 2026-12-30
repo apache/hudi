@@ -76,6 +76,10 @@ public class MercifulJsonConverterTestBase {
         Arguments.of(DECIMAL_AVRO_FILE_PATH, "0", null, 0D, false),
         Arguments.of(DECIMAL_AVRO_FILE_PATH, "0", "0", null, false),
         Arguments.of(DECIMAL_AVRO_FILE_PATH, "0", "000.00", null, false),
+        // Test string numbers that are also valid Base64 text.
+        Arguments.of(DECIMAL_AVRO_FILE_PATH, "10", "10", null, false),
+        Arguments.of(DECIMAL_AVRO_FILE_PATH, "100", "100", null, false),
+        Arguments.of(DECIMAL_AVRO_FILE_PATH, "100", "1E+2", null, false),
         // Same set of coverage over schame using byte/fixed type.
         Arguments.of(DECIMAL_FIXED_AVRO_FILE_PATH, "123.45", "123.45", null, false),
         Arguments.of(DECIMAL_FIXED_AVRO_FILE_PATH, "123.45", null, 123.45, false),
@@ -89,6 +93,7 @@ public class MercifulJsonConverterTestBase {
         Arguments.of(DECIMAL_FIXED_AVRO_FILE_PATH, "0", null, 0, false),
         Arguments.of(DECIMAL_FIXED_AVRO_FILE_PATH, "0", "0", null, true),
         Arguments.of(DECIMAL_FIXED_AVRO_FILE_PATH, "0", "000.00", null, true),
+        Arguments.of(DECIMAL_FIXED_AVRO_FILE_PATH, "100", "100", null, false),
         Arguments.of(DECIMAL_FIXED_AVRO_FILE_PATH, "123.45", null, null, true),
         Arguments.of(DECIMAL_FIXED_AVRO_FILE_PATH, "123.45", null, 123.45, true),
         Arguments.of(DECIMAL_FIXED_AVRO_FILE_PATH, "-999.99", null, null, true),
@@ -99,6 +104,7 @@ public class MercifulJsonConverterTestBase {
         Arguments.of(DECIMAL_ZERO_SCALE_AVRO_FILE_PATH, "12345", null, 12345.0, false),
         Arguments.of(DECIMAL_ZERO_SCALE_AVRO_FILE_PATH, "12345", null, 12345, false),
         Arguments.of(DECIMAL_ZERO_SCALE_AVRO_FILE_PATH, "1230", null, 1.23e+3, false),
+        Arguments.of(DECIMAL_ZERO_SCALE_AVRO_FILE_PATH, "1230", "1230", null, false),
         Arguments.of(DECIMAL_ZERO_SCALE_AVRO_FILE_PATH, "1230", "1.23e+3", null, false)
     );
   }

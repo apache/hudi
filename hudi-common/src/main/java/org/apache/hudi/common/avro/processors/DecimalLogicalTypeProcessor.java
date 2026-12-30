@@ -58,8 +58,8 @@ public abstract class DecimalLogicalTypeProcessor extends JsonFieldProcessor {
     try {
       if (obj instanceof BigDecimal) {
         bigDecimal = ((BigDecimal) obj).setScale(schema.getScale(), RoundingMode.UNNECESSARY);
-      } else if (obj instanceof String) {
-        // Case 2: Object is a number in String format.
+      } else if (obj instanceof String && !isNumber((String) obj, schema)) {
+        // Digits are valid Base64 characters too, so a number in String format, e.g. "100", must not be decoded.
         try {
           //encoded big decimal
           bigDecimal = HoodieAvroUtils.convertBytesToBigDecimal(decodeStringToBigDecimalBytes(obj), schema);
@@ -91,6 +91,18 @@ public abstract class DecimalLogicalTypeProcessor extends JsonFieldProcessor {
       return Pair.of(false, null);
     }
     return Pair.of(true, bigDecimal);
+  }
+
+  /**
+   * Padded Base64 text can read as a number, e.g. "1120". It is taken as a number only if the number fits the schema.
+   */
+  private static boolean isNumber(String value, HoodieSchema.Decimal schema) {
+    try {
+      BigDecimal number = new BigDecimal(value);
+      return value.length() % 4 != 0 || number.precision() - number.scale() <= schema.getPrecision() - schema.getScale();
+    } catch (NumberFormatException e) {
+      return false;
+    }
   }
 
   protected static byte[] decodeStringToBigDecimalBytes(Object value) {
