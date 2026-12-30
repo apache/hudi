@@ -1030,6 +1030,50 @@ public class TestZeroCopyBootstrapRead extends HoodieClientTestBase {
     assertIds(readTable(tablePath, true), 1, 201);
   }
 
+  /**
+   * A registration that fails at commit has already set the table properties. Rolling it back removes them only if no
+   * partition was registered before.
+   */
+  @ParameterizedTest
+  @CsvSource({"true,true", "true,false", "false,true", "false,false"})
+  public void testRollbackOfFailedRegistration(boolean metadataEnabled, boolean first) throws Exception {
+    String tablePath = tablePath();
+    String hivePath = hivePath();
+    writeHivePartition(hivePath, REGISTERED_PARTITION, 101);
+    writeHivePartition(hivePath, "datestr=2022-01-02", 201);
+    writeRows(tablePath, metadataEnabled, false, SaveMode.Overwrite, RowFactory.create(1, "alice", "2026-10-01"));
+    if (!first) {
+      register(tablePath, tableSchema(tablePath), metadataEnabled, false, hivePath, REGISTERED_PARTITION);
+    }
+    AtomicBoolean written = new AtomicBoolean();
+    try (SparkRDDWriteClient<?> client = new SparkRDDWriteClient(context, writeConfig(tablePath, tableSchema(tablePath), metadataEnabled, false)) {
+      @Override
+      public String startCommit(String actionType, HoodieTableMetaClient metaClient) {
+        if (written.compareAndSet(false, true)) {
+          writeRows(tablePath, metadataEnabled, false, SaveMode.Append, RowFactory.create(2, "bob", "2022-01-02"));
+        }
+        return super.startCommit(actionType, metaClient);
+      }
+    }) {
+      Exception e = assertThrows(Exception.class,
+          () -> ZeroCopyBootstrapPartitionRegistrar.register(client, Option.of(hivePath), Collections.singletonList("datestr=2022-01-02")));
+      assertTrue(rootCauseMessage(e).contains("while being registered"), rootCauseMessage(e));
+      assertZeroCopyBootstrapEnabled(tablePath, hivePath);
+
+      String failed = reloadMetaClient(tablePath).getActiveTimeline().filterPendingReplaceTimeline().lastInstant().get().requestedTime();
+      assertTrue(client.rollback(failed));
+    }
+
+    if (first) {
+      assertZeroCopyBootstrapRemoved(tablePath);
+      ZeroCopyBootstrapRegistry.validateReadable(reloadMetaClient(tablePath).getTableConfig(), "Flink");
+      assertIds(readTable(tablePath, metadataEnabled), 1, 2);
+    } else {
+      assertZeroCopyBootstrapEnabled(tablePath, hivePath);
+      assertIds(readTable(tablePath, metadataEnabled), 1, 2, 101);
+    }
+  }
+
   private void unregister(String tablePath, boolean metadataEnabled, String... partitions) {
     try (SparkRDDWriteClient<?> client = new SparkRDDWriteClient<>(context, cleanConfig(tablePath, metadataEnabled, false))) {
       ZeroCopyBootstrapPartitionRegistrar.unregister(client, Arrays.asList(partitions));

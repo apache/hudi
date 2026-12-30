@@ -169,7 +169,7 @@ public class ZeroCopyBootstrapPartitionRegistrar {
           ZeroCopyBootstrapRegistry.validateNoLaterRegistrationCompleted(latestMetaClient, instantTime);
           if (!latestMetaClient.getTableConfig().isRegisterOnlyBootstrapEnabled()) {
             // the partitions would be invisible, and writes since then were not checked against them
-            throw new HoodieException("The last registered partition of the table was unregistered concurrently; retry registering " + partitions);
+            throw new HoodieException("The last registered partition of the table was unregistered concurrently, or another registration rolled back; retry registering " + partitions);
           }
           resolveSourceBasePath(latestMetaClient, Option.of(resolvedSourceBasePath));
           validateNoSchemaOnReadEvolution(latestMetaClient);
@@ -345,9 +345,11 @@ public class ZeroCopyBootstrapPartitionRegistrar {
   }
 
   /**
-   * Ends the restrictions after a restore to before the first registration.
+   * Ends the restrictions after a restore to before the first registration, or the rollback of a first registration that
+   * failed after it set the table properties. Call under the lock. A first registration that is running then fails at
+   * commit, and can be retried.
    */
-  public static void removeIfNothingRegisteredAfterRestore(HoodieTableMetaClient metaClient) {
+  public static void removeIfNothingRegistered(HoodieTableMetaClient metaClient) {
     HoodieTableMetaClient latestMetaClient = HoodieTableMetaClient.reload(metaClient);
     if (latestMetaClient.getTableConfig().isRegisterOnlyBootstrapEnabled() && ZeroCopyBootstrapRegistry.load(latestMetaClient).isEmpty()) {
       removeZeroCopyBootstrap(latestMetaClient);

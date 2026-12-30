@@ -305,6 +305,11 @@ public abstract class BaseRollbackActionExecutor<T, I, K, O> extends BaseActionE
       // Then we delete the inflight instant in the data table timeline if enabled
       deleteInflightAndRequestedInstant(deleteInstants, table.getActiveTimeline(), resolvedInstant);
 
+      // a restore does this once, after its last rollback
+      if (!skipTimelinePublish && HoodieTimeline.REPLACE_COMMIT_ACTION.equals(resolvedInstant.getAction())) {
+        ZeroCopyBootstrapPartitionRegistrar.removeIfNothingRegistered(table.getMetaClient());
+      }
+
       // If publish the rollback to the timeline, we finally transition the inflight rollback
       // to complete in the data table timeline
       if (!skipTimelinePublish) {
