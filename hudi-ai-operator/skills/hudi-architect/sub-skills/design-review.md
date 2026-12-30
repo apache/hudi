@@ -1,0 +1,112 @@
+<!--
+Licensed to the Apache Software Foundation (ASF) under one
+or more contributor license agreements.  See the NOTICE file
+distributed with this work for additional information
+regarding copyright ownership.  The ASF licenses this file
+to you under the Apache License, Version 2.0 (the
+"License"); you may not use this file except in compliance
+with the License.  You may obtain a copy of the License at
+
+   http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+-->
+
+# design-review
+
+Use to judge a finished design against the stated requirements, before a table is created. Follow
+the [shared rules](README.md). Load `designing/by-workload`, and the topic for each finding.
+
+## Get the inputs
+
+Needs `requirements.json` and `design.json`. If the user brings a design in another form, put its
+settings in `bundle`, and collect the missing facts with
+[requirements-intake](requirements-intake.md). Never take a requirement from the design itself. A
+design with daily partitions does not prove that readers filter by day.
+
+List what is missing first. A check without its input is **not checked**, never passed.
+
+## Check the settings
+
+Write `$writer` as one flat JSON object with the `writer` and `tuning` groups, and `$table` with the
+`table` group. Leave out `--table-config` if that group is empty.
+
+```sh
+python3 "$config_dir/scripts/config_review.py" --engine spark --writer-props "$writer" --table-config "$table"
+```
+
+| Code | Meaning for a design |
+| --- | --- |
+| `UNKNOWN_KEY` | Misspelled, or not in the catalog's release. Must fix or explain |
+| `CONTRADICTION` | Two settings disagree. Must fix |
+| `GATE_OFF` | The setting does nothing without another one. Must fix |
+| `RETENTION_WARNING`, `DEPRECATED` | Should fix |
+| Any other code | Report it with its reason |
+
+**No rows does not mean that the settings are right.** The tool does not check that values are
+valid, that a lock provider is present or that a chosen index is enabled. Do the checks below too.
+
+## Check the design against the requirements
+
+### Must fix
+
+These lose or duplicate data, or stop the job:
+
+| Check | What must hold |
+| --- | --- |
+| More than one process writes | Needs `hoodie.write.concurrency.mode` other than `SINGLE_WRITER`, a lock provider that works across jobs, and failed-write cleaning set to `LAZY`, in **every** job |
+| Records are updated | Needs a record key, an ordering field that can tell two versions apart, and `upsert` as the operation |
+| The partition value of a record can change | Needs a global index. Any other leaves two copies |
+| A record-level index is chosen | Needs its index type **and** the matching enable setting |
+| Merge-on-read is chosen | Something must run compaction |
+| Retention | Covers `retentionHours`, the longest query and the slowest incremental reader |
+| Every value | Is valid for its setting. Sizes are plain numbers. Look up any you are unsure of |
+
+### Should fix
+
+These work but miss a requirement or cost more than needed:
+
+| Check | What must hold |
+| --- | --- |
+| Freshness | The commit interval fits `freshnessSeconds`. For a reader of base files only, add the time between compactions |
+| Partitions | The column matches a filter in `queryPatterns`, and the count and size pass the limits in [partition-design](partition-design.md) |
+| Table type | Fits the update pattern. Append-only data does not need merge-on-read |
+| Readers | Each engine in `engines` can read the table type and find the table in its catalog |
+| Record-level index | Sized for the records expected in two to three years, with a regular `index-check` |
+| Duplicates | If two jobs can insert the same new key, the design says how that is prevented |
+| Each setting | Has a reason, or is left out because the default fits |
+| Choices fixed at creation | Are listed in `durability` and confirmed by the user |
+
+Each finding quotes the requirement and the choice that conflict. Do not report a preference as a
+finding. If two designs would both work, say so and leave the choice alone.
+
+## Render the record
+
+When nothing is left to fix, or the user accepts what remains:
+
+```sh
+python3 "$architect_dir/scripts/design_render.py" --requirements "$requirements" --design "$design"
+```
+
+Give the user `decisionRecord`. The tool checks the form of the two files, not the design. If it
+returns an `error`, fix the named file and do not write the record by hand.
+
+## Return
+
+Start with one verdict:
+
+| Verdict | When |
+| --- | --- |
+| **Ready** | Every check was made and nothing must be fixed |
+| **Needs changes** | At least one finding must be fixed |
+| **Cannot judge yet** | Nothing must be fixed so far, but a must-fix check lacks its input |
+
+Then list the findings, must-fix first. Give the requirement, the conflicting choice, the fix and
+the sub-skill that owns it. End with the checks that were not made and why.
+
+Do not change `design.json` during the review. Propose each fix, and after the user agrees, rerun
+the sub-skill that owns the choice and review again. Add a finding the user accepts to `risks`.

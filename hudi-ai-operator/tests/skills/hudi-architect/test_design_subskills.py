@@ -114,8 +114,8 @@ class TestTools(unittest.TestCase):
         for design in (skeleton, {"decisions": ["Key by order_id."], "bundle": merged}):
             with self.subTest(design=design):
                 (self.caller / "design.json").write_text(json.dumps(design), encoding="utf-8")
-                row = self.row(self.execute([TOOLS / "hudi-architect/scripts/design_render.py",
-                                             "--requirements", "requirements.json", "--design", "design.json"]))
+                row = self.row(self.invoke("design-review", "design_render", ["--requirements", "--design"],
+                                           requirements="requirements.json", design="design.json"))
                 self.assertIn("orders", row["decisionRecord"])
                 self.assertEqual(row["bundle"], design["bundle"])
 
@@ -174,6 +174,25 @@ class TestTools(unittest.TestCase):
             with self.subTest(key=key):
                 row = self.row(self.invoke("concurrency-design", "config_lookup", ["--engine", "--key"], key=key))
                 self.assertEqual(row["key"], key)
+
+    @requires("hudi-config-consultant", "scripts/config_review.py", "config-catalog.json")
+    def test_settings_review(self):
+        """The combined examples must be clean, and the documented codes must appear for a faulty design."""
+        table_type = "hoodie.datasource.write.table.type"
+        writer = {k: v for name in FRAGMENTS for k, v in json_blocks(name)[0]["bundle"]["writer"].items()}
+        archival = {"hoodie.clean.commits.retained": "40", "hoodie.keep.min.commits": "20"}
+        for change, table, codes in [
+            ({}, {"hoodie.table.name": "orders"}, set()),
+            ({"hoodie.index.typ": "BLOOM"}, {"hoodie.table.name": "orders"}, {"UNKNOWN_KEY"}),
+            ({table_type: "COPY_ON_WRITE"}, {"hoodie.table.type": "MERGE_ON_READ"}, {"CONTRADICTION"}),
+            (archival, {"hoodie.table.name": "orders"}, {"RETENTION_WARNING"}),
+        ]:
+            with self.subTest(change=change):
+                (self.caller / "writer.json").write_text(json.dumps(writer | change), encoding="utf-8")
+                (self.caller / "table.json").write_text(json.dumps(table), encoding="utf-8")
+                data = self.invoke("design-review", "config_review", ["--engine", "--writer-props", "--table-config"],
+                                   writer="writer.json", table="table.json")
+                self.assertEqual({row[data["columns"].index("code")] for row in data["rows"]}, codes)
 
     @requires("lakehouse-hudi-tools", "scripts/catalog_lookup.py")
     def test_catalog_lookup_without_a_catalog(self):

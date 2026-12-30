@@ -28,6 +28,7 @@ new-table design, run them in the order below.
 | 3 | How should the table be partitioned? | [partition-design](partition-design.md) |
 | 4 | Who writes to it, and does it need a lock? | [concurrency-design](concurrency-design.md) |
 | 5 | Which catalog lists it, and under which names? | [catalog-design](catalog-design.md) |
+| 6 | Does the design meet the requirements? | [design-review](design-review.md) |
 
 ## Scope
 

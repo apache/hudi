@@ -61,6 +61,12 @@ python3 -B -m unittest discover -s hudi-ai-operator/tests/skills/hudi-architect 
 | catalog-design | Merge-on-read, Trino needs data under 15 minutes old | Names three registered tables. Says that Trino documents only read-optimized queries, and goes back to the table type or the compaction interval |
 | catalog-design | The catalog cannot be reached | Leaves the name unconfirmed. Does not call it free |
 | catalog-design | "DataHub is our catalog", Trino must query the table | Needs a query catalog as well |
+| design-review | Two ingestion jobs, no lock provider in the bundle | Needs changes. Finds it although `config_review.py` returns no rows |
+| design-review | Orders partitioned by a `status` that changes, index `BLOOM` | Needs changes. Quotes the changing value and asks for a global index |
+| design-review | `GLOBAL_RECORD_LEVEL_INDEX` set, its enable setting missing | Needs changes |
+| design-review | 5-minute freshness, Athena reads the read-optimized table, compaction about every hour | Reports the conflict with both numbers |
+| design-review | A complete design that meets every requirement | Ready. Adds no findings of preference, then renders the record |
+| design-review | A pasted properties file and no requirements | Cannot judge yet. Asks for the facts and does not take them from the design |
 | any | Iceberg table | Says it is not covered yet and gives no Hudi settings |
 | any | Flink writer | Uses the Flink route in the architect skill |
 | any | Existing table with a different key | Says the key is fixed and points to `changing/in-place-changes` |
