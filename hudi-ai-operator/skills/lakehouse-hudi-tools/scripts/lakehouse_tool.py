@@ -487,7 +487,7 @@ _CALL_START = re.compile(r"(?<!select)(?<!drop)(?<!groupBy)(?<!orderBy)(?<!parti
                          r"(\()\s*(?:key\s*=\s*)?\\*[\"'`]$")
 _ARGUMENT = re.compile(r"\\*[\"'`]\s*(?:,(?!\s*\\*[\"'][^\"']*[\"']\s*:)|(?=\+))")
 _VALUE_START = re.compile(r"\s*(?:(?:[|>][+\-]?|\\)\r?\n\s*)?")
-_DECLARED_TYPE = re.compile(r"(?:[ \t]*\|[ \t]*\w+)?[ \t]*=(?!=)[ \t]*")     # password: str = "x"
+_DECLARED_TYPE = re.compile(r"\]*(?:[ \t]*\|[ \t]*\w+)?[ \t]*=(?!=)[ \t]*")  # password: str = "x"
 _QUOTE = re.compile(r"(\\*)([\"'`])")
 _BRACKET = re.compile(r"\$?[\[({]")
 _MASKED = re.compile(r"\*\*\*(?=\\*[\"'`]?(?:[\s,;&)\]}>]|\Z)|/>|</)")
@@ -562,7 +562,7 @@ def _mask_uri_users(text):
             if found is None and token.group().lower().startswith("http"):
                 found = _URI_TOKEN.match(text, start, end)
             user = found or user
-            if user and _URI_HOST.match(text, user.end(), end):
+            if user and end != ends[-1] and _URI_HOST.match(text, user.end(), end):
                 break
         if user:
             out += [text[copied:start], MASK + "@"]
@@ -669,11 +669,14 @@ def _find_value(text, key, opener):
         end = text.find("<", between.end())
         return between.end(), end if end >= 0 else len(text)
     start = _VALUE_START.match(text, between.end()).end()
+    line = name.lower().endswith("authorization")
     if between.group() == "=" and before.endswith("/") and "://" in before.split()[-1]:
-        text = text[:start] + text[start:].partition("/")[0]                      # a partition path
+        slash = text.find("/", start)                                             # a partition path
+        segment = text[start:slash if slash >= 0 else len(text)]
+        return start, start + _value_end(segment, 0, option, line, opener)
     if _QUOTE.match(between.group()):
         opener = None                                                 # it enclosed the key only
-    end = _value_end(text, start, option, name.lower().endswith("authorization"), opener)
+    end = _value_end(text, start, option, line, opener)
     while between.group().endswith(":") and _DECLARED_TYPE.match(text, end):
         end = _value_end(text, _DECLARED_TYPE.match(text, end).end())
     if text.startswith("=", at) and before[-1:] in ("", "?", "&", "#", ";") and \
