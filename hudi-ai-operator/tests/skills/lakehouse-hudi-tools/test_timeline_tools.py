@@ -942,17 +942,22 @@ class TimelineCopyTest(ToolCase):
     def test_a_file_that_cannot_be_written_is_a_dest_error(self):
         dest = self.root / "copy"
         real_open = open
+        full = OSError(28, "No space left on device")
+        opened = mock.MagicMock()  # a buffered file fails again when it is closed
+        opened.write.side_effect = opened.close.side_effect = full
+        opened.__exit__.side_effect = full
+        for failure in (full, [opened] * 9):
+            fake = mock.Mock(side_effect=failure)
 
-        def full_disk(path, mode="r", **kwargs):
-            if "w" in mode and str(path).startswith(str(dest)):
-                raise OSError(28, "No space left on device")
-            return real_open(path, mode, **kwargs)
+            def on_full_disk(path, mode="r", fake=fake, **kwargs):
+                writes = "w" in mode and str(path).startswith(str(dest))
+                return (fake if writes else real_open)(path, mode, **kwargs)
 
-        with mock.patch("builtins.open", full_disk):
-            err = self.error("timeline_copy", "INVALID_ARGUMENT", "--path", str(self.table),
-                             "--dest", str(dest))
-        self.assertIn("in --dest", err["message"])
-        self.assertFalse(dest.exists())
+            with self.subTest(failure=failure), mock.patch("builtins.open", on_full_disk):
+                err = self.error("timeline_copy", "INVALID_ARGUMENT", "--path", str(self.table),
+                                 "--dest", str(dest))
+                self.assertIn("in --dest", err["message"])
+            self.assertFalse(dest.exists())
 
     def test_a_failed_copy_leaves_nothing(self):
         dest = self.root / "copy"

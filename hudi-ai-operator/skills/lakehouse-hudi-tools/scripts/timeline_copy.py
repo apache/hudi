@@ -286,11 +286,12 @@ def copy_file(fs, source, target, name):
         with writing(name):
             os.makedirs(os.path.dirname(target), exist_ok=True)
             out = open(target, "wb")
-        with out:
+        try:
             while chunk := src.read(CHUNK):
                 with writing(name):
                     out.write(chunk)
-            with writing(name):
+        finally:
+            with writing(name):  # closing writes what is still buffered
                 out.close()
     return os.path.getsize(target)
 
