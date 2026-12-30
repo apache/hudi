@@ -68,6 +68,7 @@ import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.sql.types.StructType;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
@@ -252,6 +253,66 @@ public class TestZeroCopyBootstrapRead extends HoodieClientTestBase {
     register(encodedTablePath, AVRO_SCHEMA, true, false, hivePath, "datestr=a%23b");
     assertIds(readTable(encodedTablePath, true).where("datestr = 'a#b'"), 101, 102);
     assertIds(readTable(encodedTablePath, false).where("datestr = 'a#b'"), 101, 102);
+  }
+
+  /**
+   * Only string partition columns whose values are the path values as is can be registered.
+   */
+  @ParameterizedTest
+  @CsvSource(delimiter = '|', value = {
+      "datestr | org.apache.hudi.keygen.TimestampBasedKeyGenerator | name | string | simple or complex key generator",
+      "datestr:SIMPLE | org.apache.hudi.keygen.CustomKeyGenerator | name | string | simple or complex key generator",
+      "datestr | org.apache.hudi.keygen.SimpleKeyGenerator | datestr | string | is also an ordering field",
+      "datestr | org.apache.hudi.keygen.SimpleKeyGenerator | name | int | supports only string partition columns",
+      "dt | org.apache.hudi.keygen.SimpleKeyGenerator | name | string | has no partition column dt"})
+  public void testUnsupportedPartitioningIsRejected(String partitionFields, String keyGenerator, String orderingField, String type,
+                                                    String expectedMessage) throws Exception {
+    String tablePath = tablePath();
+    String hivePath = hivePath();
+    String partition = partitionFields.split(":")[0] + "=1";
+    writeHivePartition(hivePath, partition, 101);
+    HoodieTableMetaClient.newTableBuilder()
+        .setTableType(HoodieTableType.COPY_ON_WRITE)
+        .setTableName(TABLE_NAME)
+        .setRecordKeyFields("id")
+        .setPartitionFields(partitionFields)
+        .setKeyGeneratorClassProp(keyGenerator)
+        .setOrderingFields(orderingField)
+        .setHiveStylePartitioningEnable(true)
+        .initTable(storageConf, tablePath);
+    String datestr = "{\"name\":\"datestr\",\"type\":[\"null\",\"";
+    String schema = AVRO_SCHEMA.replace(datestr + "string", datestr + type);
+
+    Exception e = assertThrows(Exception.class, () -> register(tablePath, schema, true, false, hivePath, partition));
+    assertTrue(rootCauseMessage(e).contains(expectedMessage), rootCauseMessage(e));
+    assertFalse(reloadMetaClient(tablePath).getTableConfig().isRegisterOnlyBootstrapEnabled());
+  }
+
+  /**
+   * More than one partition column, with a value that an integer column would read differently.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  public void testMultiLevelStringPartitions(boolean metadataEnabled) throws Exception {
+    String tablePath = tablePath();
+    String hivePath = hivePath();
+    writeHivePartition(hivePath, "datestr=2022-01-01/hh=01", 101);
+    writeHivePartition(hivePath, "datestr=2022-01-01/hh=02", 102);
+    HoodieTableMetaClient.newTableBuilder()
+        .setTableType(HoodieTableType.COPY_ON_WRITE)
+        .setTableName(TABLE_NAME)
+        .setRecordKeyFields("id")
+        .setPartitionFields("datestr,hh")
+        .setKeyGeneratorClassProp("org.apache.hudi.keygen.ComplexKeyGenerator")
+        .setHiveStylePartitioningEnable(true)
+        .initTable(storageConf, tablePath);
+    String schema = AVRO_SCHEMA.replace("]}", ",{\"name\":\"hh\",\"type\":[\"null\",\"string\"],\"default\":null}]}");
+
+    register(tablePath, schema, metadataEnabled, false, hivePath, "datestr=2022-01-01/hh=01", "datestr=2022-01-01/hh=02");
+
+    assertIds(readTable(tablePath, metadataEnabled), 101, 102);
+    assertIds(readTable(tablePath, metadataEnabled).where("datestr = '2022-01-01' and hh = '01'"), 101);
+    assertIds(readTable(tablePath, metadataEnabled).where("hh = '02'"), 102);
   }
 
   @Test

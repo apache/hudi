@@ -31,6 +31,9 @@ import org.apache.hudi.common.model.HoodieReplaceCommitMetadata;
 import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.model.HoodieWriteStat;
 import org.apache.hudi.common.model.WriteOperationType;
+import org.apache.hudi.common.schema.HoodieSchema;
+import org.apache.hudi.common.schema.HoodieSchemaField;
+import org.apache.hudi.common.schema.HoodieSchemaType;
 import org.apache.hudi.common.schema.internal.utils.SerDeHelper;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
@@ -60,6 +63,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.EnumSet;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -83,6 +87,9 @@ public class ZeroCopyBootstrapPartitionRegistrar {
   public static final String UNREGISTRATION_KEY = ZeroCopyBootstrapRegistry.UNREGISTRATION_KEY;
 
   private static final int DEFAULT_PARALLELISM = 200;
+
+  private static final Set<KeyGeneratorType> SUPPORTED_KEY_GENERATORS = EnumSet.of(
+      KeyGeneratorType.SIMPLE, KeyGeneratorType.SIMPLE_AVRO, KeyGeneratorType.COMPLEX, KeyGeneratorType.COMPLEX_AVRO);
 
   private ZeroCopyBootstrapPartitionRegistrar() {
   }
@@ -110,6 +117,7 @@ public class ZeroCopyBootstrapPartitionRegistrar {
         .setConf(writeClient.getEngineContext().getStorageConf().newInstance()).setBasePath(writeClient.getConfig().getBasePath()).build();
     String resolvedSourceBasePath = resolveSourceBasePath(metaClient, sourceBasePath);
     validateTable(metaClient);
+    validatePartitioning(writeClient.getConfig(), metaClient);
     validateWriteConfig(writeClient.getConfig(), metaClient);
     validateOnlyFilesMetadataPartition(metaClient);
     // commits completed by now are covered by the checks below; later ones are checked at commit, under the lock
@@ -274,8 +282,7 @@ public class ZeroCopyBootstrapPartitionRegistrar {
   }
 
   /**
-   * Requires a copy-on-write table whose partition values equal the path values: registered files may lack the
-   * partition columns.
+   * Requires a copy-on-write table with parquet base files, not evolved with schema-on-read.
    */
   public static void validateTable(HoodieTableMetaClient metaClient) {
     HoodieTableConfig tableConfig = metaClient.getTableConfig();
@@ -286,14 +293,52 @@ public class ZeroCopyBootstrapPartitionRegistrar {
       // registered files are never opened, so their format cannot be checked; they must be parquet like the table's
       throw new HoodieNotSupportedException("Zero copy bootstrap supports only tables with " + HoodieFileFormat.PARQUET + " base files");
     }
-    String keyGenerator = tableConfig.getKeyGeneratorClassName();
-    String partitionFields = tableConfig.getString(HoodieTableConfig.PARTITION_FIELDS);
-    if (KeyGeneratorType.TIMESTAMP.getClassName().equals(keyGenerator) || KeyGeneratorType.TIMESTAMP_AVRO.getClassName().equals(keyGenerator)
-        || (partitionFields != null && partitionFields.toLowerCase().contains(":timestamp"))) {
-      throw new HoodieNotSupportedException("Zero copy bootstrap does not support timestamp-based partitioning: partition values "
-          + "are taken from the partition path");
-    }
     validateNoSchemaOnReadEvolution(metaClient);
+  }
+
+  /**
+   * Requires one or more string partition columns whose values are the partition path values as is. Registered files may
+   * lack the partition columns, so once a partition is registered, reads take the values of all partitions from the path.
+   */
+  private static void validatePartitioning(HoodieWriteConfig writeConfig, HoodieTableMetaClient metaClient) {
+    HoodieTableConfig tableConfig = metaClient.getTableConfig();
+    String keyGenerator = tableConfig.getKeyGeneratorClassName();
+    if ((keyGenerator != null && !SUPPORTED_KEY_GENERATORS.contains(KeyGeneratorType.fromClassName(keyGenerator)))
+        || tableConfig.getSlashSeparatedDatePartitioning()) {
+      throw new HoodieNotSupportedException("Zero copy bootstrap supports only partition values that are the column values as is, with a "
+          + "simple or complex key generator, not " + keyGenerator + (tableConfig.getSlashSeparatedDatePartitioning() ? " with slash separated dates" : ""));
+    }
+    Option<HoodieSchema> schema = schemaAfterRegistration(writeConfig, metaClient);
+    for (String partitionField : tableConfig.getPartitionFields().orElse(new String[0])) {
+      if (tableConfig.getOrderingFields().contains(partitionField)) {
+        throw new HoodieNotSupportedException("Zero copy bootstrap does not support partition column " + partitionField
+            + ", which is also an ordering field");
+      }
+      if (schema.isPresent()) {
+        Option<HoodieSchemaField> field = schema.get().getField(partitionField);
+        if (!field.isPresent()) {
+          throw new HoodieException("The schema has no partition column " + partitionField + "; files of a Hive table do not hold it, so add it "
+              + "to the schema of the write config");
+        }
+        HoodieSchemaType type = field.get().schema().getNonNullType().getType();
+        if (type != HoodieSchemaType.STRING) {
+          throw new HoodieNotSupportedException("Zero copy bootstrap supports only string partition columns, but " + partitionField + " is " + type);
+        }
+      }
+    }
+  }
+
+  /**
+   * The registering commit makes the schema of the write config the table's. Empty for a bootstrap that infers it.
+   */
+  private static Option<HoodieSchema> schemaAfterRegistration(HoodieWriteConfig writeConfig, HoodieTableMetaClient metaClient) {
+    if (!StringUtils.isNullOrEmpty(writeConfig.getSchema())) {
+      HoodieSchema schema = HoodieSchema.parse(writeConfig.getSchema());
+      if (!HoodieSchema.NULL_SCHEMA.equals(schema)) {
+        return Option.of(schema);
+      }
+    }
+    return new TableSchemaResolver(metaClient).getTableSchemaIfPresent(false);
   }
 
   /**
