@@ -45,7 +45,8 @@ Ask **workload questions, not Hudi questions.** Every decision falls into one of
 
 For one design question about a new Hudi table written with Spark, such as the record key or the
 partitioning, use the matching [design sub-skill](sub-skills/README.md) directly. For a complete
-design, follow the flow below. The [guardrails](#guardrails) apply on both paths.
+design of such a table, use the [design command](../design/SKILL.md) if it is installed. Otherwise
+follow the flow below. The [guardrails](#guardrails) apply on both paths.
 
 ## Engine routing
 

@@ -18,8 +18,9 @@ limitations under the License.
 
 # Design sub-skills
 
-Use these from any command. Load only the ones the question needs. For a complete
-new-table design, run them in the order below.
+Use these from any command. Load only the ones the question needs. For a complete new-table design,
+use the [design command](../../design/SKILL.md). It runs these in the order below, with the
+[tuning sub-skills](../../hudi-optimizer/sub-skills/README.md) between steps 3 and 5.
 
 | Order | Question | Sub-skill |
 | --- | --- | --- |

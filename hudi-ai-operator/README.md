@@ -31,6 +31,7 @@ configured the way its owner thinks it is.
 
 | Skill | Question it answers | What it drives |
 |---|---|---|
+| [`design`](skills/design/SKILL.md) | How should I set up a new table? | The sub-skills and tools of `hudi-architect`, `hudi-optimizer` and `hudi-config-consultant` |
 | [`hudi-table-health`](skills/hudi-table-health/README.md) | Are the table services keeping up? | `HoodieTableHealthChecker` |
 | [`hudi-mdt-health`](skills/hudi-mdt-health/README.md) | Is the metadata table caught up and trustworthy? | `HoodieTableHealthChecker` (metadata checks) |
 | [`hudi-table-layout`](skills/hudi-table-layout/README.md) | Is the data laid out well? | `HoodieTableLayoutAnalyzer` |
