@@ -61,6 +61,7 @@ python3 "$config_dir/scripts/config_lookup.py" --engine spark --key "$key"
 - Leave a setting out when the default already fits. Every added setting needs a reason.
 - Say whether each statement is confirmed, assumed or an accepted default.
 - Sizes and counts marked "about" are rules of thumb. Say so when the design is close to one.
+- If the architect decision tables and a sub-skill differ, follow the sub-skill.
 - Load the named knowledge base topics under `hudi-ai-operator/knowledge-base/` when needed, and
   cite them. If a topic is unavailable, say so.
 - These instructions only advise. They never change a table or run a table service.

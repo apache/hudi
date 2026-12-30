@@ -31,10 +31,13 @@ Needs `updatePattern`, `writers`, `freshnessSeconds`, `volumeBytes` and `queryPa
 | Workload | Table type |
 | --- | --- |
 | Records never change | `COPY_ON_WRITE` |
-| Updates hit a few recent partitions, or arrive in batches hours apart | `COPY_ON_WRITE` |
+| Updates hit **only** a few recent partitions, or arrive in batches hours apart | `COPY_ON_WRITE` |
 | The table is small and updates are spread out | `COPY_ON_WRITE` |
 | The table is large and frequent updates are spread across it | `MERGE_ON_READ` |
 | Commits must finish within minutes and updates touch many files | `MERGE_ON_READ` |
+
+If most updates are recent but some reach old partitions, look at the commit interval. Within minutes,
+choose merge-on-read. Otherwise choose copy-on-write and record commit time as what to measure.
 
 Merge-on-read makes writes cheaper and adds compaction, which must keep running or reads slow down
 without limit. Ask whether the team can run and watch it. If not, recommend copy-on-write and say
@@ -55,7 +58,7 @@ The write operation decides whether small files are filled:
 | Workload | Operation | Small files |
 | --- | --- | --- |
 | Records change | `upsert` | Filled on write |
-| Append-only, many partitions in each batch | `insert` | Filled on write |
+| Append-only | `insert` | Filled on write |
 | Append-only, write speed matters most | `bulk_insert` | Not filled. Plan clustering |
 | Large first load | `bulk_insert`, then the operation for the ongoing workload | Plan one clustering pass |
 
@@ -82,6 +85,7 @@ Add to the bundle only what differs from the default:
   "hoodie.datasource.write.operation": "upsert"}}}
 ```
 
-Always state the table type, even when it is the default. Add to `durability` that changing it
+Always state the table type and the operation, even when they are the default. Without a record key a
+Spark DataFrame job otherwise uses `bulk_insert`. Add to `durability` that changing it
 rewrites the table. Add to `revisit` what to measure, such as commit time against the commit
 interval for copy-on-write.

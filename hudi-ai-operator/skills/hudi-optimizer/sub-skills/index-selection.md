@@ -59,7 +59,7 @@ three years. Take the first row the user can answer:
 | Known | Records to plan for |
 | --- | --- |
 | Expected record count | That count |
-| Expected table size | Size divided by the average stored size of a record |
+| Expected table size | Size divided by the average stored size of a record. Ask for that size, or estimate it from the schema and say so |
 | Records today and **new** records per day | Today's count plus 1,000 days of new records. Updates do not count |
 | Only today's record count or table size | Twice today's records. This is a weak estimate |
 
@@ -91,7 +91,7 @@ and build it. See `table-services/indexing`.
 
 Always recommend this, above all when the count is an estimate. Run `index-check` from the health
 check every month, and after a large backfill. It compares the file groups with the current size
-of the index. If they are too few, the index must be dropped and rebuilt with a higher count, so
+of the index. If that check is not installed, still record the need for it. If they are too few, the index must be dropped and rebuilt with a higher count, so
 plan that before writes slow down.
 
 ## Return
