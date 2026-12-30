@@ -31,7 +31,7 @@ in one list for confirmation. Then ask only for what is missing, at most three q
 | --- | --- | --- |
 | `table` | What will the table be called? | Name |
 | `source` | Where does the data come from? | Logical name and kind, no connection details |
-| `updatePattern` | Do records change after they are written? If so, recent ones or any of them, and how late do changes arrive? | One sentence with the mutability, the spread and the longest delay |
+| `updatePattern` | Do records change after they are written? If so, recent ones or any of them, and how late do changes arrive? Are records ever deleted? | One sentence with the mutability, the spread, the longest delay and how deletes arrive |
 | `writers` | What writes to it, and how often does each job commit? Include backfills, deletes and separate maintenance jobs. | One entry per job, with writer type and commit interval |
 | `freshnessSeconds` | How old may the data be when it is read? | Seconds |
 | `volumeBytes` | How large will it be in two to three years? | Bytes on storage at that point |
@@ -46,9 +46,15 @@ Set `schemaVersion` to `1` and `format` to `hudi`.
 - **Occasional writers count.** A monthly backfill is a second writer. If the user is unsure,
   record that as an assumption and design for more than one.
 - **`retentionHours` is the lookback, not the life of a record.** If the user answers "seven
-  years", ask whether they mean how long rows are kept.
+  years", ask whether they mean how long rows are kept. If rows must be removed after some time, record
+  it in `risks`: these instructions do not design the removal of old data.
+- **Change data may contain deletes.** Ask how the source marks them. If the user did not mention
+  deletes, record that as an assumption, because an unmapped delete leaves the record in the table.
+- **Ask how much data exists today** if the table replaces or continues something. The first load
+  and the number of partitions depend on it.
 - **Volume may be a range.** Record the upper end and add the range to `assumptions`. If only a
-  row count is known, ask for the average row size. Show the arithmetic.
+  row count is known, ask for the average row size. Show the arithmetic. Ask whether a figure is the
+  size of the source or of the stored files, which are usually smaller.
 - **No fixed defaults for required facts.** If the user cannot answer, offer a value and record it
   under `acceptedDefaults` in `design.json` once they agree.
 

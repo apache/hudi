@@ -74,6 +74,9 @@ Skip this for append-only tables.
 Check that the ordering column is never null and is fine enough to separate two changes. A date
 is not. With equal values the later write wins.
 
+With `EVENT_TIME_ORDERING` a change that carries an **older** value than the stored record is ignored
+without an error. If a backfill or a correction job writes to the table, its rows need a newer value.
+
 ## Choose the key generator
 
 It depends on the partitioning too, so finish this after [partition-design](partition-design.md).
