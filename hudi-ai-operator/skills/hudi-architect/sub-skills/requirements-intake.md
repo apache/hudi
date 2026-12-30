@@ -43,6 +43,8 @@ Set `schemaVersion` to `1` and `format` to `hudi`.
 
 - **Commit interval and freshness differ.** A job that commits hourly cannot give readers data
   that is five minutes old. Point out the conflict and ask which one should move.
+- **Ask which Hudi release will write the table.** Setting names and defaults differ. If the user does
+  not know, assume 1.2.0 and record that in `assumptions`.
 - **Occasional writers count.** A monthly backfill is a second writer. If the user is unsure,
   record that as an assumption and design for more than one.
 - **`retentionHours` is the lookback, not the life of a record.** If the user answers "seven

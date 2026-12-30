@@ -77,20 +77,31 @@ is not. With equal values the later write wins.
 With `EVENT_TIME_ORDERING` a change that carries an **older** value than the stored record is ignored
 without an error. If a backfill or a correction job writes to the table, its rows need a newer value.
 
+## Say how deletes arrive
+
+Skip this if records are never deleted. Hudi removes a record when the incoming row has a boolean
+column `_hoodie_is_deleted` set to `true`. Source markers, such as `op = 'd'` in change data, must be
+turned into that column before the write. Say in `operations` which job does it.
+
+- The row still needs the record key, the partition value and the ordering value.
+- If deletes are possible and no marker is known, add it to `risks`. Deleted records stay in the table.
+
 ## Choose the key generator
 
 It depends on the partitioning too, so finish this after [partition-design](partition-design.md).
 
-| Partitioning | Key generator type |
+| Partitioning | Key generator |
 | --- | --- |
-| None | `NON_PARTITION` |
-| One plain column, one key column | `SIMPLE` |
-| Several key or partition columns, all plain | `COMPLEX` |
-| One column formatted from a timestamp | `TIMESTAMP` |
-| Timestamp and plain columns together | `CUSTOM` |
+| None, or plain columns only | Leave it out. Hudi infers it from the key and partition columns |
+| One column formatted from a timestamp, one key column | `org.apache.hudi.keygen.TimestampBasedKeyGenerator` |
+| Timestamp and plain columns together, or a timestamp with several key columns | `org.apache.hudi.keygen.CustomKeyGenerator` |
 
-For plain columns Spark infers the type, so leave it out of the bundle. For `TIMESTAMP` and
-`CUSTOM`, set `hoodie.datasource.write.keygenerator.type`, plus
+Set the class in `hoodie.datasource.write.keygenerator.class`. Do not use
+`hoodie.datasource.write.keygenerator.type`: a Spark DataFrame or Structured Streaming job ignores it
+without an error, and the table gets one partition for each timestamp value.
+
+For the custom one, give every partition column its kind, as in `region:simple,created_at:timestamp`.
+Both also need
 `hoodie.keygen.timebased.timestamp.type` for the input and
 `hoodie.keygen.timebased.output.dateformat` for the partition value. A string input also needs
 `hoodie.keygen.timebased.input.dateformat`.
@@ -107,5 +118,7 @@ Add the choices to `design.json`. For a mutable table the bundle needs:
 ```
 
 Leave out the ordering field for `COMMIT_TIME_ORDERING`, and all three for generated keys.
+Hudi Streamer does not take the ordering field and merge mode from the properties. For a Streamer
+job, also put `--source-ordering-fields updated_at --merge-mode EVENT_TIME_ORDERING` in `operations`.
 Add to `durability` that these are fixed at creation and that changing them rewrites the table.
 Give the key check result, or say that none was run.

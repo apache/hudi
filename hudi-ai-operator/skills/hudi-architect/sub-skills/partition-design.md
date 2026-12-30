@@ -75,7 +75,7 @@ record. Add to `decisions` that the index must be **global**, for index selectio
 ## Choose the path format
 
 - Use a column that already holds the date when there is one. Otherwise the timestamp needs a
-  `TIMESTAMP` or `CUSTOM` [key generator](key-design.md#choose-the-key-generator).
+  timestamp-based or custom [key generator](key-design.md#choose-the-key-generator).
 - Set `hoodie.datasource.write.hive_style_partitioning` to `true` if BigQuery may read the table.
   Otherwise state the writer's default from `concepts/partitioning`. It is fixed at creation.
 
