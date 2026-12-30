@@ -41,6 +41,7 @@ import org.apache.flink.table.types.logical.RowType;
 import org.apache.flink.util.Collector;
 
 import java.io.IOException;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
@@ -78,9 +79,7 @@ public class AppendWriteFunctionWithContinuousSort<T> extends AppendWriteFunctio
 
   // Sort key computation
   private transient NormalizedKeyComputer normalizedKeyComputer;
-  private transient RecordComparator recordComparator;
   private transient MemorySegment reusableKeySegment;
-  private transient int normalizedKeySize;
   private transient boolean objectReuseEnabled;
   private transient RowDataSerializer rowDataSerializer;
 
@@ -129,29 +128,10 @@ public class AppendWriteFunctionWithContinuousSort<T> extends AppendWriteFunctio
     // Instantiate code-generated components
     ClassLoader classLoader = Thread.currentThread().getContextClassLoader();
     this.normalizedKeyComputer = generatedKeyComputer.newInstance(classLoader);
-    this.recordComparator = generatedComparator.newInstance(classLoader);
-    this.normalizedKeySize = normalizedKeyComputer.getNumKeyBytes();
-
-    // Initialize TreeMap with comparator that uses normalized keys for fast comparison
-    // and falls back to RecordComparator for full comparison when normalized keys are equal
-    this.sortedRecords = new TreeMap<>((k1, k2) -> {
-      int cmp = normalizedKeyComputer.compareKey(k1.keySegment, 0, k2.keySegment, 0);
-      if (cmp != 0) {
-        return cmp;
-      }
-      // Normalized keys are equal - use full record comparison for correct ordering
-      cmp = recordComparator.compare(k1.record, k2.record);
-      if (cmp != 0) {
-        return cmp;
-      }
-      // Records are equal by sort keys - use insertion order for stability
-      return Long.compare(k1.insertionOrder, k2.insertionOrder);
-    });
+    RecordComparator recordComparator = generatedComparator.newInstance(classLoader);
+    this.sortedRecords = new TreeMap<>(SortKey.comparator(recordComparator));
     this.insertionSequence = 0L;
-
-    // Allocate reusable on-heap buffer for computing keys
-    byte[] reusableKeyBuffer = new byte[normalizedKeySize];
-    this.reusableKeySegment = MemorySegmentFactory.wrap(reusableKeyBuffer);
+    this.reusableKeySegment = SortKey.allocateBuffer(normalizedKeyComputer.getNumKeyBytes());
 
     // Detect object reuse mode and create serializer for copying if needed
     this.objectReuseEnabled = RuntimeContextUtils.isObjectReuseEnabled(getRuntimeContext());
@@ -192,15 +172,8 @@ public class AppendWriteFunctionWithContinuousSort<T> extends AppendWriteFunctio
       data = rowDataSerializer.copy(data);
     }
 
-    // Write to buffer (maintains sorted order)
-    // Compute normalized key into reusable segment
     normalizedKeyComputer.putKey(data, reusableKeySegment, 0);
-
-    // Create sort key (copies the normalized key from reusable segment)
-    SortKey key = new SortKey(reusableKeySegment, normalizedKeySize, data, insertionSequence++);
-
-    // Store the RowData and track memory usage
-    sortedRecords.put(key, data);
+    sortedRecords.put(new SortKey(reusableKeySegment, data, insertionSequence++), data);
     if (estimatedRecordSize == 0) {
       estimatedRecordSize = ObjectSizeCalculator.getObjectSize(data);
     }
@@ -288,24 +261,43 @@ public class AppendWriteFunctionWithContinuousSort<T> extends AppendWriteFunctio
   }
 
   /**
-   * Sort key with normalized key stored as a pre-wrapped MemorySegment to avoid
-   * repeated allocation during TreeMap comparisons.
-   * Holds a reference to the original record for full comparison fallback.
-   * Comparison is done via TreeMap comparator.
+   * Stores the first 16 normalized key bytes inline. Longer keys can share this prefix,
+   * in which case the full record comparator resolves their order.
    */
-  private static class SortKey {
-    final MemorySegment keySegment;
-    final RowData record;
-    final long insertionOrder;
+  static final class SortKey {
+    private static final int INLINE_PREFIX_BYTES = Long.BYTES * 2;
 
-    SortKey(MemorySegment sourceSegment, int keySize, RowData record, long insertionOrder) {
+    private final long prefixHigh;
+    private final long prefixLow;
+    private final RowData record;
+    private final long insertionOrder;
+
+    SortKey(MemorySegment buffer, RowData record, long insertionOrder) {
+      this.prefixHigh = buffer.getLongBigEndian(0);
+      this.prefixLow = buffer.getLongBigEndian(Long.BYTES);
       this.record = record;
       this.insertionOrder = insertionOrder;
+    }
 
-      // Copy normalized key and wrap as MemorySegment once to avoid per-comparison allocation
-      byte[] keyBytes = new byte[keySize];
-      sourceSegment.get(0, keyBytes, 0, keySize);
-      this.keySegment = MemorySegmentFactory.wrap(keyBytes);
+    static MemorySegment allocateBuffer(int keySize) {
+      // The generator writes a fixed number of bytes, so a short key's padding stays zero.
+      // Give the generator room to write the entire key even if it exceeds the inline prefix.
+      return MemorySegmentFactory.wrap(new byte[Math.max(keySize, INLINE_PREFIX_BYTES)]);
+    }
+
+    static Comparator<SortKey> comparator(RecordComparator recordComparator) {
+      return (first, second) -> {
+        int cmp = first.comparePrefix(second);
+        if (cmp == 0) {
+          cmp = recordComparator.compare(first.record, second.record);
+        }
+        return cmp != 0 ? cmp : Long.compare(first.insertionOrder, second.insertionOrder);
+      };
+    }
+
+    int comparePrefix(SortKey other) {
+      int cmp = Long.compareUnsigned(prefixHigh, other.prefixHigh);
+      return cmp != 0 ? cmp : Long.compareUnsigned(prefixLow, other.prefixLow);
     }
 
     @Override
