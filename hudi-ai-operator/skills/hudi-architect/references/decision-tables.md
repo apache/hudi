@@ -226,7 +226,7 @@ Most index decisions are no longer durable at table creation. RECORD_INDEX (both
 **Two durability exceptions:**
 
 1. **BUCKET** — bucket count fixed at creation.
-2. **RLI file-group count** — fixed when the record index is *initialized*. Adding an RLI later is free; **resizing an initialized one is not possible without a table rewrite.** See "RLI file-group sizing" below.
+2. **RLI file-group count** — fixed when the record index is *initialized*. Adding an RLI later is free; **resizing an initialized one means dropping and rebuilding the index.** The table data is not rewritten. See "RLI file-group sizing" below.
 
 The distinction matters: "index is async-buildable" is true about *adding* an index and false about *resizing* one. Do not tell users the RLI is a fully reversible choice.
 
@@ -789,10 +789,10 @@ Set it to `true` to sync only on a schema or partition change. These updates do 
 versions, because `hoodie.datasource.meta.sync.glue.skip_table_archive` defaults to `true` →
 warnings.md → `GLUE_SYNC_VERSION_CHURN`.
 
-**Sync failure is not write failure, by default.** The write commits and the catalog silently
-falls behind, so readers see a stale schema with nothing failing. Treat catalog staleness as a
-thing to monitor, not something the writer will report — this belongs in the ADR's operational
-playbook.
+**A failed sync fails the job, but the data is already written.** Sync runs after the commit, so
+Spark and HoodieStreamer throw a `HoodieMetaSyncException` while the commit stays in place. Until a
+sync succeeds, readers see a stale schema or miss new partitions. Run the sync again, not the
+write — this belongs in the ADR's operational playbook.
 
 ### Step 4 — DataHub is not a query path
 

@@ -240,7 +240,7 @@ Emit the concrete OCC block from config-templates.md → Concurrency for the dep
 **Triggered when:** any catalog sync is enabled.
 
 **Message:**
-> "One operational note: a sync failure doesn't fail the write. The commit succeeds and the catalog quietly falls behind, so readers see a stale schema — or miss new partitions — with nothing in the writer's logs pointing at it. Worth an alert on sync errors, and worth knowing that 'the table looks wrong in Athena' usually means the catalog, not the data."
+> "One operational note: catalog sync runs after the commit. If it fails, the job reports an error, but the data is already written. Until a sync succeeds, readers see a stale schema or miss new partitions. Run the sync again rather than the write, and set an alert on sync errors. It also helps to know that 'the table looks wrong in Athena' usually means the catalog, not the data."
 
 **When fires:** once, at catalog-sync derivation. Informational — it belongs in the ADR's operational playbook rather than the dialogue's critical path.
 
