@@ -30,9 +30,10 @@ Every tool prints exactly one JSON object on stdout, and exits 0 for a result, 1
 object (anything else printed meanwhile goes to stderr), turns anything unexpected into a
 ``TOOL_ERROR`` and ``--help`` into a one-column ``usage`` result.
 
-Redaction. Free text (messages, remedies, calls, warnings, gap details) is redacted with
+Redaction. Free text (messages, remedies, warnings, gap details) is redacted with
 ``redact()``: credentials in URIs, secret-looking ``key=value`` pairs, authorization values,
-private keys and access key ids. Data values in rows are only cleared of URI credentials
+private keys and access key ids. Data values in rows, and ``call``, which the user runs and
+which a tool therefore builds without credentials, are only cleared of URI credentials
 (``redact_uri()``), so that ordinary data is not mangled; a tool that returns configuration
 pairs names its key and value columns with ``secret_pairs`` and the values of secret-looking
 keys become ``***``. Exception text from hudi-rs and from bugs is not shown, only its type,
@@ -78,7 +79,8 @@ ERROR_CODES = {
     "TOOL_ERROR": "The tool failed unexpectedly. This is a bug in the tool.",
 }
 
-INSTANT_TIME = re.compile(r"[0-9]{14}(?:[0-9]{3})?")
+# The metadata table of table version 6 appends 3 digits to an instant time, up to twice.
+INSTANT_TIME = re.compile(r"[0-9]{14}(?:[0-9]{3}){0,3}")
 TRACKED_IN = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[0-9]+")
 COMMAND = re.compile(r"[a-z][a-z0-9_]*")
 TABLE_TYPES = ("COPY_ON_WRITE", "MERGE_ON_READ")
@@ -228,7 +230,8 @@ def positive_int(value):
 
 
 def instant_time(value):
-    """An instant time as the timeline writes it: 14 digits, or 17 with milliseconds."""
+    """An instant time as the timeline writes it: 14 digits, or 17 with milliseconds, and up to
+    6 more in a metadata table."""
     if not INSTANT_TIME.fullmatch(value):
         raise argparse.ArgumentTypeError("expected an instant time such as 20240101123045678")
     return value
@@ -388,7 +391,8 @@ def _describe(exc):
 def _error_payload(command, engine, code, message, remedy, call=None):
     error = {"code": code, "message": redact(message), "remedy": redact(remedy)}
     if call is not None:
-        error["call"] = redact(call)
+        # The user runs this, so only URI credentials go: masking a pair would change the query.
+        error["call"] = redact_uri(call)
     return {"command": command, "engine": engine, "error": error}
 
 
@@ -464,54 +468,162 @@ _SECRET_WORDS = re.compile(
     r"|session[_.\-]?key|account[_.\-]?key|api[_.\-]?key|private[_.\-]?key"
     r"|signature|authorization|encryption[_.\-]?key|sse[_.\-]?key|customer[_.\-]?key"
     r"|(?<![a-z])sas\.", re.IGNORECASE)
-# Short names (a SAS signature, a password) count only as a whole key.
-_SHORT_SECRETS = ("sig", "sas", "pwd")
-_KEY_CHARS = re.compile(r"[\w.\-]+")
-_QUOTED = r"\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'"
-# Every pattern below that finds a key starts only where a run of key characters starts, and
-# decides in Python whether the key is secret, so that the scans stay linear and no length of
-# key escapes them.
-_KEY_START = r"(?<![\w.\-])"
+# Short names (a SAS signature, a password) count only as a whole word at the end of the key.
+_SHORT_SECRETS = re.compile(r"(?:^|[_.\-])(?:sig|sas|pwd|pass)$", re.IGNORECASE)
+_KEY = re.compile(r"[\w.\-]+")
+# What stands between a key and its value: key=value, "key": "value", 'key' => 'value',
+# conf['key'] = 'value', <name>key</name><value>value, name="key" value="value".
+_SEPARATOR = re.compile(r"\\*[\"'`]?\]?\s*(?:=>|->|:=|==?|:(?!:))|\s*</name>\s*<value>"
+                        r"|[\"']\s+value\s*=")
+_ELEMENT = re.compile(r">(?=[^<]*</)")             # <password>value</password>
+_END_TAG = re.compile(r"</[\w.\-]+>")
+_BLANKS = re.compile(r"\s+")
+# .option("key", "value"); a list of quoted names looks the same, so _mask_secret_values()
+# asks for a call, a dotted key or a command line option.
+_ARGUMENT = re.compile(r"\\*[\"'`]\s*,\s*(?:value\s*=\s*)?")
+_CALL_START = re.compile(r"\(\s*(?:key\s*=\s*)?\\*[\"'`]$")
+# The blanks before a value. The next line holds it only when it is not a pair of its own.
+_VALUE_START = re.compile(r"[ \t]*(?:(?:[|>][+\-]?)?\\?\r?\n[ \t]*"
+                          r"(?!\\*[\"'`]?[\w.\-]+\\*[\"'`]?\s*[=:]))?")
+_QUOTE = re.compile(r"(\\*)([\"'`])")
+_BRACKET = re.compile(r"\$?[\[({]")
+_MASKED = re.compile(r"\*\*\*(?!\w)")
+_BACKSLASHES = re.compile(r"\\+")
+_NEXT_ITEM = re.compile(r"\s|\Z|\\*[\"'`]?[\w.\-]+\\*[\"'`]?\s*(?:[=:]|->)")
+_AFTER_CLOSE = re.compile(r"[\s,;:&)\]}>\\]|\Z")
 
 
-def _if_secret(key_group, keep_groups):
-    """A replacement that masks what follows the key when the key is secret."""
-    def replace(match):
-        if not is_secret_key(match.group(key_group)):
-            return match.group(0)
-        return "".join(match.group(g) or "" for g in keep_groups) + MASK
-    return replace
-
-
-_URI_REDACTIONS = [
+_URI_USERS = [
     # user:password@ in a URI, up to the last '@' before the path; a password may hold an
     # unescaped '/', as an AWS secret key does, but host:port/path@x is not one. Bounded, so
-    # that a long cell cannot make the scan quadratic.
-    (re.compile(r"(?i)(?<![a-z0-9+.\-])([a-z][a-z0-9+.\-]{0,31}://)[^/@\s:]{1,256}:"
-                r"(?![0-9]+(?:[/?#\s]|$))(?:(?!://)\S){0,1024}?@(?![^/@\s]*@)"), r"\1***@"),
+    # that a long cell cannot make the scan quadratic. A user holds no quote, comma or bracket,
+    # which end the URI in JSON or a list, and a password no quote that ends a JSON string.
+    (re.compile(r"(?i)(?<![a-z0-9+.\-])([a-z][a-z0-9+.\-]{0,31}:\\?/\\?/)"
+                r"[^/@\s:?#\"'`,;|<>()\[\]{}\\]{1,256}:(?!//)"
+                r"(?![0-9]+(?:[/?#\s\"'`,;|<>)\]}\\]|$))"
+                r"(?:(?!://|[\"']\s*[,:}\]])\S){0,1024}?@(?![^/@\s\"',]*@)"), r"\1***@"),
     # a token as the user of an http(s) URI
-    (re.compile(r"(?i)(?<![a-z0-9+.\-])(https?://)[^/@\s:]{1,1024}@"), r"\1***@"),
-    # a query or fragment parameter whose name looks secret, such as sig= or X-Amz-Signature=
-    (re.compile(r"([?&#;])([\w.\-]+)(=)[^&#;\s'\"]*"), _if_secret(2, (1, 2, 3))),
+    (re.compile(r"(?i)(?<![a-z0-9+.\-])(https?:\\?/\\?/)"
+                r"[^/@\s:?#\"'`,;|<>()\[\]{}\\]{1,1024}@"), r"\1***@"),
 ]
-_TEXT_REDACTIONS = _URI_REDACTIONS + [
-    # the same at the start of the text, as a pasted SAS token starts: sig=...&sv=...
-    (re.compile(r"^([\w.\-]+)(=)[^&#;\s'\"]*"), _if_secret(1, (1, 2))),
-    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(-----END [A-Z ]*PRIVATE KEY-----|$)",
-                re.DOTALL), MASK),
+_URI_REDACTIONS = _URI_USERS + [
+    # a query or fragment parameter whose name looks secret, such as sig= or X-Amz-Signature=
+    (re.compile(r"([?&#;])([\w.\-]+)=(?:(?!,[a-z][a-z0-9+.\-]{0,31}://)[^&#;\s'\"])*"),
+     lambda m: "%s%s=%s" % (m.group(1), m.group(2), MASK) if is_secret_key(m.group(2))
+     else m.group(0)),
+]
+_PRIVATE_KEY = re.compile(
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(-----END [A-Z ]*PRIVATE KEY-----|$)", re.DOTALL)
+# Credentials that no key names.
+_BARE_REDACTIONS = [
     # an authorization value: a bearer token with a digit or punctuation, never a plain word,
     # and basic credentials, which are base64 of user:password
     (re.compile(r"(?i)\b(bearer)\s+(?=[A-Za-z]*[0-9._~+/=\-])[A-Za-z0-9._~+/=\-]{8,}"),
      r"\1 ***"),
     (re.compile(r"(?i)\b(basic)\s+([A-Za-z0-9+/]{4,}={0,2})(?![A-Za-z0-9+/=])"),
      lambda m: m.group(1) + " ***" if _is_basic_credential(m.group(2)) else m.group(0)),
-    # a secret option given as its own argument: --password VALUE
-    (re.compile(_KEY_START + r"(--?)([\w.\-]+)(\s+)(?!-)\S+"), _if_secret(2, (1, 2, 3))),
-    # key = value, key: value, key => value, 'key' = 'value', "key": "value"
-    (re.compile(_KEY_START + r"([\"']?)([\w.\-]+)([\"']?\s*(?:=>|[=:])\s*)"
-                r"(?:" + _QUOTED + r"|[^\s,;&}\])>]+)"), _if_secret(2, (1, 2, 3))),
     (re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16,}\b"), MASK),
 ]
+
+
+def _close_quote(text, quote):
+    """Where the quoted text that ``quote`` opens ends, or None when it is not closed. A quote
+    escaped by more backslashes than the opening one is inside the text."""
+    escapes = len(quote.group(1))
+    for found in re.compile(r"(?<!\\)(\\*)" + quote.group(2)).finditer(text, quote.end()):
+        count = len(found.group(1))
+        if count % 2 == 0 if escapes == 0 else count <= escapes:
+            return found.end()
+    return None
+
+
+def _close_bracket(text, at):
+    """Where the bracket that opens at ``at`` ends; the end of the text when it is not closed."""
+    depth = 0
+    while at < len(text):
+        quote = _QUOTE.match(text, at)
+        if quote:
+            at = _close_quote(text, quote) or len(text)
+            continue
+        depth += (text[at] in "[({") - (text[at] in "])}")
+        at += 1
+        if depth == 0:
+            return at
+    return at
+
+
+def _value_end(text, start, option=False, line=False):
+    """Where the value that starts at ``start`` ends. A quoted or bracketed value ends where it
+    closes. Any other ends at a blank, at the quote around the pair, or at a comma, semicolon,
+    ampersand or bracket that ends the item; one inside the value does not end it. In doubt more
+    is masked. A mask already there is the whole value, so that redacting again changes nothing.
+    ``option``: a command line argument, which only a blank ends. ``line``: an Authorization
+    header, which goes on to the end of the line."""
+    if _MASKED.match(text, start):
+        return start + len(MASK)
+    if _BRACKET.match(text, start):
+        return _close_bracket(text, _BRACKET.match(text, start).end() - 1)
+    at, closed = start, False
+    while at < len(text):
+        quote = _QUOTE.match(text, at)
+        if quote:
+            doubled = closed and text[at - 1] == quote.group(2)       # 'it''s'
+            if not doubled and _AFTER_CLOSE.match(text, quote.end()) and \
+                    (at > start or quote.end() == len(text)):
+                return at
+            end = _close_quote(text, quote)
+            if end is None and at == start:
+                return len(text)
+            closed = closed or (end is not None and (at == start or not line))
+            at = end or quote.end()
+            continue
+        char = text[at]
+        if closed and not (char.isalnum() or char in "_-+="):
+            return at
+        if char in "\r\n" or (char.isspace() and not line) or \
+                (char == "<" and _END_TAG.match(text, at)):
+            return at
+        if not (option or line) and (
+                (char in ",;&" and _NEXT_ITEM.match(text, at + 1)) or
+                (char in ")]}>" and _AFTER_CLOSE.match(text, at + 1))):
+            return at
+        at = _BACKSLASHES.match(text, at).end() if char == "\\" else at + 1
+    return at
+
+
+def _mask_secret_values(text):
+    """The text with the value of every secret key masked. It is searched for keys, not for
+    pairs, so that nothing in front of a secret key can hide it."""
+    out, copied, at = [], 0, 0
+    while True:
+        key = _KEY.search(text, at)
+        if key is None:
+            return "".join(out) + text[copied:]
+        at = key.end()
+        if not is_secret_key(key.group()):
+            continue
+        option = key.group().startswith("-")
+        between = _SEPARATOR.match(text, at)
+        if between is None and text[key.start() - 1:key.start()] == "<":
+            between = _ELEMENT.match(text, at)
+        if between is None and option:
+            between = _BLANKS.match(text, at)
+            if between and text.startswith("-", between.end()):
+                continue
+        if between is None and (option or "." in key.group() or _CALL_START.search(
+                text, max(0, key.start() - 80), key.start())):
+            between, option = _ARGUMENT.match(text, at), False
+        if between is None:
+            continue
+        if between.group().endswith("<value>") or between.re is _ELEMENT:
+            start, end = between.end(), text.find("<", between.end())
+            end = len(text) if end < 0 else end
+        else:
+            start = _VALUE_START.match(text, between.end()).end()
+            end = _value_end(text, start, option, key.group().lower().endswith("authorization"))
+        if end > start:
+            out += [text[copied:start], MASK]
+            copied = at = end
 
 
 def _is_basic_credential(token):
@@ -522,30 +634,35 @@ def _is_basic_credential(token):
 
 
 def _apply(text, redactions):
-    if text is None:
-        return None
-    # A lone surrogate, as non-UTF-8 arguments become, is not valid JSON text for strict readers.
-    text = str(text).encode("utf-8", "replace").decode("utf-8")
     for pattern, replacement in redactions:
         text = pattern.sub(replacement, text)
     return text
 
 
+def _valid_text(text):
+    # A lone surrogate, as non-UTF-8 arguments become, is not valid JSON text for strict readers.
+    return str(text).encode("utf-8", "replace").decode("utf-8")
+
+
 def redact(text):
-    """Free text with credentials removed: for messages, remedies, calls and warnings."""
-    return _apply(text, _TEXT_REDACTIONS)
+    """Free text with credentials removed: for messages, remedies and warnings."""
+    if text is None:
+        return None
+    text = _PRIVATE_KEY.sub(MASK, _apply(_valid_text(text), _URI_USERS))
+    return _apply(_mask_secret_values(text), _BARE_REDACTIONS)
 
 
 def redact_uri(text):
-    """A data value with URI credentials removed, and nothing else changed."""
-    return _apply(text, _URI_REDACTIONS)
+    """A data value, or a statement to run, with URI credentials removed and nothing else
+    changed."""
+    return None if text is None else _apply(_valid_text(text), _URI_REDACTIONS)
 
 
 def is_secret_key(key):
     """Whether a configuration key names a secret, such as fs.s3a.secret.key."""
-    if not (isinstance(key, str) and _KEY_CHARS.fullmatch(key)):
+    if not (isinstance(key, str) and _KEY.fullmatch(key)):
         return False
-    return key.lower() in _SHORT_SECRETS or _SECRET_WORDS.search(key) is not None
+    return _SHORT_SECRETS.search(key) is not None or _SECRET_WORDS.search(key) is not None
 
 
 def hudi_module():
@@ -616,13 +733,17 @@ def open_hudi_table(path, hudi_options=None):
     """A ``HudiTable`` for ``path``; storage errors become the fixed error codes."""
     hudi = hudi_module()
     options = dict(hudi_options or {})
-    # hudi-rs merges $HUDI_CONF_DIR/hudi-defaults.conf into the options it reports, which would
-    # then pass for stored table properties; open the table without it.
-    conf_dir = os.environ.pop("HUDI_CONF_DIR", None)
+    # hudi-rs merges hudi-defaults.conf from $HUDI_CONF_DIR, or from /etc/hudi/conf when that is
+    # unset, into the options it reports, which would then pass for stored table properties. The
+    # null device is no directory, so no such file is found under it.
+    conf_dir = os.environ.get("HUDI_CONF_DIR")
+    os.environ["HUDI_CONF_DIR"] = os.devnull
     try:
         table = hudi_call("opening the table", hudi.HudiTable, table_path(path), options)
     finally:
-        if conf_dir is not None:
+        if conf_dir is None:
+            del os.environ["HUDI_CONF_DIR"]
+        else:
             os.environ["HUDI_CONF_DIR"] = conf_dir
     _PASSED_OPTIONS[id(table)] = (table, set(options))
     return table
@@ -669,7 +790,7 @@ def readable_table_versions():
 def table_options(table):
     """The table's stored properties: ``hudi_options()`` without what hudi-rs adds, which are
     the base path (it can carry credentials) and the options the table was opened with.
-    ``open_hudi_table`` keeps ``$HUDI_CONF_DIR/hudi-defaults.conf`` out of them."""
+    ``open_hudi_table`` keeps the host's ``hudi-defaults.conf`` out of them."""
     options = dict(hudi_call("reading the table properties", table.hudi_options))
     options.pop("hoodie.base.path", None)
     _, passed = _PASSED_OPTIONS.get(id(table), (None, set()))

@@ -412,6 +412,9 @@ class CatalogToolsTest(unittest.TestCase):
         self.catalog.fail = True
         out, _ = call("catalog_lookup", "--table", "db.t", "--catalog", "hms")
         self.assertEqual(out["rows"][0][1], "unreachable")
+        self.catalog.ping = mock.Mock(side_effect=cc.unreachable("it", OSError("password=S3")))
+        out, _ = call("catalog_lookup", "--table", "db.t", "--catalog", "hms")
+        self.assertEqual(out["rows"][0][-1], "Could not read it: OSError: password=***")
 
     def test_sync_validate_compares_each_fact(self):
         import sync_validate
@@ -457,6 +460,45 @@ class CatalogToolsTest(unittest.TestCase):
             out, _ = call("sync_validate", "--path", "s3://b/t", "--table", "db.t")
             self.assertEqual(out["error"]["code"], "CATALOG_NOT_REACHABLE")
 
+    def test_a_failed_partition_read_keeps_the_other_checks(self):
+        import sync_validate
+        self.catalog.partitions = mock.Mock(
+            side_effect=cc.unreachable("the fake metastore (listing partitions)", OSError("slow")))
+        for which in ("all", "hms"):
+            with self.subTest(catalog=which), \
+                    mock.patch.object(sync_validate, "Storage", FakeStorage):
+                out, code = call("sync_validate", "--path", "s3://b/t", "--table", "db.t",
+                                 "--catalog", which)
+                self.assertEqual(code, 0, out)
+                got = {r[3]: (r[4], r[5], r[6], r[7]) for r in out["rows"]}
+                self.assertEqual(got["columns"][0], "MATCH")
+                self.assertEqual(got["last_synced_commit"][:3], ("MISMATCH", "002", "003"))
+                self.assertEqual(got["partitions"], (
+                    "UNCHECKED", None, None,
+                    "Could not read the fake metastore (listing partitions): OSError: slow"))
+        out, _ = call("catalog_lookup", "--table", "db.t", "--catalog", "hms")
+        self.assertEqual([(r[1], r[3], r[11]) for r in out["rows"]], [("registered", "t", None)])
+        self.assertIn("listing partitions", out["warnings"][0])
+
+    def test_a_catalog_that_refuses_the_lookup_has_not_answered(self):
+        import sync_validate
+        denied = FakeCatalog({})
+        denied.get_table = mock.Mock(side_effect=cc.unreachable("Glue", OSError("denied")))
+        argv = ("--path", "s3://b/t", "--table", "db.t")
+        with mock.patch.object(sync_validate, "Storage", FakeStorage), \
+                mock.patch.object(cc, "configured") as configured:
+            configured.return_value = [("glue", denied, "configured")]
+            out, _ = call("sync_validate", *argv)
+            self.assertEqual(out["error"]["code"], "CATALOG_NOT_REACHABLE")
+            self.assertIn("glue not checked: Could not read Glue: OSError: denied",
+                          out["error"]["message"])
+            configured.return_value.append(("hms", FakeCatalog({}), "configured"))
+            out, _ = call("sync_validate", *argv)
+            self.assertEqual(out["error"]["code"], "TABLE_NOT_FOUND")
+            self.assertIn("the fake metastore has no registration of this table.",
+                          out["error"]["message"])
+            self.assertIn("glue not checked", out["error"]["message"])
+
     def test_table_detect_through_a_catalog(self):
         self.assertEqual(error_code("table_detect", "--catalog", "hms", "--table", "db.none"),
                          "TABLE_NOT_FOUND")
@@ -500,6 +542,31 @@ class CatalogFactsTest(unittest.TestCase):
         self.catalog._tables = {"db.m_ro": registration("m_ro", "s3://b/m", [])}
         args = table_detect.parser().parse_args(["--catalog", "hms", "--table", "db.m"])
         self.assertEqual(table_detect.resolve(args), ("s3://b/m", "hms:db.m_ro"))
+
+
+class IcebergCheckTest(unittest.TestCase):
+
+    def test_a_check_that_could_not_run_is_not_an_absent_table(self):
+        table_detect = importlib.import_module("table_detect")
+        missing = cc.lt.ToolError("TABLE_NOT_FOUND", "m", "r")
+        for present, code in ((None, "TABLE_NOT_READABLE"), (False, "TABLE_NOT_FOUND")):
+            with self.subTest(present=present), \
+                    mock.patch.object(cc.lt, "open_hudi_properties", side_effect=missing), \
+                    mock.patch.object(table_detect, "iceberg_metadata_present",
+                                      return_value=present):
+                self.assertEqual(error_code("table_detect", "--path", "s3a://b/t"), code)
+
+    @unittest.skipUnless(importlib.util.find_spec("pyarrow"), "needs pyarrow")
+    def test_hadoop_s3_schemes_are_read_as_s3(self):
+        from pyarrow import fs
+        table_detect = importlib.import_module("table_detect")
+        found = fs.FileInfo("b/t/metadata/v1.metadata.json", fs.FileType.File)
+        for path in ("s3a://b/t", "s3n://b/t", "S3A://b/t", "s3://b/t"):
+            with self.subTest(path=path), mock.patch.object(fs, "FileSystem") as filesystem:
+                filesystem.from_uri.return_value = (mock.Mock(), "b/t")
+                filesystem.from_uri.return_value[0].get_file_info.return_value = [found]
+                self.assertIs(table_detect.iceberg_metadata_present(path), True)
+                filesystem.from_uri.assert_called_once_with("s3://b/t")
 
 
 class CatalogClientTest(unittest.TestCase):
