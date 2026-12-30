@@ -60,6 +60,8 @@ import org.apache.flink.util.MutableObjectIterator;
 import org.apache.flink.util.function.ThrowingRunnable;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
 
@@ -166,14 +168,16 @@ class TestClusteringOperator {
     }
   }
 
-  @Test
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
   @SuppressWarnings("unchecked")
-  void testAsyncFailureProducesFailedCommitEvent() throws Exception {
+  void testAsyncFailureProducesFailedCommitEvent(boolean deletionVectors) throws Exception {
     Configuration conf = TestConfigurations.getDefaultConf(tempDir.getAbsolutePath());
     conf.set(FlinkOptions.OPERATION, WriteOperationType.INSERT.value());
     conf.set(FlinkOptions.CLUSTERING_ASYNC_ENABLED, true);
     HoodieFlinkWriteClient writeClient = mock(HoodieFlinkWriteClient.class);
     HoodieFlinkTable table = mockNativeTable();
+    table.getMetaClient().getTableConfig().setValue(HoodieTableConfig.DELETION_VECTORS_ENABLE, String.valueOf(deletionVectors));
     HoodieWriteConfig writeConfig = mock(HoodieWriteConfig.class);
     when(writeClient.getHoodieTable()).thenReturn(table);
 
@@ -183,7 +187,10 @@ class TestClusteringOperator {
              mockConstruction(NonThrownExecutor.class, (executor, context) ->
                  doAnswer(invocation -> {
                    NonThrownExecutor.ExceptionHook hook = invocation.getArgument(1);
-                   hook.apply("expected failure", new RuntimeException("test"));
+                   Throwable failure = deletionVectors
+                       ? assertThrows(HoodieNotSupportedException.class, () -> invocation.<ThrowingRunnable<Throwable>>getArgument(0).run())
+                       : new RuntimeException("test");
+                   hook.apply("expected failure", failure);
                    return null;
                  }).when(executor).execute(
                      any(ThrowingRunnable.class),

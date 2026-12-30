@@ -21,6 +21,7 @@ package org.apache.hudi.sink.clustering;
 import org.apache.hudi.async.HoodieAsyncTableService;
 import org.apache.hudi.avro.model.HoodieClusteringPlan;
 import org.apache.hudi.client.HoodieFlinkWriteClient;
+import org.apache.hudi.common.engine.EngineType;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
@@ -36,6 +37,7 @@ import org.apache.hudi.configuration.OptionsResolver;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.sink.compact.HoodieFlinkCompactor;
 import org.apache.hudi.table.HoodieFlinkTable;
+import org.apache.hudi.table.action.TableServiceDeletionVectors;
 import org.apache.hudi.util.ClusteringUtil;
 import org.apache.hudi.util.CompactionUtil;
 import org.apache.hudi.util.FlinkWriteClients;
@@ -212,6 +214,8 @@ public class HoodieFlinkClusteringJob {
 
       // create metaClient
       this.metaClient = StreamerUtil.createMetaClient(conf);
+      // a plan of another engine would become inflight before the job fails to read the base files
+      TableServiceDeletionVectors.checkSchedulable(metaClient, EngineType.FLINK, "Clustering");
 
       // set table name
       conf.set(FlinkOptions.TABLE_NAME, metaClient.getTableConfig().getTableName());

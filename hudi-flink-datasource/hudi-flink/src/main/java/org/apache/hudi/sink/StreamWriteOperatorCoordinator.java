@@ -238,6 +238,8 @@ public class StreamWriteOperatorCoordinator
     try {
       // init table, create if not exists.
       this.metaClient = initTableIfNotExists(this.conf);
+      // a job checks it before its submission, but the table can enable deletion vectors before the job starts again
+      StreamerUtil.checkWriteSupported(this.metaClient.getTableConfig(), this.metaClient.getBasePath().toString());
       // the write client must create after the table creation
       this.writeClient = FlinkWriteClients.createWriteClient(conf);
       this.writeClient.tryUpgrade(instant, this.metaClient);

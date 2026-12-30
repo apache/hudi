@@ -93,7 +93,7 @@ public final class TableServiceDeletionVectors {
   /**
    * Refuses to schedule a compaction or clustering on a table whose deletes may live only in deletion vectors on an
    * engine whose table service does not apply them, before the plan is saved to the timeline. Called by the table of
-   * the engine that schedules.
+   * the engine that schedules, and by a job that runs the plans of other engines before it takes one.
    *
    * @throws HoodieNotSupportedException if the table keeps its deletes only in deletion vectors and the engine is not
    *                                     Spark

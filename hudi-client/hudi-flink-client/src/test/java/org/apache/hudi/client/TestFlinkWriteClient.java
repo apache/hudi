@@ -24,6 +24,7 @@ import org.apache.hudi.common.config.HoodieMetadataConfig;
 import org.apache.hudi.common.engine.EngineType;
 import org.apache.hudi.common.model.HoodieFailedWritesCleaningPolicy;
 import org.apache.hudi.common.model.HoodieKey;
+import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.model.MetaFieldsMode;
 import org.apache.hudi.common.model.TableServiceType;
 import org.apache.hudi.common.model.WriteOperationType;
@@ -36,6 +37,7 @@ import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieNotSupportedException;
 import org.apache.hudi.index.HoodieIndex;
+import org.apache.hudi.table.HoodieFlinkTable;
 import org.apache.hudi.table.HoodieTable;
 import org.apache.hudi.testutils.HoodieFlinkClientTestHarness;
 
@@ -93,6 +95,32 @@ public class TestFlinkWriteClient extends HoodieFlinkClientTestHarness {
     HoodieException exception = assertThrows(HoodieException.class,
         () -> writeClient.preTxn(WriteOperationType.UPSERT, metaClient));
     assertTrue(exception.getMessage().contains(HoodieTableConfig.META_FIELDS_MODE.key()));
+  }
+
+  /**
+   * Flink applies no deletion vectors in compaction and clustering, so neither puts a plan on the timeline.
+   */
+  @ParameterizedTest
+  @EnumSource(value = TableServiceType.class, names = {"COMPACT", "CLUSTER"})
+  void testRefusesToScheduleTableServiceOnTableWithDeletionVectors(TableServiceType tableService) throws IOException {
+    initMetaClient(HoodieTableType.MERGE_ON_READ);
+    metaClient.getTableConfig().setValue(HoodieTableConfig.DELETION_VECTORS_ENABLE, "true");
+    HoodieFlinkTable<?> table = HoodieFlinkTable.create(HoodieWriteConfig.newBuilder()
+        .withPath(metaClient.getBasePath())
+        .withEngineType(EngineType.FLINK)
+        .withEmbeddedTimelineServerEnabled(false)
+        .build(), context, metaClient);
+
+    HoodieNotSupportedException exception = assertThrows(HoodieNotSupportedException.class, () -> {
+      if (tableService == TableServiceType.COMPACT) {
+        table.scheduleCompaction(context, "001", Option.empty());
+      } else {
+        table.scheduleClustering(context, "001", Option.empty());
+      }
+    });
+
+    assertTrue(exception.getMessage().contains("on FLINK is not supported when " + HoodieTableConfig.DELETION_VECTORS_ENABLE.key()), exception.getMessage());
+    assertTrue(metaClient.reloadActiveTimeline().empty());
   }
 
   /**
