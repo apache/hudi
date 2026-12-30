@@ -19,6 +19,9 @@
 
 package org.apache.hudi.metadata.index.record;
 
+import org.apache.hudi.common.DeletionVectorRef;
+import org.apache.hudi.common.DeletionVectorSupport;
+import org.apache.hudi.common.ResolvedDeletionVectors;
 import org.apache.hudi.common.config.HoodieConfig;
 import org.apache.hudi.common.config.HoodieMetadataConfig;
 import org.apache.hudi.common.data.HoodieData;
@@ -52,6 +55,7 @@ import org.apache.hudi.common.util.CollectionUtils;
 import org.apache.hudi.common.util.HoodieStorageUtils;
 import org.apache.hudi.common.util.Lazy;
 import org.apache.hudi.common.util.Option;
+import org.apache.hudi.common.util.StringUtils;
 import org.apache.hudi.common.util.ValidationUtils;
 import org.apache.hudi.common.util.VisibleForTesting;
 import org.apache.hudi.common.util.collection.ClosableIterator;
@@ -62,6 +66,7 @@ import org.apache.hudi.core.io.storage.HoodieAvroFileReader;
 import org.apache.hudi.core.io.storage.HoodieIOFactory;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieIOException;
+import org.apache.hudi.exception.HoodieNotSupportedException;
 import org.apache.hudi.metadata.BaseFileRecordParsingUtils;
 import org.apache.hudi.metadata.HoodieMetadataPayload;
 import org.apache.hudi.metadata.HoodieRecordIndexEntrySizeEstimator;
@@ -76,6 +81,7 @@ import org.apache.hudi.metadata.model.FileSliceAndPartition;
 import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StorageConfiguration;
 import org.apache.hudi.storage.StoragePath;
+import org.apache.hudi.table.action.TableServiceDeletionVectors;
 
 import lombok.extern.slf4j.Slf4j;
 
@@ -426,8 +432,14 @@ public abstract class BaseRecordIndexer extends BaseIndexer {
         || commitMetadata.getOperationType() == WriteOperationType.LOG_COMPACT) {
       return engineContext.emptyHoodieData();
     }
+    Map<Boolean, List<HoodieWriteStat>> statsByHavingPath = allWriteStats.stream()
+        .collect(Collectors.partitioningBy(writeStat -> !StringUtils.isNullOrEmpty(writeStat.getPath())));
+    List<HoodieWriteStat> deletionVectorStats = statsByHavingPath.get(false).stream()
+        .filter(writeStat -> writeStat.getNumDeletes() > 0).collect(Collectors.toList());
+    HoodieData<HoodieRecord> deletionVectorDeletes = getDeletesOfDeletionVectors(engineContext, deletionVectorStats, metadataConfig, dataTableMetaClient);
+    List<HoodieWriteStat> fileStats = statsByHavingPath.get(true);
     // RLI cannot support logs having inserts with current offering. So, lets validate that.
-    if (allWriteStats.stream().anyMatch(writeStat -> {
+    if (fileStats.stream().anyMatch(writeStat -> {
       String fileName = FSUtils.getFileName(writeStat.getPath(), writeStat.getPartitionPath());
       return FSUtils.isLogFile(fileName) && writeStat.getNumInserts() > 0;
     })) {
@@ -437,7 +449,7 @@ public abstract class BaseRecordIndexer extends BaseIndexer {
     try {
       // a file group is identified by its partition and file id, the file id alone is only unique within a partition for files
       // written outside Hudi
-      Map<HoodieFileGroupId, List<HoodieWriteStat>> writeStatsByFileGroupId = allWriteStats.stream()
+      Map<HoodieFileGroupId, List<HoodieWriteStat>> writeStatsByFileGroupId = fileStats.stream()
           .collect(Collectors.groupingBy(writeStat -> new HoodieFileGroupId(writeStat.getPartitionPath(), writeStat.getFileId())));
       int parallelism = Math.max(Math.min(writeStatsByFileGroupId.size(), metadataConfig.getRecordIndexMaxParallelism()), 1);
       String basePath = dataTableMetaClient.getBasePath().toString();
@@ -519,16 +531,45 @@ public abstract class BaseRecordIndexer extends BaseIndexer {
         if (writeStat.getNumInserts() == 0 && writeStat.getNumDeletes() == 0) {
           return 0;
         }
-        return writeStat.getTotalWriteBytes();
+        // a deletion vector is far smaller than the index entries of the rows it deletes
+        return StringUtils.isNullOrEmpty(writeStat.getPath())
+            ? writeStat.getNumDeletes() * RECORD_INDEX_AVERAGE_RECORD_SIZE : writeStat.getTotalWriteBytes();
       }).sum();
       // approximate task partition size of 100MB
       // (TODO: make this configurable)
       long targetPartitionSize = 100 * 1024 * 1024;
       parallelism = (int) Math.max(1, (totalWriteBytesForRLI + targetPartitionSize - 1) / targetPartitionSize);
-      return HoodieTableMetadataUtil.reduceByKeys(recordIndexRecords, parallelism, metadataConfig.isRecordLevelIndexEnabled());
+      return HoodieTableMetadataUtil.reduceByKeys(recordIndexRecords.union(deletionVectorDeletes), parallelism, metadataConfig.isRecordLevelIndexEnabled());
     } catch (Exception e) {
       throw new HoodieException("Failed to generate RLI records for metadata table", e);
     }
+  }
+
+  /**
+   * Returns the index deletes of the rows that a commit deleted with deletion vectors, whose write stats have no path.
+   * The record keys are read from the base files, since only the write statuses hold them and they do not reach the driver.
+   */
+  private static HoodieData<HoodieRecord> getDeletesOfDeletionVectors(HoodieEngineContext engineContext, List<HoodieWriteStat> writeStats,
+                                                                      HoodieMetadataConfig metadataConfig, HoodieTableMetaClient metaClient) {
+    if (writeStats.isEmpty()) {
+      return engineContext.emptyHoodieData();
+    }
+    writeStats.forEach(writeStat -> {
+      if (!(writeStat instanceof HoodieDeltaWriteStat) || ((HoodieDeltaWriteStat) writeStat).getDeletionVectors().isEmpty()) {
+        // Commit metadata read from the timeline has no deletion vectors
+        throw new HoodieNotSupportedException("Cannot update the record index with the " + writeStat.getNumDeletes() + " deletes of file group "
+            + writeStat.getFileId() + " of table " + metaClient.getBasePath() + ", as the write stat has neither a file nor a deletion vector. "
+            + "Create the record index again while no other write runs, after dropping it if it exists.");
+      }
+    });
+    DeletionVectorSupport support = metaClient.getTableFormat().getDeletionVectorSupport().orElseThrow(() -> new HoodieNotSupportedException(
+        "The table format of " + metaClient.getBasePath() + " does not support deletion vectors"));
+    StorageConfiguration<?> storageConfiguration = metaClient.getStorageConf();
+    StoragePath basePath = metaClient.getBasePath();
+    boolean isPartitionedRLI = metadataConfig.isRecordLevelIndexEnabled();
+    int parallelism = Math.max(Math.min(writeStats.size(), metadataConfig.getRecordIndexMaxParallelism()), 1);
+    return engineContext.parallelize(writeStats, parallelism).flatMap(writeStat -> BaseFileRecordParsingUtils.generateRLIMetadataHoodieRecordsForDeletionVectors(
+        (HoodieDeltaWriteStat) writeStat, support, HoodieStorageUtils.getStorage(basePath, storageConfiguration), isPartitionedRLI));
   }
 
   private HoodieData<HoodieRecord> getRecordIndexAdditionalUpserts(
@@ -634,15 +675,44 @@ public abstract class BaseRecordIndexer extends BaseIndexer {
         .keySet().stream()
         .flatMap(partition -> fsView.get().getLatestBaseFiles(partition).map(f -> Pair.of(partition, f)))
         .collect(Collectors.toList());
-    return HoodieTableMetadataUtil.readRecordKeysFromBaseFiles(
+    Map<String, List<HoodieBaseFile>> baseFilesByPartition = partitionBaseFilePairs.stream()
+        .collect(Collectors.groupingBy(Pair::getLeft, Collectors.mapping(Pair::getRight, Collectors.toList())));
+    Option<ResolvedDeletionVectors> deletionVectors = TableServiceDeletionVectors.resolve(dataTableMetaClient, baseFilesByPartition);
+    Map<Boolean, List<Pair<String, HoodieBaseFile>>> pairsByHasDeletionVector = partitionBaseFilePairs.stream().collect(Collectors.partitioningBy(
+        pair -> deletionVectors.isPresent() && deletionVectors.get().getRef(pair.getRight().getPath()).isPresent()));
+    return readReplacedRecordKeys(pairsByHasDeletionVector.get(true), deletionVectors).union(HoodieTableMetadataUtil.readRecordKeysFromBaseFiles(
         engineContext,
         dataTableWriteConfig,
-        partitionBaseFilePairs,
+        pairsByHasDeletionVector.get(false),
         true,
         dataTableWriteConfig.getMetadataConfig().getRecordIndexMaxParallelism(),
         dataTableMetaClient.getBasePath(),
         dataTableMetaClient.getStorageConf(),
         this.getClass().getSimpleName(),
-        dataTableWriteConfig.isRecordLevelIndexEnabled());
+        dataTableWriteConfig.isRecordLevelIndexEnabled()));
+  }
+
+  /**
+   * Returns the index deletes of the rows left in the given replaced base files, which all have a deletion vector. A
+   * file without rows left is not read, since the table format can have removed it.
+   */
+  private HoodieData<HoodieRecord> readReplacedRecordKeys(List<Pair<String, HoodieBaseFile>> replacedBaseFiles, Option<ResolvedDeletionVectors> deletionVectors) {
+    List<Pair<HoodieBaseFile, Pair<String, DeletionVectorRef>>> files = replacedBaseFiles.stream()
+        .map(pair -> Pair.of(pair.getRight(), Pair.of(pair.getLeft(), deletionVectors.get().getRef(pair.getRight().getPath()).get())))
+        .filter(file -> !file.getRight().getRight().deletesAllRows())
+        .collect(Collectors.toList());
+    if (files.isEmpty()) {
+      return engineContext.emptyHoodieData();
+    }
+    engineContext.setJobStatus(this.getClass().getSimpleName(), "Record Index: reading record keys from " + files.size() + " replaced base files with deletion vectors");
+    DeletionVectorSupport support = dataTableMetaClient.getTableFormat().getDeletionVectorSupport().get();
+    StorageConfiguration<?> storageConfiguration = dataTableMetaClient.getStorageConf();
+    boolean isPartitionedRLI = dataTableWriteConfig.isRecordLevelIndexEnabled();
+    int parallelism = Math.min(files.size(), dataTableWriteConfig.getMetadataConfig().getRecordIndexMaxParallelism());
+    return engineContext.parallelize(files, parallelism).flatMap(file -> {
+      StoragePath dataFilePath = file.getLeft().getStoragePath();
+      return BaseFileRecordParsingUtils.generateRLIMetadataHoodieRecordsForReplacedBaseFile(file.getRight().getLeft(), dataFilePath,
+          file.getRight().getRight(), support, HoodieStorageUtils.getStorage(dataFilePath, storageConfiguration), isPartitionedRLI);
+    });
   }
 }

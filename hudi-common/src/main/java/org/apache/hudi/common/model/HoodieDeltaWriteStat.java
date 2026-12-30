@@ -18,6 +18,7 @@
 
 package org.apache.hudi.common.model;
 
+import org.apache.hudi.common.DeletionVectorRef;
 import org.apache.hudi.common.DeletionVectorWriteResult;
 
 import com.fasterxml.jackson.annotation.JsonIgnore;
@@ -44,7 +45,7 @@ public class HoodieDeltaWriteStat extends HoodieWriteStat {
   private List<String> logFiles = new ArrayList<>();
   /**
    * The deletion vectors the write produced, for the commit of the table format. Not stored in the timeline, as the
-   * table format is the only record of where a deletion vector is, and left out by {@link #copy}, as are the two fields below.
+   * table format is the only record of where a deletion vector is, and left out by {@link #copy}, as are the three fields below.
    */
   @JsonIgnore
   @AvroIgnore
@@ -59,6 +60,13 @@ public class HoodieDeltaWriteStat extends HoodieWriteStat {
   @JsonIgnore
   @AvroIgnore
   private String deletionVectorStateId;
+  /**
+   * The deletion vector that the one in {@link #deletionVectors} replaces, null if the base file had none. The rows only
+   * the new one deletes are the deletes of the write. Not stored in the timeline either.
+   */
+  @JsonIgnore
+  @AvroIgnore
+  private DeletionVectorRef previousDeletionVector;
 
   public void addLogFiles(String logFile) {
     logFiles.add(logFile);

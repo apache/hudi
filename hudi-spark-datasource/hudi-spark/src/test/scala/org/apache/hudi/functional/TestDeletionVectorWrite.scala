@@ -29,6 +29,8 @@ import org.apache.hudi.common.testutils.HoodieTestUtils
 import org.apache.hudi.common.util.{Option => HOption}
 import org.apache.hudi.config.{HoodieCompactionConfig, HoodieIndexConfig, HoodieWriteConfig}
 import org.apache.hudi.exception.HoodieException
+import org.apache.hudi.metadata.HoodieTableMetadata
+import org.apache.hudi.metadata.index.record.BaseRecordIndexer
 import org.apache.hudi.storage.StoragePath
 import org.apache.hudi.table.action.DeletionVectorCommits
 import org.apache.hudi.tableformat.DeletionVectorTestTableFormat
@@ -42,6 +44,8 @@ import org.junit.jupiter.api.Assertions.{assertEquals, assertFalse, assertTrue}
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.{CsvSource, ValueSource}
 
+import java.util.UUID
+
 import scala.collection.JavaConverters._
 
 /**
@@ -53,6 +57,11 @@ class TestDeletionVectorWrite extends SparkClientFunctionalTestHarness with Dele
   private val modeOptions = Map(
     HoodieWriteConfig.RECORD_MERGE_MODE.key -> "COMMIT_TIME_ORDERING",
     HoodieWriteConfig.WRITE_UPDATES_AS_DELETES_AND_INSERTS.key -> "true")
+
+  private val secondaryIndexOptions = Map(
+    HoodieMetadataConfig.GLOBAL_RECORD_LEVEL_INDEX_ENABLE_PROP.key -> "true",
+    HoodieMetadataConfig.SECONDARY_INDEX_ENABLE_PROP.key -> "true",
+    HoodieMetadataConfig.SECONDARY_INDEX_COLUMN.key -> "name")
 
   override def conf: SparkConf = conf(getSparkSqlConf)
 
@@ -226,16 +235,130 @@ class TestDeletionVectorWrite extends SparkClientFunctionalTestHarness with Dele
     }
   }
 
+  /**
+   * After each write the record index holds exactly the live rows, at the file groups they are in. A key that an update
+   * moved to another file group stays when the deletion vector of its old file group, which still holds it, is replaced.
+   */
+  @ParameterizedTest
+  @CsvSource(Array("false,false", "false,true", "true,false", "true,true"))
+  def testRecordIndex(partitioned: Boolean, streaming: Boolean): Unit = {
+    val options = modeOptions ++ Map(
+      HoodieMetadataConfig.GLOBAL_RECORD_LEVEL_INDEX_ENABLE_PROP.key -> (!partitioned).toString,
+      HoodieMetadataConfig.RECORD_LEVEL_INDEX_ENABLE_PROP.key -> partitioned.toString,
+      HoodieMetadataConfig.STREAMING_WRITE_ENABLED.key -> streaming.toString,
+      HoodieIndexConfig.INDEX_TYPE.key -> (if (partitioned) "SIMPLE" else "GLOBAL_RECORD_LEVEL_INDEX"),
+      HoodieIndexConfig.RECORD_INDEX_UPDATE_PARTITION_PATH_ENABLE.key -> "true")
+    createTable(options)
+    assertRecordIndex(rows(0 until 20))
+
+    write("MERGE_ON_READ", Seq(("1", "updated", 1L, "a")), "upsert", options)
+    val updated = rows(0 until 20).filterNot(_._1 == "1") :+ (("1", "updated", 1L, "a"))
+    assertRecordIndex(updated)
+
+    val delete = write("MERGE_ON_READ", Seq(("2", "", 0L, "a"), ("12", "", 0L, "b")), "delete", options)
+    val remaining = updated.filterNot(row => Set("2", "12").contains(row._1))
+    assertRecordIndex(remaining)
+
+    val client = writeClient(options)
+    try {
+      assertTrue(client.rollback(delete.requestedTime))
+    } finally {
+      client.close()
+    }
+    registerCommits()
+    assertRecordIndex(updated)
+
+    write("MERGE_ON_READ", Seq(("2", "", 0L, "a"), ("12", "", 0L, "b"), ("1", "", 0L, "a")), "delete", options)
+    // Key 2 is new again. With the global index key 3 moves to the other partition
+    val upserts = Seq(("2", "again", 2L, "a"), ("3", "moved", 3L, if (partitioned) "a" else "b"))
+    write("MERGE_ON_READ", upserts, "upsert", options)
+    val current = remaining.filterNot(row => Set("1", "3").contains(row._1)) ++ upserts
+    assertRecordIndex(current)
+    assertEquals(Seq(), logFiles())
+
+    // The rows have other positions in the compacted base file, which has no deletion vector to replace
+    compact(options)
+    assertRecordIndex(current)
+    write("MERGE_ON_READ", Seq(("5", "", 0L, "a")), "delete", options)
+    assertRecordIndex(current.filterNot(_._1 == "5"))
+  }
+
+  /**
+   * A row that a deletion vector deletes is still in its base file. Deleting it again, or dropping its partition, leaves
+   * the entry of its key alone, which is the one of the partition the key is in by now.
+   */
+  @ParameterizedTest
+  @CsvSource(Array("false,delete_partition", "true,delete_partition", "false,insert_overwrite"))
+  def testRecordIndexKeepsKeysOfOtherPartitions(streaming: Boolean, replaceOperation: String): Unit = {
+    // Unlike the record index, the simple index still locates the deleted row
+    val options = modeOptions ++ Map(
+      HoodieMetadataConfig.GLOBAL_RECORD_LEVEL_INDEX_ENABLE_PROP.key -> "true",
+      HoodieMetadataConfig.STREAMING_WRITE_ENABLED.key -> streaming.toString,
+      HoodieIndexConfig.INDEX_TYPE.key -> "SIMPLE")
+    createTable(options)
+    val moved = ("3", "moved", 3L, "b")
+    write("MERGE_ON_READ", Seq(("3", "", 0L, "a")), "delete", options)
+    write("MERGE_ON_READ", Seq(moved), "upsert", options)
+    val current = rows(0 until 20).filterNot(_._1 == "3") :+ moved
+    assertRecordIndex(current)
+
+    write("MERGE_ON_READ", Seq(("3", "", 0L, "a")), "delete", options)
+    assertRecordIndex(current)
+
+    val overwrite = Seq(("30", "new", 4L, "a"))
+    if (replaceOperation == "insert_overwrite") {
+      write("MERGE_ON_READ", overwrite, replaceOperation, options)
+    } else {
+      write("MERGE_ON_READ", overwrite, replaceOperation, options + ("hoodie.datasource.write.partitions.to.delete" -> "a"))
+    }
+    assertRecordIndex(current.filter(_._4 == "b") ++ (if (replaceOperation == "insert_overwrite") overwrite else Seq()))
+  }
+
+  /** The table format can have removed a base file that has no rows left, so replacing its file group does not read it. */
+  @Test
+  def testRecordIndexOfReplacedFileWithoutRows(): Unit = {
+    val options = modeOptions + (HoodieMetadataConfig.GLOBAL_RECORD_LEVEL_INDEX_ENABLE_PROP.key -> "true")
+    createTable(options)
+    val file = baseFile("a")
+    val delete = write("MERGE_ON_READ", rows(0 until 10).map(row => (row._1, "", 0L, "a")), "delete", options)
+    DeletionVectorTestTableFormat.delete(file.getFileName, delete, null)
+    newMetaClient().getStorage.deleteFile(new StoragePath(file.getPath))
+
+    write("MERGE_ON_READ", rows(0 until 1), "delete_partition", options + ("hoodie.datasource.write.partitions.to.delete" -> "a"))
+    assertRecordIndex(rows(10 until 20))
+  }
+
+  /**
+   * Neither the commit metadata in the timeline nor a write stat that lost its deletion vector has positions to find the
+   * deleted keys with.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = Array(true, false))
+  def testRecordIndexUpdateWithoutDeletionVectors(fromTimeline: Boolean): Unit = {
+    createTable()
+    val delete = write("MERGE_ON_READ", Seq(("2", "", 0L, "a")), "delete", modeOptions)
+    val metadata = registerCommits().readCommitMetadata(delete)
+    if (!fromTimeline) {
+      val stat = new HoodieDeltaWriteStat()
+      stat.setFileId("file")
+      stat.setNumDeletes(1)
+      metadata.getPartitionToWriteStats.clear()
+      metadata.addWriteStat("a", stat)
+    }
+    assertRefused(() => BaseRecordIndexer.convertMetadataToRecordIndexRecords(context(), metadata, HoodieMetadataConfig.newBuilder().build(),
+      newMetaClient(), 0, delete.requestedTime), "neither a file nor a deletion vector")
+  }
+
   /** Without the write mode, or with an index that would miss the deletes, a write fails and commits nothing. */
   @ParameterizedTest
   @CsvSource(Array("upsert,false,false", "delete,false,false", "insert,false,false", "upsert,true,true", "delete,true,true"))
-  def testRefusedWrites(operation: String, mode: Boolean, recordIndex: Boolean): Unit = {
+  def testRefusedWrites(operation: String, mode: Boolean, secondaryIndex: Boolean): Unit = {
     createTable()
     val options = modeOptions ++ Map(HoodieWriteConfig.WRITE_UPDATES_AS_DELETES_AND_INSERTS.key -> mode.toString) ++
-      (if (recordIndex) Map(HoodieMetadataConfig.GLOBAL_RECORD_LEVEL_INDEX_ENABLE_PROP.key -> "true") else Map.empty)
+      (if (secondaryIndex) secondaryIndexOptions else Map.empty)
     val before = registerCommits().countInstants()
     assertRefused(() => write("MERGE_ON_READ", Seq(("1", "updated", 1L, "a")), operation, options),
-      if (recordIndex) "record level or secondary index" else HoodieWriteConfig.WRITE_UPDATES_AS_DELETES_AND_INSERTS.key)
+      if (secondaryIndex) "secondary index" else HoodieWriteConfig.WRITE_UPDATES_AS_DELETES_AND_INSERTS.key)
     assertEquals(before, registerCommits().countInstants())
     // The refused write did not build its index, so the next write without it goes through
     assertFalse(newMetaClient().getTableConfig.getMetadataPartitions.contains("record_index"))
@@ -244,7 +367,7 @@ class TestDeletionVectorWrite extends SparkClientFunctionalTestHarness with Dele
 
   /** An index of the table counts also when the write does not enable it, while inserts delete nothing from an index. */
   @ParameterizedTest
-  @CsvSource(Array("record_index,false", "secondary_index_name,false", "secondary_index_name,true", "column_stats,false"))
+  @CsvSource(Array("secondary_index_name,false", "secondary_index_name,true", "column_stats,false", "record_index,false"))
   def testIndexesOfTheTable(partition: String, inflight: Boolean): Unit = {
     createTable()
     val metaClient = newMetaClient()
@@ -253,7 +376,7 @@ class TestDeletionVectorWrite extends SparkClientFunctionalTestHarness with Dele
     val config = HoodieWriteConfig.newBuilder().withPath(basePath).withProps(modeOptions.asJava).build()
     DeletionVectorCommits.checkWriteSupported(config, metaClient, WriteOperationType.INSERT)
     val delete = () => DeletionVectorCommits.checkWriteSupported(config, metaClient, WriteOperationType.DELETE)
-    if (partition == "column_stats") {
+    if (!partition.startsWith("secondary_index")) {
       delete()
       DeletionVectorCommits.checkWriteSupported(config, metaClient, WriteOperationType.BULK_INSERT)
       // With a bucket index it can append to the log files of existing buckets
@@ -262,12 +385,10 @@ class TestDeletionVectorWrite extends SparkClientFunctionalTestHarness with Dele
       Seq(WriteOperationType.BULK_INSERT, WriteOperationType.BULK_INSERT_PREPPED).foreach(operation =>
         assertRefused(() => DeletionVectorCommits.checkWriteSupported(bucketed, metaClient, operation), "with a bucket index"))
       // The write enables an index the table does not have yet
-      Seq(HoodieMetadataConfig.GLOBAL_RECORD_LEVEL_INDEX_ENABLE_PROP, HoodieMetadataConfig.RECORD_LEVEL_INDEX_ENABLE_PROP).foreach { index =>
-        val indexed = HoodieWriteConfig.newBuilder().withPath(basePath).withProps((modeOptions + (index.key -> "true")).asJava).build()
-        assertRefused(() => DeletionVectorCommits.checkWriteSupported(indexed, metaClient, WriteOperationType.DELETE), "record level or secondary index")
-      }
+      val indexed = HoodieWriteConfig.newBuilder().withPath(basePath).withProps((modeOptions ++ secondaryIndexOptions).asJava).build()
+      assertRefused(() => DeletionVectorCommits.checkWriteSupported(indexed, metaClient, WriteOperationType.DELETE), "secondary index")
     } else {
-      assertRefused(delete, "record level or secondary index")
+      assertRefused(delete, "secondary index")
     }
   }
 
@@ -304,8 +425,19 @@ class TestDeletionVectorWrite extends SparkClientFunctionalTestHarness with Dele
     commit
   }
 
-  private def compact(): Unit = {
-    val client = writeClient(modeOptions + (HoodieCompactionConfig.INLINE_COMPACT_NUM_DELTA_COMMITS.key -> "1"))
+  private def assertRecordIndex(expected: Seq[(String, String, Long, String)]): Unit = {
+    val table = spark.read.format("hudi").load(basePath)
+    assertEquals(expected.sortBy(_._1.toInt), readRows(table))
+    val locations = table.select("id", "p", "_hoodie_file_name").collect()
+      .map(row => (row.getString(0), row.getString(1), FSUtils.getFileId(row.getString(2)))).toSeq.sorted
+    val entries = spark.read.format("hudi").load(HoodieTableMetadata.getMetadataTableBasePath(basePath)).where("type = 5")
+      .select("key", "recordIndexMetadata.partitionName", "recordIndexMetadata.fileIdHighBits", "recordIndexMetadata.fileIdLowBits", "recordIndexMetadata.fileIndex")
+      .collect().map(row => (row.getString(0), row.getString(1), s"${new UUID(row.getLong(2), row.getLong(3))}-${row.getInt(4)}")).toSeq.sorted
+    assertEquals(locations, entries)
+  }
+
+  private def compact(options: Map[String, String] = modeOptions): Unit = {
+    val client = writeClient(options + (HoodieCompactionConfig.INLINE_COMPACT_NUM_DELTA_COMMITS.key -> "1"))
     try {
       client.compact(client.scheduleCompaction(HOption.empty()).get(), true)
     } finally {

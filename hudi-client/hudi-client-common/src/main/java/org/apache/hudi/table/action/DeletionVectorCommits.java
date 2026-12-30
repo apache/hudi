@@ -89,17 +89,16 @@ public final class DeletionVectorCommits {
           + HoodieWriteConfig.WRITE_UPDATES_AS_DELETES_AND_INSERTS.key() + " to be enabled");
     }
     boolean insertsOnly = operationType == WriteOperationType.INSERT || operationType == WriteOperationType.INSERT_PREPPED;
-    if (!insertsOnly && hasRecordLevelIndex(config, metaClient.getTableConfig())) {
+    if (!insertsOnly && hasSecondaryIndex(config, metaClient.getTableConfig())) {
       throw new HoodieNotSupportedException("Operation " + operationType + " on a table with "
-          + HoodieTableConfig.DELETION_VECTORS_ENABLE.key() + " enabled does not support a record level or secondary index");
+          + HoodieTableConfig.DELETION_VECTORS_ENABLE.key() + " enabled does not support a secondary index");
     }
   }
 
-  private static boolean hasRecordLevelIndex(HoodieWriteConfig config, HoodieTableConfig tableConfig) {
-    return config.isRecordLevelIndexEnabled() || config.isGlobalRecordLevelIndexEnabled()
+  private static boolean hasSecondaryIndex(HoodieWriteConfig config, HoodieTableConfig tableConfig) {
+    return config.isSecondaryIndexEnabled()
         || Stream.of(tableConfig.getMetadataPartitions(), tableConfig.getMetadataPartitionsInflight()).flatMap(Collection::stream)
-        .anyMatch(partition -> partition.equals(MetadataPartitionType.RECORD_INDEX.getPartitionPath())
-            || partition.startsWith(MetadataPartitionType.SECONDARY_INDEX.getPartitionPath()));
+        .anyMatch(partition -> partition.startsWith(MetadataPartitionType.SECONDARY_INDEX.getPartitionPath()));
   }
 
   /**

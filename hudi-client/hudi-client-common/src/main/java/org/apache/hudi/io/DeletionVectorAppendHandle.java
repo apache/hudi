@@ -147,7 +147,10 @@ public class DeletionVectorAppendHandle<T, I, K, O> extends HoodieAppendHandle<T
           + location.getFileId() + " and instant " + location.getInstantTime() + ", which is not the latest base file " + baseFile.getPath());
     }
     // An index that reads the keys of the base file also locates the rows that are already deleted
-    if (!deletedBefore.isDeleted(location.getPosition())) {
+    if (deletedBefore.isDeleted(location.getPosition())) {
+      // Its key can be in another file group by now, whose index entry stays
+      hoodieRecord.setIgnoreIndexUpdate(true);
+    } else {
       positions.addLong(location.getPosition());
     }
   }
@@ -165,6 +168,7 @@ public class DeletionVectorAppendHandle<T, I, K, O> extends HoodieAppendHandle<T
       stat.getDeletionVectors().add(result);
       stat.setDeletionVectorFile(dvFile.toString());
       stat.setDeletionVectorStateId(stateId);
+      stat.setPreviousDeletionVector(previous.orElse(null));
       stat.setTotalWriteBytes(result.sizeInBytes());
     }
     stat.setNumDeletes(positions.getLongCardinality());
