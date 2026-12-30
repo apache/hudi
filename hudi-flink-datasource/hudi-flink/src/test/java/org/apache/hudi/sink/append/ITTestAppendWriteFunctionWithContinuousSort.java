@@ -19,6 +19,7 @@
 package org.apache.hudi.sink.append;
 
 import org.apache.hudi.configuration.FlinkOptions;
+import org.apache.hudi.sink.append.AppendWriteFunctionWithContinuousSort.SortKey;
 import org.apache.hudi.sink.buffer.BufferType;
 import org.apache.hudi.sink.bulk.sort.SortOperatorGen;
 import org.apache.hudi.sink.utils.TestWriteBase;
@@ -28,7 +29,6 @@ import org.apache.hudi.utils.TestData;
 import org.apache.avro.generic.GenericRecord;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.core.memory.MemorySegment;
-import org.apache.flink.core.memory.MemorySegmentFactory;
 import org.apache.flink.table.data.GenericRowData;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.data.StringData;
@@ -54,15 +54,11 @@ import java.sql.Timestamp;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
-import java.util.Map;
 import java.util.TreeMap;
 import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
-import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -444,7 +440,7 @@ public class ITTestAppendWriteFunctionWithContinuousSort extends TestWriteBase {
 
     List<RowData> rows = Arrays.asList(
         inlineRow("uuid1", "customer_prefix_B", 10, Long.MIN_VALUE, 1L),
-        inlineRow("uuid2", "customer_prefix_A", 10, 0L, 1L),
+        inlineRow("uuid2", "customer_prefix_A", 10, 0L, 2L),
         inlineRow("uuid3", "customer_prefix_A", 10, 0L, 1L),
         inlineRow("uuid4", null, 10, 0L, 1L),
         inlineRow("uuid5", "customer_prefix_AA", 20, Long.MAX_VALUE, 1L),
@@ -456,14 +452,14 @@ public class ITTestAppendWriteFunctionWithContinuousSort extends TestWriteBase {
         Arrays.asList("uuid7", "uuid2", "uuid3", "uuid6", "uuid5", "uuid1", "uuid4"),
         sortWithGeneratedKeys(sortRowType, new String[] {"name"}, rows));
 
-    // Short fixed-length INT prefix with nulls and ties.
+    // Short fixed-length INT prefix with ties.
     assertEquals(
         Arrays.asList("uuid7", "uuid6", "uuid1", "uuid2", "uuid3", "uuid4", "uuid5"),
         sortWithGeneratedKeys(sortRowType, new String[] {"age"}, rows));
 
-    // Full 16-byte prefix (two BIGINT fields) with signed extremes and truncated second key.
+    // The low bytes of b2 are truncated. The full comparison puts uuid3 and uuid4 before uuid2.
     assertEquals(
-        Arrays.asList("uuid1", "uuid6", "uuid2", "uuid3", "uuid4", "uuid7", "uuid5"),
+        Arrays.asList("uuid1", "uuid6", "uuid3", "uuid4", "uuid2", "uuid7", "uuid5"),
         sortWithGeneratedKeys(sortRowType, new String[] {"b1", "b2"}, rows));
   }
 
@@ -476,35 +472,14 @@ public class ITTestAppendWriteFunctionWithContinuousSort extends TestWriteBase {
     GeneratedRecordComparator generatedComparator = gen.generateRecordComparator("InlineComparator");
     RecordComparator recordComparator = generatedComparator.newInstance(
         Thread.currentThread().getContextClassLoader());
-    int keySize = keyComputer.getNumKeyBytes();
-    assertTrue(AppendWriteFunctionWithContinuousSort.SortKey.isInline(keySize));
-
-    MemorySegment scratch = MemorySegmentFactory.wrap(
-        new byte[Math.max(keySize, AppendWriteFunctionWithContinuousSort.SortKey.INLINE_PREFIX_BYTES)]);
-    TreeMap<AppendWriteFunctionWithContinuousSort.SortKey, RowData> sorted = new TreeMap<>((first, second) -> {
-      int cmp = AppendWriteFunctionWithContinuousSort.SortKey.compare(first, second, keySize);
-      if (cmp != 0) {
-        return cmp;
-      }
-      cmp = recordComparator.compare(first.record, second.record);
-      if (cmp != 0) {
-        return cmp;
-      }
-      return Long.compare(first.insertionOrder, second.insertionOrder);
-    });
+    MemorySegment scratch = SortKey.allocateBuffer(keyComputer.getNumKeyBytes());
+    TreeMap<SortKey, RowData> sorted = new TreeMap<>(SortKey.comparator(recordComparator));
     long insertionOrder = 0L;
     for (RowData row : rows) {
       keyComputer.putKey(row, scratch, 0);
-      sorted.put(AppendWriteFunctionWithContinuousSort.SortKey.create(
-          scratch, keySize, row, insertionOrder++), row);
+      sorted.put(new SortKey(scratch, row, insertionOrder++), row);
     }
-    assertNull(sorted.firstEntry().getKey().keySegment);
-    List<String> ordered = new ArrayList<>();
-    while (!sorted.isEmpty()) {
-      Map.Entry<AppendWriteFunctionWithContinuousSort.SortKey, RowData> entry = sorted.pollFirstEntry();
-      ordered.add(entry.getKey().record.getString(0).toString());
-    }
-    return ordered;
+    return sorted.values().stream().map(row -> row.getString(0).toString()).collect(Collectors.toList());
   }
 
   private GenericRowData inlineRow(String id, String name, int age, long b1, long b2) {
@@ -520,67 +495,38 @@ public class ITTestAppendWriteFunctionWithContinuousSort extends TestWriteBase {
   @Test
   public void testInlinePrefixKeyStorageAndComparison() {
     RowData record = createRowData("uuid", "name", 1, "1970-01-01 00:00:01.123", "p1");
-    AppendWriteFunctionWithContinuousSort.SortKey zeroLength =
-        AppendWriteFunctionWithContinuousSort.SortKey.create(
-            MemorySegmentFactory.wrap(new byte[16]), 0, record, 0L);
-    AppendWriteFunctionWithContinuousSort.SortKey zeroLengthOther =
-        AppendWriteFunctionWithContinuousSort.SortKey.create(
-            MemorySegmentFactory.wrap(new byte[16]), 0, record, 1L);
-    assertEquals(0, AppendWriteFunctionWithContinuousSort.SortKey.compare(zeroLength, zeroLengthOther, 0));
-    assertNull(zeroLength.keySegment);
+    MemorySegment empty = SortKey.allocateBuffer(0);
+    assertEquals(0, new SortKey(empty, record, 0L).comparePrefix(new SortKey(empty, record, 1L)));
 
-    // Short prefix (5 bytes) compared as unsigned values.
-    byte[] low = new byte[16];
-    low[0] = (byte) 0x7F;
-    low[4] = (byte) 0x01;
-    byte[] high = new byte[16];
-    high[0] = (byte) 0x80;
-    AppendWriteFunctionWithContinuousSort.SortKey shortLow =
-        AppendWriteFunctionWithContinuousSort.SortKey.create(MemorySegmentFactory.wrap(low), 5, record, 0L);
-    AppendWriteFunctionWithContinuousSort.SortKey shortHigh =
-        AppendWriteFunctionWithContinuousSort.SortKey.create(MemorySegmentFactory.wrap(high), 5, record, 1L);
-    assertTrue(AppendWriteFunctionWithContinuousSort.SortKey.isInline(5));
-    assertTrue(AppendWriteFunctionWithContinuousSort.SortKey.compare(shortLow, shortHigh, 5) < 0);
-    assertTrue(AppendWriteFunctionWithContinuousSort.SortKey.compare(shortHigh, shortLow, 5) > 0);
+    // Reusing the buffer must leave previously captured prefixes unchanged.
+    MemorySegment shortKey = SortKey.allocateBuffer(5);
+    shortKey.put(0, (byte) 0x7F);
+    SortKey shortLow = new SortKey(shortKey, record, 0L);
+    shortKey.put(0, (byte) 0x80);
+    SortKey shortHigh = new SortKey(shortKey, record, 1L);
+    assertTrue(shortLow.comparePrefix(shortHigh) < 0);
+    assertTrue(shortHigh.comparePrefix(shortLow) > 0);
 
-    // Full 16-byte prefix: first 8 bytes equal, compare the second long.
-    byte[] fullA = new byte[16];
-    byte[] fullB = new byte[16];
-    for (int i = 0; i < 8; i++) {
-      fullA[i] = (byte) 0xFF;
-      fullB[i] = (byte) 0xFF;
-    }
-    fullA[8] = 0x7F;
-    fullB[8] = (byte) 0x80;
-    AppendWriteFunctionWithContinuousSort.SortKey keyA =
-        AppendWriteFunctionWithContinuousSort.SortKey.create(MemorySegmentFactory.wrap(fullA), 16, record, 0L);
-    AppendWriteFunctionWithContinuousSort.SortKey keyB =
-        AppendWriteFunctionWithContinuousSort.SortKey.create(MemorySegmentFactory.wrap(fullB), 16, record, 1L);
-    assertTrue(AppendWriteFunctionWithContinuousSort.SortKey.compare(keyA, keyB, 16) < 0);
+    // Equal high words require an unsigned comparison of the low words.
+    MemorySegment fullKey = SortKey.allocateBuffer(16);
+    fullKey.put(8, (byte) 0x7F);
+    SortKey low = new SortKey(fullKey, record, 0L);
+    fullKey.put(8, (byte) 0x80);
+    SortKey high = new SortKey(fullKey, record, 1L);
+    assertTrue(low.comparePrefix(high) < 0);
+  }
 
-    // Truncated prefixes that are equal: the full row comparator resolves the tie later.
-    byte[] samePrefix = new byte[16];
-    Arrays.fill(samePrefix, (byte) 0x11);
-    AppendWriteFunctionWithContinuousSort.SortKey truncatedA =
-        AppendWriteFunctionWithContinuousSort.SortKey.create(
-            MemorySegmentFactory.wrap(samePrefix.clone()), 16, record, 2L);
-    AppendWriteFunctionWithContinuousSort.SortKey truncatedB =
-        AppendWriteFunctionWithContinuousSort.SortKey.create(
-            MemorySegmentFactory.wrap(samePrefix.clone()), 16, record, 3L);
-    assertEquals(0, AppendWriteFunctionWithContinuousSort.SortKey.compare(truncatedA, truncatedB, 16));
+  @Test
+  public void testLongerKeysUseFullRecordForEqualInlinePrefixes() {
+    MemorySegment scratch = SortKey.allocateBuffer(17);
+    scratch.put(16, (byte) 2);
+    SortKey first = new SortKey(scratch, GenericRowData.of(2), 0L);
+    scratch.put(16, (byte) 1);
+    SortKey second = new SortKey(scratch, GenericRowData.of(1), 1L);
 
-    // Keys longer than 16 bytes keep the copied byte-array fallback.
-    assertFalse(AppendWriteFunctionWithContinuousSort.SortKey.isInline(17));
-    byte[] longA = new byte[17];
-    byte[] longB = new byte[17];
-    longA[16] = 0x01;
-    longB[16] = 0x02;
-    AppendWriteFunctionWithContinuousSort.SortKey fallbackA =
-        AppendWriteFunctionWithContinuousSort.SortKey.create(MemorySegmentFactory.wrap(longA), 17, record, 0L);
-    AppendWriteFunctionWithContinuousSort.SortKey fallbackB =
-        AppendWriteFunctionWithContinuousSort.SortKey.create(MemorySegmentFactory.wrap(longB), 17, record, 1L);
-    assertNotNull(fallbackA.keySegment);
-    assertTrue(AppendWriteFunctionWithContinuousSort.SortKey.compare(fallbackA, fallbackB, 17) < 0);
+    assertEquals(0, first.comparePrefix(second));
+    RecordComparator byValue = (left, right) -> Integer.compare(left.getInt(0), right.getInt(0));
+    assertTrue(SortKey.comparator(byValue).compare(first, second) > 0);
   }
 
   @ParameterizedTest
@@ -606,8 +552,7 @@ public class ITTestAppendWriteFunctionWithContinuousSort extends TestWriteBase {
     List<String> actualUuids = result.stream().map(record -> record.get("uuid").toString())
         .collect(Collectors.toList());
     // With capacity 5 the writer drains uuid2/uuid3 when uuid6 arrives, so the smaller
-    // key of uuid7 can only lead the remaining batch. Both flush paths end with the same
-    // drain order; checkpoint(1) and endInput() only differ in when the tail is flushed.
+    // key of uuid7 can only lead the remaining batch.
     List<String> expectedUuids = Arrays.asList(
         "uuid2", "uuid3", "uuid7", "uuid6", "uuid5", "uuid1", "uuid4");
     assertEquals(expectedUuids, actualUuids);
@@ -658,10 +603,9 @@ public class ITTestAppendWriteFunctionWithContinuousSort extends TestWriteBase {
     } else {
       harness.consume(inputData);
     }
-    // checkpoint(1) drains the whole tree; endInput() flushes pending rows. Exercise the
-    // two flush paths independently of object reuse.
+    // Calling endInput after a checkpoint could hide records left in the buffer.
     if (flushOnCheckpoint) {
-      harness.checkpoint(1).endInput();
+      harness.checkpoint(1);
     } else {
       harness.endInput();
     }
