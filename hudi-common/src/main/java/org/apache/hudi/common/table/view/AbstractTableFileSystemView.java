@@ -1655,15 +1655,21 @@ public abstract class AbstractTableFileSystemView implements SyncableFileSystemV
   }
 
   /**
-   * Default implementation for fetching latest base-file.
+   * Default implementation for fetching the latest base-file of a single file-group.
+   * <p>
+   * Looks the file-group up by id and evaluates the latest base-file of that group only, instead of
+   * materialising the latest base-file of every file-group in the partition and filtering afterwards.
+   * Every view shares this implementation, so the single-file lookup applies the same pending compaction and
+   * clustering checks as the partition scan; views provide the direct lookup through {@link #fetchHoodieFileGroup}.
+   * Replaced file-groups and the bootstrap base-file are handled by the caller,
+   * {@link #getLatestBaseFile(String, String)}.
    *
    * @param partitionPath Partition path
    * @param fileId File Id
    * @return base File if present
    */
   protected Option<HoodieBaseFile> fetchLatestBaseFile(String partitionPath, String fileId) {
-    return Option.fromJavaOptional(fetchLatestBaseFiles(partitionPath)
-        .filter(fs -> fs.getFileId().equals(fileId)).findFirst());
+    return fetchHoodieFileGroup(partitionPath, fileId).flatMap(this::getLatestBaseFile);
   }
 
   /**

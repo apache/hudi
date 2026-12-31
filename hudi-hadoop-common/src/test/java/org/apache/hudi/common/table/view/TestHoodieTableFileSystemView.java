@@ -64,6 +64,8 @@ import org.apache.hudi.common.util.collection.ImmutablePair;
 import org.apache.hudi.common.util.collection.Pair;
 import org.apache.hudi.exception.InvalidHoodiePathException;
 import org.apache.hudi.hadoop.fs.HadoopFSUtils;
+import org.apache.hudi.metadata.FileSystemBackedTableMetadata;
+import org.apache.hudi.metadata.HoodieTableMetadata;
 import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.storage.StoragePathInfo;
@@ -90,6 +92,7 @@ import java.util.Comparator;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
@@ -425,6 +428,93 @@ public class TestHoodieTableFileSystemView extends HoodieCommonTestHarness {
     FileSlice fileSlice = fileSlices.get(0);
     assertEquals(commitTime1, fileSlice.getBaseInstantTime());
     assertEquals(2, fsView.getAllFileGroups(partitionPath).count());
+  }
+
+  /**
+   * The single-file lookup {@code getLatestBaseFile(partition, fileId)} evaluates the latest base file of the requested
+   * file group only, instead of every file group in the partition, and resolves the same base file as the partition
+   * scan: the latest committed one, skipping a base file written by a pending compaction. The latter holds for every
+   * view implementation under test; the RocksDB view previously returned the pending compaction's base file.
+   */
+  @Test
+  public void testGetLatestBaseFileEvaluatesOnlyTheRequestedFileGroup() throws IOException {
+    String partitionPath = "2020/06/27";
+    new File(basePath + "/" + partitionPath).mkdirs();
+    List<String> fileIds = new ArrayList<>();
+    for (int i = 0; i < 5; i++) {
+      fileIds.add(UUID.randomUUID().toString());
+    }
+    String commitTime1 = "1";
+    Map<String, String> expectedLatestFileNames = new LinkedHashMap<>();
+    for (String fileId : fileIds) {
+      String fileName = FSUtils.makeBaseFileName(commitTime1, TEST_WRITE_TOKEN, fileId, BASE_FILE_EXTENSION);
+      new File(basePath + "/" + partitionPath + "/" + fileName).createNewFile();
+      expectedLatestFileNames.put(fileId, fileName);
+    }
+    HashMap<String, List<String>> partitionToFiles1 = new HashMap<>();
+    partitionToFiles1.put(partitionPath, fileIds);
+    saveAsComplete(metaClient.getActiveTimeline(),
+        INSTANT_GENERATOR.createNewInstant(State.INFLIGHT, HoodieTimeline.COMMIT_ACTION, commitTime1),
+        CommitUtils.buildMetadata(buildWriteStats(partitionToFiles1, commitTime1), new HashMap<>(), Option.empty(),
+            WriteOperationType.INSERT, "", HoodieTimeline.COMMIT_ACTION));
+
+    // commit 2 writes a new base file for the first file group
+    String commitTime2 = "2";
+    String upsertedFileName = FSUtils.makeBaseFileName(commitTime2, TEST_WRITE_TOKEN, fileIds.get(0), BASE_FILE_EXTENSION);
+    new File(basePath + "/" + partitionPath + "/" + upsertedFileName).createNewFile();
+    expectedLatestFileNames.put(fileIds.get(0), upsertedFileName);
+    HashMap<String, List<String>> partitionToFiles2 = new HashMap<>();
+    partitionToFiles2.put(partitionPath, Collections.singletonList(fileIds.get(0)));
+    saveAsComplete(metaClient.reloadActiveTimeline(),
+        INSTANT_GENERATOR.createNewInstant(State.INFLIGHT, HoodieTimeline.COMMIT_ACTION, commitTime2),
+        CommitUtils.buildMetadata(buildWriteStats(partitionToFiles2, commitTime2), new HashMap<>(), Option.empty(),
+            WriteOperationType.UPSERT, "", HoodieTimeline.COMMIT_ACTION));
+    refreshFsView();
+
+    // compaction 3 on the second file group is pending, with its output base file already on storage
+    String compactionTime = "3";
+    new File(basePath + "/" + partitionPath + "/"
+        + FSUtils.makeBaseFileName(compactionTime, TEST_WRITE_TOKEN, fileIds.get(1), BASE_FILE_EXTENSION)).createNewFile();
+    HoodieCompactionPlan compactionPlan = CompactionUtils.buildFromFileSlices(
+        Collections.singletonList(Pair.of(partitionPath, fsView.getLatestFileSlice(partitionPath, fileIds.get(1)).get())),
+        Option.empty(), Option.empty());
+    HoodieInstant requestedCompaction = INSTANT_GENERATOR.getCompactionRequestedInstant(compactionTime);
+    metaClient.getActiveTimeline().saveToCompactionRequested(requestedCompaction, compactionPlan);
+    metaClient.getActiveTimeline().transitionCompactionRequestedToInflight(requestedCompaction);
+    refreshFsView();
+
+    HoodieTimeline timeline = metaClient.getActiveTimeline().filterCompletedAndCompactionInstants();
+    HoodieTableMetadata tableMetadata = new FileSystemBackedTableMetadata(getEngineContext(), metaClient.getTableConfig(),
+        metaClient.getStorage(), metaClient.getBasePath().toString());
+    List<HoodieFileGroupId> evaluatedFileGroups = new ArrayList<>();
+    HoodieTableFileSystemView recordingView = new HoodieTableFileSystemView(tableMetadata, metaClient, timeline) {
+      @Override
+      protected Option<HoodieBaseFile> getLatestBaseFile(HoodieFileGroup fileGroup) {
+        evaluatedFileGroups.add(fileGroup.getFileGroupId());
+        return super.getLatestBaseFile(fileGroup);
+      }
+    };
+    try {
+      for (Map.Entry<String, String> expected : expectedLatestFileNames.entrySet()) {
+        String fileId = expected.getKey();
+        evaluatedFileGroups.clear();
+        assertEquals(expected.getValue(), recordingView.getLatestBaseFile(partitionPath, fileId).get().getFileName());
+        assertEquals(Collections.singletonList(new HoodieFileGroupId(partitionPath, fileId)), evaluatedFileGroups);
+
+        // every view implementation under test resolves the same base file through the lookup and the partition scan
+        assertEquals(expected.getValue(), fsView.getLatestBaseFile(partitionPath, fileId).get().getFileName());
+        assertEquals(Collections.singletonList(expected.getValue()), fsView.getLatestBaseFiles(partitionPath)
+            .filter(baseFile -> baseFile.getFileId().equals(fileId)).map(HoodieBaseFile::getFileName).collect(Collectors.toList()));
+      }
+
+      evaluatedFileGroups.clear();
+      String unknownFileId = UUID.randomUUID().toString();
+      assertFalse(recordingView.getLatestBaseFile(partitionPath, unknownFileId).isPresent());
+      assertEquals(Collections.emptyList(), evaluatedFileGroups);
+      assertFalse(fsView.getLatestBaseFile(partitionPath, unknownFileId).isPresent());
+    } finally {
+      recordingView.close();
+    }
   }
 
   /**
@@ -1081,6 +1171,11 @@ public class TestHoodieTableFileSystemView extends HoodieCommonTestHarness {
       assertTrue(fileSlice.getBaseFile().isPresent());
       checkExternalFile(srcFileStatus, fileSlice.getBaseFile().get().getBootstrapBaseFile(),
           testBootstrap);
+      // the single-file lookup must resolve the same base file and attach the bootstrap base file as well
+      Option<HoodieBaseFile> latestBaseFile = roView.getLatestBaseFile(partitionPath, fileId);
+      assertTrue(latestBaseFile.isPresent());
+      assertEquals(fileSlice.getBaseFile().get().getFileName(), latestBaseFile.get().getFileName());
+      checkExternalFile(srcFileStatus, latestBaseFile.get().getBootstrapBaseFile(), testBootstrap);
     }
     String compactionRequestedTime = "4";
     String compactDataFileName = FSUtils.makeBaseFileName(compactionRequestedTime, TEST_WRITE_TOKEN, fileId, BASE_FILE_EXTENSION);
