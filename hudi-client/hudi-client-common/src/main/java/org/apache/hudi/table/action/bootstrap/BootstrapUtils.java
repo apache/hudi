@@ -19,6 +19,7 @@
 package org.apache.hudi.table.action.bootstrap;
 
 import org.apache.hudi.avro.model.HoodieFileStatus;
+import org.apache.hudi.common.bootstrap.ZeroCopyBootstrapRegistry;
 import org.apache.hudi.common.engine.HoodieEngineContext;
 import org.apache.hudi.common.fs.FSUtils;
 import org.apache.hudi.common.model.HoodieFileFormat;
@@ -59,8 +60,8 @@ public class BootstrapUtils {
   }
 
   /**
-   * Returns leaf folders with data files under a path, where every file not hidden ({@code _} or {@code .} prefix,
-   * also on a folder) is a data file, whatever its name.
+   * Returns leaf folders with data files under a path, by the same rule as registering a partition, see
+   * {@link ZeroCopyBootstrapRegistry#isDataFile}. Folders with a {@code _} or {@code .} prefix are left out.
    */
   public static List<Pair<String, List<HoodieFileStatus>>> getAllLeafFoldersWithDataFiles(
       HoodieStorage storage,
@@ -68,7 +69,7 @@ public class BootstrapUtils {
       HoodieEngineContext context) throws IOException {
     StoragePath basePath = new StoragePath(basePathStr);
     // listed paths may have a scheme and authority that the base path does not
-    StoragePathFilter dataFileFilter = path -> !isHidden(path.getName())
+    StoragePathFilter dataFileFilter = path -> ZeroCopyBootstrapRegistry.isDataFile(path.getName())
         && Arrays.stream(FSUtils.getRelativePartitionPath(basePath, path.getParent()).split(StoragePath.SEPARATOR))
         .noneMatch(BootstrapUtils::isHiddenFolder);
     return getAllLeafFoldersWithFiles(dataFileFilter, storage, basePathStr, context);
@@ -140,15 +141,11 @@ public class BootstrapUtils {
             .map(d -> Pair.of(d, partitionToFiles.get(d))).collect(Collectors.toList()) : new ArrayList<>();
   }
 
-  private static boolean isHidden(String name) {
-    return name.startsWith("_") || name.startsWith(".");
-  }
-
   /**
    * As in Spark, a folder such as {@code _dt=2022-01-01} is a partition whose column starts with an underscore.
    */
   private static boolean isHiddenFolder(String name) {
-    return isHidden(name) && !(name.startsWith("_") && name.contains("="));
+    return name.startsWith(".") || (name.startsWith("_") && !name.contains("="));
   }
 
   private static StoragePathFilter getFilePathFilter(String baseFileExtension) {

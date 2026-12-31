@@ -1351,6 +1351,10 @@ public class TestZeroCopyBootstrapRead extends HoodieClientTestBase {
       }
     }
     assertTrue(renamed > 0);
+    // a partition whose first file is still being copied has no data yet
+    try (OutputStream out = storage.create(new StoragePath(hivePath, "datestr=2022-01-03/part-0.parquet._COPYING_"))) {
+      out.write(new byte[] {1, 2, 3});
+    }
     createBootstrapTable(tablePath, hivePath);
 
     try (SparkRDDWriteClient<?> client = new SparkRDDWriteClient<>(context,
