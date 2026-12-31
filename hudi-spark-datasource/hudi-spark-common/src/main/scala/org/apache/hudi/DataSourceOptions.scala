@@ -215,6 +215,19 @@ object DataSourceReadOptions {
     .withDocumentation("Whether to skip clustering instants to avoid reading base files of clustering operations "
       + "for streaming read to improve read performance.")
 
+  val INCREMENTAL_READ_MERGE_FULL_FILE_SLICE: ConfigProperty[Boolean] = ConfigProperty
+    .key("hoodie.datasource.read.incr.merge.full.file.slice")
+    .defaultValue(false)
+    .markAdvanced()
+    .sinceVersion("1.3.0")
+    .withDocumentation("For incremental queries on merge-on-read tables of version 8 and above, whether to merge each file group touched "
+      + "in the incremental window with its full file slice (base file plus log files up to the window end) and "
+      + "then keep the merged records whose commit time is in the window. Enable it to return the same records as "
+      + "a copy-on-write table for the same window when the table uses partial updates or EVENT_TIME_ORDERING. "
+      + "Enabling it makes each touched file group read its whole base file and log files without pushing down the "
+      + "commit time filter, which costs more for wide windows on tables with large base files. "
+      + "When disabled, only the files written within the window are merged.")
+
   val INCREMENTAL_SIZE_ESTIMATION_ENABLE: ConfigProperty[Boolean] = ConfigProperty
     .key("hoodie.datasource.read.incr.size.estimation.enable")
     .defaultValue(false)

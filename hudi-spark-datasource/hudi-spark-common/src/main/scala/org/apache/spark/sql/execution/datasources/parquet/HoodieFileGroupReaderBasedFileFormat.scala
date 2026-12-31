@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.execution.datasources.parquet
 
-import org.apache.hudi.{HoodieFileIndex, HoodieSchemaConversionUtils, HoodieSparkUtils, HoodieTableSchema, SparkAdapterSupport, SparkFileFormatInternalRowReaderContext}
+import org.apache.hudi.{HoodieFileIndex, HoodieSchemaConversionUtils, HoodieSparkUtils, HoodieTableSchema, IncrementalMergeBounds, SparkAdapterSupport, SparkFileFormatInternalRowReaderContext}
 import org.apache.hudi.HoodieConversionUtils.toScalaOption
 import org.apache.hudi.client.common.HoodieSparkEngineContext
 import org.apache.hudi.client.utils.SparkInternalSchemaConverter
@@ -81,6 +81,7 @@ trait HoodieFormatTrait {
  *                        record from masking an earlier in-range version of the same key
  * @param isCDC           whether this is a CDC query; CDC rows are produced by the CDC iterator rather than read
  *                        directly from base files, so CDC reads are neither vectorized nor split
+ * @param fullFileSliceMergeBounds bounds of the full-file-slice merge of an incremental query, when it is enabled
  */
 class HoodieFileGroupReaderBasedFileFormat(tablePath: String,
                                            tableSchema: HoodieTableSchema,
@@ -97,7 +98,8 @@ class HoodieFileGroupReaderBasedFileFormat(tablePath: String,
                                            hoodieFileFormat: HoodieFileFormat,
                                            instantRangeOpt: HOption[InstantRange] = HOption.empty(),
                                            @transient tableMetaClient: Option[HoodieTableMetaClient] = None,
-                                           isCDC: Boolean = false)
+                                           isCDC: Boolean = false,
+                                           fullFileSliceMergeBounds: Option[IncrementalMergeBounds] = None)
   extends ParquetFileFormat with SparkAdapterSupport with HoodieFormatTrait with Logging with Serializable {
 
   private lazy val schema = tableSchema.schema
@@ -477,7 +479,7 @@ class HoodieFileGroupReaderBasedFileFormat(tablePath: String,
     val state = new HoodieFileGroupReadState(tableState, tableSchema, queryTimestamp, readerProps, cdcProps,
       dataSchema, requestedSchema, internalSchemaOpt, instantRangeOpt, shouldUseRecordPosition, isCount, filters,
       requiredFilters, requiredSchema, partitionSchema, remainingPartitionSchema, fixedPartitionIndexes, outputSchema,
-      projectionInputSchema, baseFileReadSchemas, evaluateRequiredFiltersPerRow)
+      projectionInputSchema, baseFileReadSchemas, evaluateRequiredFiltersPerRow, fullFileSliceMergeBounds)
     new HoodieFileGroupReaderFunction(baseFileReader, fileGroupBaseFileReader, broadcastedStorageConf,
       spark.sparkContext.broadcast(JavaSerializedValue(state)))
   }
