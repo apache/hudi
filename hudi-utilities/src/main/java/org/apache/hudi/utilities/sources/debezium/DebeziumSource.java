@@ -61,6 +61,9 @@ import java.util.stream.Collectors;
 import static org.apache.hudi.common.table.checkpoint.CheckpointUtils.createCheckpoint;
 import static org.apache.hudi.common.util.ConfigUtils.getBooleanWithAltKeys;
 import static org.apache.hudi.common.util.ConfigUtils.getStringWithAltKeys;
+import static org.apache.hudi.utilities.config.HoodieStreamerConfig.JSON_DECIMAL_STRINGS_AS_NUMBERS;
+import static org.apache.hudi.utilities.config.HoodieStreamerConfig.SANITIZE_SCHEMA_FIELD_NAMES;
+import static org.apache.hudi.utilities.config.HoodieStreamerConfig.SCHEMA_FIELD_NAME_INVALID_CHAR_MASK;
 import static org.apache.hudi.utilities.config.KafkaSourceConfig.KAFKA_AVRO_VALUE_DESERIALIZER_CLASS;
 
 /**
@@ -151,7 +154,8 @@ public abstract class DebeziumSource extends RowSource {
    * @return Spark dataset
    */
   private Dataset<Row> toDataset(OffsetRange[] offsetRanges, KafkaOffsetGen offsetGen, String schemaStr) {
-    AvroConvertor convertor = new AvroConvertor(schemaStr);
+    AvroConvertor convertor = new AvroConvertor(schemaStr, SANITIZE_SCHEMA_FIELD_NAMES.defaultValue(), SCHEMA_FIELD_NAME_INVALID_CHAR_MASK.defaultValue(),
+        getBooleanWithAltKeys(props, JSON_DECIMAL_STRINGS_AS_NUMBERS));
     Dataset<Row> kafkaData;
     if (deserializerClassName.equals(StringDeserializer.class.getName())) {
       kafkaData = AvroConversionUtils.createDataFrame(

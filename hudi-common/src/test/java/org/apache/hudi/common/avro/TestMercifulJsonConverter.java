@@ -35,6 +35,7 @@ import org.junit.jupiter.params.provider.MethodSource;
 
 import java.io.IOException;
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.math.MathContext;
 import java.math.RoundingMode;
 import java.nio.ByteBuffer;
@@ -168,6 +169,28 @@ public class TestMercifulJsonConverter extends MercifulJsonConverterTestBase {
 
     GenericRecord real = CONVERTER.convert(json, schema);
     assertEquals(record, real);
+  }
+
+  /**
+   * How a string is read must not depend on the precision of the column.
+   */
+  @ParameterizedTest
+  @MethodSource("decimalStringCases")
+  void decimalStringAtBothPrecisions(String input, boolean decimalStringsAsNumbers, String expected, String expectedWithWiderPrecision) {
+    MercifulJsonConverter converter = new MercifulJsonConverter(false, "__", decimalStringsAsNumbers);
+    String json = String.format("{\"decimalField\":\"%s\"}", input);
+
+    verifyDecimalString(converter, json, decimalFieldSchema(9, 6), expected);
+    verifyDecimalString(converter, json, decimalFieldSchema(10, 6), expectedWithWiderPrecision);
+  }
+
+  private static void verifyDecimalString(MercifulJsonConverter converter, String json, HoodieSchema schema, String expected) {
+    if (expected == null) {
+      assertThrows(HoodieJsonToAvroConversionException.class, () -> converter.convert(json, schema));
+    } else {
+      ByteBuffer actual = (ByteBuffer) converter.convert(json, schema).get("decimalField");
+      assertEquals(new BigDecimal(expected), new BigDecimal(new BigInteger(actual.array()), 6));
+    }
   }
 
   // tests cases where decimals with fraction `.0` can be interpreted as having scale > 0

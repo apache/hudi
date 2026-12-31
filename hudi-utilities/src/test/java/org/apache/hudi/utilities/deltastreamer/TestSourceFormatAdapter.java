@@ -35,7 +35,9 @@ import org.apache.hudi.utilities.sources.Source;
 import org.apache.hudi.utilities.streamer.SourceFormatAdapter;
 import org.apache.hudi.utilities.testutils.SanitizationTestUtils;
 
+import org.apache.avro.Conversions;
 import org.apache.avro.Schema;
+import org.apache.avro.generic.GenericFixed;
 import org.apache.avro.generic.GenericRecord;
 import org.apache.spark.api.java.JavaRDD;
 import org.apache.spark.api.java.JavaSparkContext;
@@ -53,10 +55,13 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.stream.Stream;
 
 import static org.apache.hudi.testutils.HoodieClientTestUtils.getSparkConfForTest;
@@ -150,6 +155,34 @@ public class TestSourceFormatAdapter {
   public void testJsonSanitization(String unsanitizedDataFile, String sanitizedDataFile, StructType unsanitizedSchema, StructType sanitizedSchema) {
     JavaRDD<String> unsanitizedRDD = jsc.textFile(unsanitizedDataFile);
     verifySanitization(fetchJsonData(unsanitizedRDD, sanitizedSchema), sanitizedDataFile, sanitizedSchema);
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+      ", -2.662988",
+      "false, -2.662988",
+      "true, 1120.000000"
+  })
+  public void testJsonDecimalStrings(String decimalStringsAsNumbers, String expected) {
+    TypedProperties typedProperties = new TypedProperties();
+    // Without sanitization, the rows of this source are read by the JSON reader of Spark.
+    typedProperties.put(HoodieStreamerConfig.SANITIZE_SCHEMA_FIELD_NAMES.key(), true);
+    if (decimalStringsAsNumbers != null) {
+      typedProperties.put(HoodieStreamerConfig.JSON_DECIMAL_STRINGS_AS_NUMBERS.key(), decimalStringsAsNumbers);
+    }
+    StructType structType = new StructType().add("price", DataTypes.createDecimalType(10, 6), false);
+    setupJsonSource(jsc.parallelize(Collections.singletonList("{\"price\":\"1120\"}")),
+        HoodieSparkSchemaConverters.toHoodieType(structType, false, "record", "", Metadata.empty()));
+    SourceFormatAdapter adapter = new SourceFormatAdapter(testJsonDataSource, Option.empty(), Option.of(typedProperties));
+    Option<Checkpoint> checkpoint = Option.of(new StreamerCheckpointV2(DUMMY_CHECKPOINT));
+
+    Row row = adapter.fetchNewDataInRowFormat(checkpoint, 10L).getBatch().get().first();
+    assertEquals(new BigDecimal(expected), row.getDecimal(0));
+
+    GenericRecord record = adapter.fetchNewDataInAvroFormat(checkpoint, 10L).getBatch().get().first();
+    Schema priceSchema = record.getSchema().getField("price").schema();
+    assertEquals(new BigDecimal(expected),
+        new Conversions.DecimalConversion().fromFixed((GenericFixed) record.get("price"), priceSchema, priceSchema.getLogicalType()));
   }
 
   /**

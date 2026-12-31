@@ -49,16 +49,19 @@ public abstract class DecimalLogicalTypeProcessor extends JsonFieldProcessor {
   /**
    * Parse the object to BigDecimal.
    *
-   * @param obj Object to be parsed
+   * @param obj                     Object to be parsed
+   * @param schema                  Decimal schema of the field
+   * @param decimalStringsAsNumbers Whether a string is always a number. Otherwise, it is decoded as Base64
+   *                                and is a number only if it is not valid Base64.
    * @return Pair object, with left as boolean indicating if the parsing was successful and right as the
    * BigDecimal value.
    */
-  protected static Pair<Boolean, BigDecimal> parseObjectToBigDecimal(Object obj, HoodieSchema.Decimal schema) {
+  protected static Pair<Boolean, BigDecimal> parseObjectToBigDecimal(Object obj, HoodieSchema.Decimal schema, boolean decimalStringsAsNumbers) {
     BigDecimal bigDecimal = null;
     try {
       if (obj instanceof BigDecimal) {
         bigDecimal = ((BigDecimal) obj).setScale(schema.getScale(), RoundingMode.UNNECESSARY);
-      } else if (obj instanceof String) {
+      } else if (obj instanceof String && !decimalStringsAsNumbers) {
         // Case 2: Object is a number in String format.
         try {
           //encoded big decimal
