@@ -227,6 +227,8 @@ def execute(args):
             if args.catalog != "all":
                 raise lt.ToolError("CATALOG_NOT_REACHABLE", "The %s catalog is not configured: "
                                    "%s." % (catalog_name, why), "Pass the catalog's address.")
+            if why.startswith(cc.CANNOT_READ):
+                warnings.append("%s not checked: %s" % (catalog_name, why))
             continue
         try:
             catalog.ping()
