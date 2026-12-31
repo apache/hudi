@@ -18,37 +18,62 @@
 
 package org.apache.hudi.index;
 
+import org.apache.hudi.common.data.HoodieData;
+import org.apache.hudi.common.data.HoodieListData;
+import org.apache.hudi.common.data.HoodieListPairData;
+import org.apache.hudi.common.data.HoodiePairData;
+import org.apache.hudi.common.engine.HoodieEngineContext;
+import org.apache.hudi.common.engine.HoodieLocalEngineContext;
+import org.apache.hudi.common.model.HoodieKey;
+import org.apache.hudi.common.model.HoodieRecord;
+import org.apache.hudi.common.model.HoodieRecordGlobalLocation;
+import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.schema.HoodieSchemaField;
 import org.apache.hudi.common.schema.HoodieSchemaType;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.TableSchemaResolver;
+import org.apache.hudi.common.testutils.HoodieTestUtils;
+import org.apache.hudi.common.util.Option;
+import org.apache.hudi.common.util.collection.Pair;
+import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.exception.HoodieMetadataIndexException;
 import org.apache.hudi.metadata.MetadataPartitionType;
+import org.apache.hudi.table.HoodieTable;
 
+import org.apache.avro.generic.GenericRecord;
+import org.apache.avro.generic.IndexedRecord;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.mockito.Mock;
 import org.mockito.MockedConstruction;
 import org.mockito.Mockito;
 import org.mockito.MockitoAnnotations;
 
+import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.stream.Collectors;
 
 import static org.apache.hudi.common.config.HoodieMetadataConfig.GLOBAL_RECORD_LEVEL_INDEX_ENABLE_PROP;
+import static org.apache.hudi.common.testutils.HoodieTestUtils.createSimpleRecord;
+import static org.apache.hudi.common.testutils.SchemaTestUtil.getSchemaFromResource;
 import static org.apache.hudi.index.HoodieIndexUtils.isSecondaryIndexSupportedType;
 import static org.apache.hudi.metadata.HoodieTableMetadataUtil.PARTITION_NAME_SECONDARY_INDEX;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 /**
@@ -729,5 +754,53 @@ public class TestHoodieIndexUtils {
       assertTrue(ex.getMessage().contains("Column 'nonExistentField' does not exist"));
       assertTrue(ex.getMessage().contains("verify the column name"));
     }
+  }
+
+  /**
+   * Regression test for issue 20941: partitioned (non-global) location tagging must join on
+   * (partitionPath, recordKey) via HoodieKey so records sharing a key across partitions are tagged
+   * only with their own partition's location and never cross-tagged or re-keyed.
+   */
+  @Test
+  public void testTagLocationBackToRecordsJoinsOnHoodieKey(@TempDir Path tempDir) throws Exception {
+    HoodieTableMetaClient metaClient = HoodieTestUtils.init(tempDir.toString(), HoodieTableType.COPY_ON_WRITE);
+    HoodieSchema schema = getSchemaFromResource(TestHoodieIndexUtils.class, "/exampleSchema.avsc", true);
+    HoodieWriteConfig config = HoodieWriteConfig.newBuilder()
+        .withPath(tempDir.toString())
+        .withSchema(schema.toString())
+        .build();
+    HoodieEngineContext context = new HoodieLocalEngineContext(metaClient.getStorageConf());
+    HoodieTable table = mock(HoodieTable.class);
+    when(table.getContext()).thenReturn(context);
+    when(table.getMetaClient()).thenReturn(metaClient);
+    when(table.getConfig()).thenReturn(config);
+
+    HoodieRecord<IndexedRecord> recP1 = createSimpleRecord("k1", "2016-01-31T03:16:41.415Z", 10, Option.of("p1"));
+    HoodieRecord<IndexedRecord> recP2 = createSimpleRecord("k1", "2016-01-31T03:16:41.415Z", 20, Option.of("p2"));
+    HoodieRecord<IndexedRecord> recP3 = createSimpleRecord("k1", "2016-01-31T03:16:41.415Z", 30, Option.of("p3"));
+    HoodieData<HoodieRecord<IndexedRecord>> incomingRecords = HoodieListData.eager(Arrays.asList(recP1, recP2, recP3));
+
+    HoodiePairData<HoodieKey, HoodieRecordGlobalLocation> existingLocations = HoodieListPairData.eager(Arrays.asList(
+        Pair.of(new HoodieKey("k1", "p1"), new HoodieRecordGlobalLocation("p1", "001", "file-p1")),
+        Pair.of(new HoodieKey("k1", "p2"), new HoodieRecordGlobalLocation("p2", "001", "file-p2"))));
+
+    List<HoodieRecord<IndexedRecord>> tagged = HoodieIndexUtils.tagLocationBackToRecords(
+        incomingRecords, existingLocations, HoodieRecord::getKey, false, false, config, table).collectAsList();
+
+    assertEquals(3, tagged.size());
+    Map<String, HoodieRecord<IndexedRecord>> byPartition = tagged.stream()
+        .collect(Collectors.toMap(HoodieRecord::getPartitionPath, r -> r));
+    assertEquals(new HashSet<>(Arrays.asList("p1", "p2", "p3")), byPartition.keySet());
+
+    assertTrue(byPartition.get("p1").isCurrentLocationKnown());
+    assertEquals("file-p1", byPartition.get("p1").getCurrentLocation().getFileId());
+    assertEquals(10, ((GenericRecord) byPartition.get("p1").getData()).get("number"));
+
+    assertTrue(byPartition.get("p2").isCurrentLocationKnown());
+    assertEquals("file-p2", byPartition.get("p2").getCurrentLocation().getFileId());
+    assertEquals(20, ((GenericRecord) byPartition.get("p2").getData()).get("number"));
+
+    assertFalse(byPartition.get("p3").isCurrentLocationKnown());
+    assertEquals(30, ((GenericRecord) byPartition.get("p3").getData()).get("number"));
   }
 }
