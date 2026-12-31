@@ -69,7 +69,9 @@ Record. If the job is failing rather than slow, that is `hudi-rca`.
 
 ## Install
 
-Each Skill is a self-contained directory. Copy the one you want:
+Copy the skill directory you need. For Hudi Architect, follow the
+[installation instructions](skills/hudi-architect/README.md#as-a-claude-code-skill)
+to include the shared table change rules.
 
 ```bash
 # From the root of a Hudi checkout.

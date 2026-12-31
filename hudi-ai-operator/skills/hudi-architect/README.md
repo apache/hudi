@@ -48,23 +48,27 @@ Target Hudi version: **1.2.0**.
   but remains assessment-only: OCC is unverified, current schemas are incompatible with NBCC, and
   no multi-writer SQL is emitted.
 
+## Design and migration tools
+
+Each [command-line tool](scripts/) documents its inputs, examples and result columns
+in `--help`. From this directory, try `python3 scripts/key_profile.py --help`.
+For scripts with inline dependencies, `uv run` installs them in an isolated environment.
+
 ## How to invoke
 
 > **Data engineering / ETL teams:** see [RUNBOOK.md](RUNBOOK.md) for a step-by-step guide — setup, a pre-session workload checklist, how to read the ADR output, and current limitations.
 
 ### As a Claude Code Skill
 
-Copy this directory into your Claude Code skills location:
+Install the skill and the [shared table change rules](../../knowledge-base/lists/table-change-rules.json)
+under the same Claude Code directory. The workload schema stays in the skill's `references/` directory.
 
 ```bash
-# From the root of a Hudi checkout.
-SKILL=hudi-ai-operator/skills/hudi-architect
-
-# User-level (available in every project)
-mkdir -p ~/.claude/skills && cp -r "$SKILL" ~/.claude/skills/
-
-# Or project-level, in the repo where your pipelines live
-mkdir -p .claude/skills && cp -r "$SKILL" .claude/skills/
+# From the root of a Hudi checkout. For a project install, set DEST to /path/to/project/.claude.
+DEST="$HOME/.claude"
+mkdir -p "$DEST/skills" "$DEST/knowledge-base/lists"
+cp -r hudi-ai-operator/skills/hudi-architect "$DEST/skills/"
+cp hudi-ai-operator/knowledge-base/lists/table-change-rules.json "$DEST/knowledge-base/lists/"
 ```
 
 Then in Claude Code:

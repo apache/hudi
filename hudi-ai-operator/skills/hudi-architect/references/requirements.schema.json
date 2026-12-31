@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Workload requirements for design and migration",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion", "table", "format", "volumeBytes", "updatePattern",
+    "freshnessSeconds", "queryPatterns", "engines", "retentionHours"
+  ],
+  "properties": {
+    "schemaVersion": {"const": 1},
+    "table": {"$ref": "#/$defs/text"},
+    "format": {"enum": ["hudi", "iceberg"]},
+    "volumeBytes": {"type": "integer", "minimum": 0, "description": "Projected size on storage."},
+    "updatePattern": {"$ref": "#/$defs/text"},
+    "freshnessSeconds": {"type": "integer", "minimum": 0, "description": "Maximum acceptable read lag."},
+    "queryPatterns": {"$ref": "#/$defs/list"},
+    "engines": {"$ref": "#/$defs/list"},
+    "retentionHours": {"type": "integer", "minimum": 1, "description": "Required lookback, before policy adjustments."},
+    "writers": {"$ref": "#/$defs/list"},
+    "source": {"$ref": "#/$defs/text", "description": "Logical source name, without connection details."},
+    "cutover": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["boundary", "rollback"],
+      "properties": {
+        "boundary": {"$ref": "#/$defs/text", "description": "Common source and target read boundary."},
+        "rollback": {"$ref": "#/$defs/text"}
+      }
+    }
+  },
+  "$defs": {
+    "text": {"type": "string", "pattern": "\\S"},
+    "list": {"type": "array", "items": {"$ref": "#/$defs/text"}, "minItems": 1, "uniqueItems": true}
+  }
+}

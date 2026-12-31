@@ -1,0 +1,125 @@
+{
+  "schemaVersion": 1,
+  "appliesTo": { "hudiVersion": "1.2.0", "icebergVersion": "1.9.0" },
+  "lastVerified": "2026-12-31",
+  "entries": [
+    {
+      "id": "HUDI-TC-001",
+      "keys": ["hoodie.table.type", "hoodie.datasource.write.table.type"],
+      "class": "new_table",
+      "verified": false,
+      "consequence": "In-place COW/MOR conversion is unverified with pending compaction, clustering or rollback. Plan a separate table."
+    },
+    {
+      "id": "HUDI-TC-002",
+      "source": "changing/in-place-changes",
+      "keys": ["hoodie.table.recordkey.fields", "hoodie.datasource.write.recordkey.field"],
+      "class": "new_table",
+      "consequence": "Existing row identities keep the old keys. Re-key the data and check for collisions before cutover."
+    },
+    {
+      "id": "HUDI-TC-003",
+      "source": "changing/in-place-changes",
+      "keys": ["hoodie.table.partition.fields", "hoodie.datasource.write.partitionpath.field", "hoodie.datasource.write.partitionpath.urlencode", "hoodie.datasource.write.hive_style_partitioning"],
+      "class": "new_table",
+      "consequence": "Existing partition paths retain the old layout. Repartition the data."
+    },
+    {
+      "id": "HUDI-TC-004",
+      "source": "changing/in-place-changes",
+      "keys": ["hoodie.table.keygenerator.class", "hoodie.table.keygenerator.type", "hoodie.datasource.write.keygenerator.class", "hoodie.datasource.write.keygenerator.type"],
+      "class": "new_table",
+      "consequence": "A different key generator can change the stored row identity or partition path."
+    },
+    {
+      "id": "HUDI-TC-005",
+      "keys": ["hoodie.table.ordering.fields", "hoodie.table.precombine.field", "hoodie.datasource.write.precombine.field", "hoodie.record.merge.mode", "hoodie.record.merge.strategy.id", "hoodie.compaction.payload.class"],
+      "class": "new_table",
+      "verified": false,
+      "consequence": "Historical merges used the previous precedence rules. Validate a replay before cutover."
+    },
+    {
+      "id": "HUDI-TC-006",
+      "source": "changing/in-place-changes",
+      "keys": ["hoodie.populate.meta.fields"],
+      "class": "new_table",
+      "consequence": "Changing a flag does not populate missing metadata in existing files."
+    },
+    {
+      "id": "HUDI-TC-007",
+      "source": "changing/table-versions",
+      "keys": ["hoodie.table.version", "hoodie.write.table.version"],
+      "class": "table_property",
+      "route": "version-change-execution",
+      "consequence": "Use a supported upgrade or downgrade after checking every client. Never edit the stored version directly."
+    },
+    {
+      "id": "HUDI-TC-008",
+      "source": "changing/in-place-changes",
+      "keys": ["hoodie.table.name"],
+      "class": "table_property",
+      "route": "rename",
+      "consequence": "Use a supported table rename. Coordinate the catalog and writer names. Existing rows are not rewritten."
+    },
+    {
+      "id": "HUDI-TC-009",
+      "source": ["writing/write-path", "operating/sizing-and-memory", "hudi-common/src/main/java/org/apache/hudi/common/config/HoodieStorageConfig.java"],
+      "keys": ["hoodie.parquet.max.file.size", "hoodie.parquet.small.file.limit", "hoodie.parquet.compression.codec", "hoodie.upsert.shuffle.parallelism"],
+      "class": "writer_config",
+      "consequence": "Applies to future writes. Existing files keep their layout until rewritten."
+    },
+    {
+      "id": "HUDI-TC-010",
+      "source": "table-services/cleaning",
+      "keys": ["hoodie.clean.policy", "hoodie.clean.commits.retained", "hoodie.clean.hours.retained", "hoodie.clean.fileversions.retained"],
+      "class": "writer_config",
+      "consequence": "Future cleans can remove historical file versions. Check the slowest reader and rollback window first."
+    },
+    {
+      "id": "HUDI-TC-011",
+      "source": "table-services/compaction",
+      "keys": ["hoodie.compact.inline", "hoodie.compact.inline.trigger.strategy", "hoodie.compact.inline.max.delta.commits", "hoodie.compact.inline.max.delta.seconds"],
+      "class": "writer_config",
+      "consequence": "Changes future scheduling for merge-on-read writers. Check pending plans and external compactors."
+    },
+    {
+      "id": "HUDI-TC-012",
+      "source": "writing/concurrency-control",
+      "keys": ["hoodie.write.concurrency.mode"],
+      "class": "writer_config",
+      "consequence": "Coordinate all writers and table services. Verify locking and layout prerequisites before switching."
+    },
+    {
+      "id": "HUDI-TC-013",
+      "source": "indexes/write-side",
+      "keys": ["hoodie.index.type"],
+      "class": "writer_config",
+      "swappable": ["BLOOM", "GLOBAL_BLOOM", "SIMPLE", "GLOBAL_SIMPLE", "RECORD_INDEX", "RECORD_LEVEL_INDEX", "GLOBAL_RECORD_LEVEL_INDEX"],
+      "otherIndexes": ["BUCKET", "INMEMORY", "FLINK_STATE"],
+      "consequence": "Coordinate writers and check key uniqueness scope. Build and verify any required record index before switching. Existing files stay in place.",
+      "bucketConsequence": "Moving into or out of BUCKET changes key-to-file placement. Rewrite into a new table."
+    },
+    {
+      "id": "HUDI-TC-014",
+      "keys": ["hoodie.bucket.index.num.buckets", "hoodie.bucket.index.hash.field", "hoodie.index.bucket.engine"],
+      "class": "new_table",
+      "consequence": "A fixed bucket layout determines file placement. Check for engine-specific resizing procedures before planning a rewrite.",
+      "verified": false
+    },
+    {
+      "id": "ICEBERG-TC-001",
+      "source": "https://iceberg.apache.org/docs/1.9.0/configuration/#write-properties",
+      "keys": ["write.target-file-size-bytes", "write.parquet.compression-codec", "write.format.default"],
+      "class": "table_property",
+      "consequence": "New files use the changed write defaults. Current data files retain their encoding and size."
+    },
+    {
+      "id": "ICEBERG-TC-002",
+      "source": "https://iceberg.apache.org/docs/1.9.0/evolution/#partition-evolution",
+      "keys": ["partition-spec"],
+      "class": "table_property",
+      "route": "partition-evolution-execution",
+      "consequence": "Evolve the partition spec through the catalog. Existing files retain their original spec."
+    }
+  ]
+}
