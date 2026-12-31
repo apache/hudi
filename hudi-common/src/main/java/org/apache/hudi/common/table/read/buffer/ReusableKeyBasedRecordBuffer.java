@@ -51,12 +51,14 @@ import java.util.stream.Collectors;
 public class ReusableKeyBasedRecordBuffer<T> extends FileGroupRecordBuffer<T> {
   private final Set<String> validKeys;
   private final Map<Serializable, BufferedRecord<T>> existingRecords;
+  private final KeyBasedFileGroupRecordBuffer<T> logBuffer;
 
   ReusableKeyBasedRecordBuffer(HoodieReaderContext<T> readerContext, RecordMergeMode recordMergeMode, Option<PartialUpdateMode> partialUpdateModeOpt,
                                TypedProperties props, List<String> orderingFieldNames,
-                               UpdateProcessor<T> updateProcessor, Map<Serializable, BufferedRecord<T>> records) {
+                               UpdateProcessor<T> updateProcessor, KeyBasedFileGroupRecordBuffer<T> logBuffer) {
     super(readerContext, recordMergeMode, partialUpdateModeOpt, props, orderingFieldNames, updateProcessor);
-    this.existingRecords = records;
+    this.existingRecords = logBuffer.getLogRecords();
+    this.logBuffer = logBuffer;
     ValidationUtils.checkArgument(readerContext.getKeyFilterOpt().orElse(null) instanceof Predicates.In,
         () -> "Key filter should be of type Predicates.In, but found: " + readerContext.getKeyFilterOpt().map(filter -> filter.getClass().getSimpleName()).orElse("NULL"));
     List<Expression> children = ((Predicates.In) readerContext.getKeyFilterOpt().get()).getRightChildren();
@@ -95,12 +97,14 @@ public class ReusableKeyBasedRecordBuffer<T> extends FileGroupRecordBuffer<T> {
 
   protected boolean hasNextBaseRecord(T baseRecord) throws IOException {
     String recordKey = readerContext.getRecordContext().getRecordKey(baseRecord, readerSchema);
-    // Avoid removing from the map so the map can be reused later
-    BufferedRecord<T> logRecordInfo = existingRecords.get(recordKey);
-    if (logRecordInfo != null) {
-      validKeys.remove(recordKey);
+    // Consume a replacement once per reader, leaving the shared log buffer intact.
+    BufferedRecord<T> record = existingRecords.get(recordKey);
+    if (record == null) {
+      return hasNextBaseRecord(baseRecord, null, false);
     }
-    return hasNextBaseRecord(baseRecord, logRecordInfo);
+    boolean firstMatch = validKeys.remove(recordKey);
+    boolean baseDeleted = logBuffer.hasPriorDelete(recordKey);
+    return hasNextBaseRecord(baseRecord, baseDeleted && !firstMatch ? null : record, baseDeleted);
   }
 
   @Override

@@ -26,6 +26,7 @@ import java.util.Arrays;
 import java.util.Iterator;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 /**
  * Finds the buffered log record of each row of a base batch, for the vectorized merge-on-read read.
@@ -45,10 +46,15 @@ public interface BatchMatcher<T> {
   <B> boolean untouched(BatchSupport<T, B> batchSupport, B batch, int column, int numRows);
 
   /**
-   * Returns the log record of a row, or null when it has none. An update is removed once returned; a delete matched by
-   * key applies to every base row with its key.
+   * Returns the log record of a row, or null when it has none. A delete matched by key applies to every
+   * base row with its key, even when a later update superseded the delete in the logs.
    */
   <B> BufferedRecord<T> take(BatchSupport<T, B> batchSupport, B batch, int column, int row);
+
+  /** Whether the log record follows a delete without an ordering value that removed the base row. */
+  default boolean followsDelete(BufferedRecord<T> record) {
+    return false;
+  }
 
   /**
    * The log records no base row took.
@@ -60,12 +66,20 @@ public interface BatchMatcher<T> {
    */
   final class KeyBased<T> implements BatchMatcher<T> {
     private final Map<Object, BufferedRecord<T>> byKey;
+    private final Set<BufferedRecord<T>> replacements;
 
     /**
      * @param byKey the log records keyed by {@link BatchSupport#toEngineKey} of their record key
+     * @param replacements the log records following unconditional deletes, by identity
      */
-    KeyBased(Map<Object, BufferedRecord<T>> byKey) {
+    KeyBased(Map<Object, BufferedRecord<T>> byKey, Set<BufferedRecord<T>> replacements) {
       this.byKey = byKey;
+      this.replacements = replacements;
+    }
+
+    @Override
+    public boolean followsDelete(BufferedRecord<T> record) {
+      return replacements.contains(record);
     }
 
     @Override
@@ -86,7 +100,7 @@ public interface BatchMatcher<T> {
       // A base file can hold more than one row with the same key, and a delete of the key applies to each of them
       Object key = batchSupport.getEngineKey(batch, column, row);
       BufferedRecord<T> record = byKey.get(key);
-      if (record != null && !record.isDelete()) {
+      if (record != null && !record.isDelete() && !followsDelete(record)) {
         byKey.remove(key);
       }
       return record;
@@ -105,15 +119,23 @@ public interface BatchMatcher<T> {
   final class PositionBased<T> implements BatchMatcher<T> {
     private final long[] positions;
     private final BufferedRecord<T>[] records;
+    private final Set<BufferedRecord<T>> replacements;
     private int cursor;
 
     /**
      * @param positions the base file positions the log records replace, ascending
      * @param records   the log record of each position
+     * @param replacements the log records following unconditional deletes, by identity
      */
-    PositionBased(long[] positions, BufferedRecord<T>[] records) {
+    PositionBased(long[] positions, BufferedRecord<T>[] records, Set<BufferedRecord<T>> replacements) {
       this.positions = positions;
       this.records = records;
+      this.replacements = replacements;
+    }
+
+    @Override
+    public boolean followsDelete(BufferedRecord<T> record) {
+      return replacements.contains(record);
     }
 
     @Override

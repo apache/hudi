@@ -21,7 +21,10 @@ package org.apache.hudi.common.avro;
 import org.apache.hudi.avro.model.HoodieMetadataRecord;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.table.read.BufferedRecord;
+import org.apache.hudi.common.table.read.BufferedRecords;
 import org.apache.hudi.common.testutils.SchemaTestUtil;
+import org.apache.hudi.common.util.ObjectSizeCalculator;
+import org.apache.hudi.common.util.OrderingValues;
 import org.apache.hudi.common.util.SizeEstimator;
 
 import org.apache.avro.generic.GenericData;
@@ -34,6 +37,13 @@ import java.io.IOException;
 import java.util.HashMap;
 
 public class TestAvroRecordSizeEstimator {
+  @Test
+  void testEstimatingDeleteWithoutRow() throws IOException {
+    AvroRecordSizeEstimator estimator = new AvroRecordSizeEstimator(SchemaTestUtil.getSimpleSchema().toAvroSchema());
+    BufferedRecord<IndexedRecord> delete = BufferedRecords.createDelete("id", OrderingValues.getDefault());
+    Assertions.assertEquals(ObjectSizeCalculator.getObjectSize(delete), estimator.sizeEstimate(delete));
+  }
+
   @Test
   void testEstimatingRecord() throws IOException {
     HoodieSchema schema = SchemaTestUtil.getSimpleSchema();

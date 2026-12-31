@@ -99,7 +99,8 @@ class SortedKeyBasedFileGroupRecordBuffer<T> extends KeyBasedFileGroupRecordBuff
 
   @Override
   protected BufferedRecord<T> getAppliedDelete(String recordKey) {
-    return lastAppliedDelete != null && lastAppliedDelete.getRecordKey().equals(recordKey) ? lastAppliedDelete : null;
+    // The log scan can retain deletes for several keys before the first sorted base row is read.
+    return lastAppliedDelete != null && lastAppliedDelete.getRecordKey().equals(recordKey) ? lastAppliedDelete : super.getAppliedDelete(recordKey);
   }
 
   @Override

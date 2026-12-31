@@ -26,22 +26,22 @@ import org.apache.hudi.common.expression.Predicate;
 import org.apache.hudi.common.expression.Predicates;
 import org.apache.hudi.common.schema.internal.InternalSchema;
 import org.apache.hudi.common.table.read.BufferedRecord;
+import org.apache.hudi.common.table.read.BufferedRecords;
 import org.apache.hudi.common.table.read.HoodieReadStats;
 import org.apache.hudi.common.table.read.UpdateProcessor;
 import org.apache.hudi.common.testutils.HoodieTestDataGenerator;
 import org.apache.hudi.common.util.Option;
+import org.apache.hudi.common.util.OrderingValues;
 import org.apache.hudi.common.util.collection.ClosableIterator;
 
-import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
-import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.ArgumentMatchers.any;
@@ -53,14 +53,10 @@ import static org.mockito.Mockito.when;
 class TestReusableKeyBasedRecordBuffer {
   private final HoodieReaderContext<TestRecord> mockReaderContext = mock(HoodieReaderContext.class, RETURNS_DEEP_STUBS);
 
-  @Test
-  void testRemainingLogEntryHandling() throws IOException {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void testRemainingLogEntryHandling(boolean deletedBeforeUpdate) throws IOException {
     // After all base file records are read, only log entries that match the filter should be returned
-    Map<Serializable, BufferedRecord<TestRecord>> preMergedLogRecords = new HashMap<>();
-    preMergedLogRecords.put("1", new BufferedRecord<>("1", 10, new TestRecord("1", 1), 0, null));
-    preMergedLogRecords.put("2", new BufferedRecord<>("2", 10, new TestRecord("2", 2), 0, null));
-    preMergedLogRecords.put("3", new BufferedRecord<>("3", 10, new TestRecord("3", 3), 0, null));
-    preMergedLogRecords.put("4", new BufferedRecord<>("4", 10, new TestRecord("4", 4), 0, null));
     HoodieReadStats readStats = new HoodieReadStats();
     when(mockReaderContext.getPayloadClasses(any())).thenReturn(Option.empty());
     UpdateProcessor<TestRecord> updateProcessor = UpdateProcessor.create(readStats, mockReaderContext, false, Option.empty(), new TypedProperties());
@@ -87,16 +83,30 @@ class TestReusableKeyBasedRecordBuffer {
     when(mockReaderContext.getRecordContext().toBinaryRow(any(), any())).thenAnswer(invocation -> invocation.getArgument(1));
     when(mockReaderContext.getRecordContext().seal(any(), any())).thenAnswer(invocation -> invocation.getArgument(1));
 
+    List<String> ordering = Collections.singletonList("value");
+    KeyBasedFileGroupRecordBuffer<TestRecord> logs = new KeyBasedFileGroupRecordBuffer<>(mockReaderContext,
+        RecordMergeMode.EVENT_TIME_ORDERING, Option.empty(), new TypedProperties(), ordering, updateProcessor);
+    if (deletedBeforeUpdate) {
+      logs.processNextDataRecord(BufferedRecords.createDelete("1", OrderingValues.getDefault()), "1");
+    }
+    for (int i = 1; i <= 4; i++) {
+      String key = String.valueOf(i);
+      logs.processNextDataRecord(new BufferedRecord<>(key, 10, new TestRecord(key, i), 0, null), key);
+    }
     ReusableKeyBasedRecordBuffer<TestRecord> buffer = new ReusableKeyBasedRecordBuffer<>(mockReaderContext,
-        RecordMergeMode.EVENT_TIME_ORDERING, Option.empty(), new TypedProperties(), Collections.singletonList("value"), updateProcessor, preMergedLogRecords);
+        RecordMergeMode.EVENT_TIME_ORDERING, Option.empty(), new TypedProperties(), ordering, updateProcessor, logs);
 
-    List<TestRecord> baseFileRecords = Arrays.asList(new TestRecord("1", 10), new TestRecord("3", 30));
+    List<TestRecord> baseFileRecords = new ArrayList<>(Arrays.asList(new TestRecord("1", 10), new TestRecord("3", 30)));
+    if (deletedBeforeUpdate) {
+      baseFileRecords.add(new TestRecord("1", 11));
+    }
     buffer.setBaseFileIterator(ClosableIterator.wrap(baseFileRecords.iterator()));
 
-    List<TestRecord> actualRecords = new ArrayList<>();
-    while (buffer.hasNext()) {
-      actualRecords.add(buffer.next().getRecord());
+    try {
+      assertEquals(Arrays.asList(new TestRecord("1", deletedBeforeUpdate ? 1 : 10), new TestRecord("3", 3), new TestRecord("2", 2)),
+          BaseTestFileGroupRecordBuffer.getActualRecords(buffer));
+    } finally {
+      logs.close();
     }
-    assertEquals(Arrays.asList(new TestRecord("1", 10), new TestRecord("3", 3), new TestRecord("2", 2)), actualRecords);
   }
 }

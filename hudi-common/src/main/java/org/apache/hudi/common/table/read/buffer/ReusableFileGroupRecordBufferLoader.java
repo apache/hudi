@@ -70,7 +70,7 @@ public class ReusableFileGroupRecordBufferLoader<T> extends LogScanningRecordBuf
     }
     // Create a reusable buffer with the results from the initial scan
     ReusableKeyBasedRecordBuffer<T> reusableBuffer = new ReusableKeyBasedRecordBuffer<>(
-        readerContext, readerContext.getMergeMode(), partialUpdateModeOpt, props, orderingFieldNames, updateProcessor, cachedResults.getLeft().getLogRecords());
+        readerContext, readerContext.getMergeMode(), partialUpdateModeOpt, props, orderingFieldNames, updateProcessor, cachedResults.getLeft());
     return Pair.of(reusableBuffer, cachedResults.getRight());
   }
 

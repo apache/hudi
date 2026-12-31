@@ -19,14 +19,22 @@
 package org.apache.hudi.common.table.read;
 
 import org.apache.hudi.common.avro.AvroRecordContext;
+import org.apache.hudi.common.avro.HoodieAvroReaderContext;
 import org.apache.hudi.common.config.RecordMergeMode;
+import org.apache.hudi.common.config.TypedProperties;
 import org.apache.hudi.common.model.HoodieBaseFile;
 import org.apache.hudi.common.model.HoodieOperation;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.schema.HoodieSchema;
+import org.apache.hudi.common.table.HoodieTableConfig;
+import org.apache.hudi.common.table.read.buffer.BaseTestFileGroupRecordBuffer;
 import org.apache.hudi.common.table.read.buffer.BatchMatcher;
+import org.apache.hudi.common.table.read.buffer.KeyBasedFileGroupRecordBuffer;
+import org.apache.hudi.common.util.Option;
+import org.apache.hudi.common.util.OrderingValues;
 import org.apache.hudi.common.util.collection.ClosableIterator;
 import org.apache.hudi.common.util.collection.EmptyIterator;
+import org.apache.hudi.storage.StorageConfiguration;
 
 import org.apache.avro.Schema;
 import org.apache.avro.SchemaBuilder;
@@ -34,6 +42,7 @@ import org.apache.avro.generic.GenericData;
 import org.apache.avro.generic.IndexedRecord;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -46,11 +55,13 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.apache.hudi.common.table.read.BatchFileGroupMerger.OUTPUT_BATCH_ROWS;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 /**
  * Merges base batches with buffered log records through {@link BatchFileGroupMerger}.
  */
-class TestBatchFileGroupMerger {
+class TestBatchFileGroupMerger extends BaseTestFileGroupRecordBuffer {
 
   private static final Schema OUTPUT_SCHEMA = SchemaBuilder.record("row").fields().requiredString("value").endRecord();
   private static final Schema BASE_READ_SCHEMA = SchemaBuilder.record("row").fields()
@@ -229,6 +240,50 @@ class TestBatchFileGroupMerger {
     assertEquals(1, readStats.getNumInserts());
     assertEquals(1, readStats.getNumUpdates());
     assertEquals(3, readStats.getNumDeletes());
+  }
+
+  @Test
+  void testUpsertAfterUnconditionalDeleteAcrossBatches() throws IOException {
+    HoodieTableConfig tableConfig = mock(HoodieTableConfig.class);
+    when(tableConfig.getRecordKeyFields()).thenReturn(Option.of(new String[] {"record_key"}));
+    when(tableConfig.getPartitionFields()).thenReturn(Option.empty());
+    when(tableConfig.getPayloadClassIfPresent()).thenReturn(Option.empty());
+    HoodieAvroReaderContext reader = new HoodieAvroReaderContext(mock(StorageConfiguration.class), tableConfig, Option.empty(), Option.empty());
+    HoodieReadStats stats = new HoodieReadStats();
+    List<String> orderingFields = Collections.singletonList("value");
+    KeyBasedFileGroupRecordBuffer<IndexedRecord> buffer = buildKeyBasedFileGroupRecordBuffer(
+        reader, tableConfig, stats, null, RecordMergeMode.EVENT_TIME_ORDERING, orderingFields, Option.empty());
+    BatchMatcher<IndexedRecord> matcher;
+    try {
+      // k1 has two base rows, k2 none. k3 has no preceding delete so its higher base value wins.
+      for (String key : Arrays.asList("k1", "k2")) {
+        buffer.processNextDataRecord(BufferedRecords.createDelete(key, OrderingValues.getDefault()), key);
+      }
+      buffer.processNextDataRecord(new BufferedRecord<>("k1", "090", outputRow("090"), null, null), "k1");
+      buffer.processNextDataRecord(new BufferedRecord<>("k2", "091", outputRow("091"), null, null), "k2");
+      buffer.processNextDataRecord(new BufferedRecord<>("k3", "092", outputRow("092"), null, null), "k3");
+      matcher = buffer.batchMatcher(BATCHES).get();
+    } finally {
+      buffer.close();
+    }
+    List<List<IndexedRecord>> batches = Arrays.asList(Collections.singletonList(baseRow("100", "k1")),
+        Arrays.asList(baseRow("102", "k1"), baseRow("103", "k3")));
+    HoodieSchema outputSchema = HoodieSchema.fromAvroSchema(OUTPUT_SCHEMA);
+    BufferedRecordMerger<IndexedRecord> merger = BufferedRecordMergerFactory.create(reader, RecordMergeMode.EVENT_TIME_ORDERING,
+        false, Option.empty(), Option.empty(), outputSchema, new TypedProperties(), Option.empty());
+    List<String> values = new ArrayList<>();
+    try (BatchFileGroupMerger<IndexedRecord, List<IndexedRecord>> result = new BatchFileGroupMerger<>(BATCHES,
+        ClosableIterator.wrap(batches.iterator()), matcher, merger, RecordMergeMode.EVENT_TIME_ORDERING,
+        reader.getRecordContext(), HoodieSchema.fromAvroSchema(BASE_READ_SCHEMA), outputSchema, outputSchema, orderingFields, stats)) {
+      while (result.hasNext()) {
+        result.next().forEach(row -> values.add(row.get(0).toString()));
+      }
+    }
+    Collections.sort(values);
+    assertEquals(Arrays.asList("090", "091", "103"), values);
+    assertEquals(1, stats.getNumUpdates());
+    assertEquals(1, stats.getNumDeletes());
+    assertEquals(1, stats.getNumInserts());
   }
 
   private static IndexedRecord outputRow(String value) {

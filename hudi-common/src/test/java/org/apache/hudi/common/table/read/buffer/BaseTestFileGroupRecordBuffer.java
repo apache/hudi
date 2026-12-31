@@ -136,6 +136,12 @@ public class BaseTestFileGroupRecordBuffer {
       props.setProperty(DELETE_KEY, markerKeyValue.getLeft());
       props.setProperty(DELETE_MARKER, markerKeyValue.getRight());
     });
+    setSchemaHandler(readerContext, props);
+    return buildKeyBasedFileGroupRecordBuffer(readerContext, tableConfig, readStats, recordMerger, recordMergeMode, orderingFieldNames, props,
+        Option.empty());
+  }
+
+  protected static void setSchemaHandler(HoodieReaderContext<IndexedRecord> readerContext, TypedProperties props) {
     FileGroupReaderSchemaHandler<IndexedRecord> fileGroupReaderSchemaHandler = mock(FileGroupReaderSchemaHandler.class);
     when(fileGroupReaderSchemaHandler.getRequiredSchema()).thenReturn(SCHEMA);
     when(fileGroupReaderSchemaHandler.getSchemaForUpdates()).thenReturn(SCHEMA);
@@ -143,8 +149,6 @@ public class BaseTestFileGroupRecordBuffer {
     when(fileGroupReaderSchemaHandler.getSchemaEvolutionTransformer(any(), any())).thenReturn(Option.empty());
     when(fileGroupReaderSchemaHandler.getDeleteContext()).thenReturn(new DeleteContext(props, SCHEMA));
     readerContext.setSchemaHandler(fileGroupReaderSchemaHandler);
-    return buildKeyBasedFileGroupRecordBuffer(readerContext, tableConfig, readStats, recordMerger, recordMergeMode, orderingFieldNames, props,
-        Option.empty());
   }
 
   protected static KeyBasedFileGroupRecordBuffer<IndexedRecord> buildKeyBasedFileGroupRecordBuffer(HoodieReaderContext<IndexedRecord> readerContext,
@@ -175,8 +179,8 @@ public class BaseTestFileGroupRecordBuffer {
     }
   }
 
-  protected static List<IndexedRecord> getActualRecords(FileGroupRecordBuffer<IndexedRecord> fileGroupRecordBuffer) throws IOException {
-    List<IndexedRecord> actualRecords = new ArrayList<>();
+  public static <T> List<T> getActualRecords(HoodieFileGroupRecordBuffer<T> fileGroupRecordBuffer) throws IOException {
+    List<T> actualRecords = new ArrayList<>();
     while (fileGroupRecordBuffer.hasNext()) {
       actualRecords.add(fileGroupRecordBuffer.next().getRecord());
     }

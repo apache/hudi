@@ -40,8 +40,8 @@ public class AvroRecordSizeEstimator implements SizeEstimator<BufferedRecord<Ind
   @Override
   public long sizeEstimate(BufferedRecord<IndexedRecord> record) {
     long sizeOfRecord = ObjectSizeCalculator.getObjectSize(record);
-    // generated record do not contain Schema field, so do not need minus size of Schema.
-    if (record.getRecord() instanceof SpecificRecord) {
+    // Neither a delete without a row nor a generated record holds a reference to the schema.
+    if (record.getRecord() == null || record.getRecord() instanceof SpecificRecord) {
       return sizeOfRecord;
     }
     // do not contain size of Avro schema as the schema is reused among records

@@ -203,12 +203,19 @@ abstract class FileGroupRecordBuffer<T> implements HoodieFileGroupRecordBuffer<T
             dataBlock.getSchema(), dataBlock.getLogBlockHeader().get(INSTANT_TIME));
   }
 
-  protected boolean hasNextBaseRecord(T baseRecord, BufferedRecord<T> logRecordInfo) throws IOException {
+  protected boolean hasNextBaseRecord(T baseRecord, BufferedRecord<T> logRecordInfo, boolean baseRecordDeleted) throws IOException {
     if (logRecordInfo != null) {
       BufferedRecord<T> baseRecordInfo = BufferedRecords.fromEngineRecord(baseRecord, readerSchema, readerContext.getRecordContext(), orderingFieldNames, false);
-      BufferedRecord<T> mergeResult = bufferedRecordMerger.finalMerge(baseRecordInfo, logRecordInfo);
+      // A delete without an ordering value removed the base row. Keep it only as the before image for the update processor.
+      BufferedRecord<T> mergeResult = baseRecordDeleted ? logRecordInfo : bufferedRecordMerger.finalMerge(baseRecordInfo, logRecordInfo);
       nextRecord = updateProcessor.processUpdate(logRecordInfo.getRecordKey(), baseRecordInfo, mergeResult, mergeResult.isDelete());
       return nextRecord != null;
+    }
+
+    if (baseRecordDeleted) {
+      // The first base row already consumed the replacement for this key.
+      updateProcessor.processDeletedDuplicate();
+      return false;
     }
 
     // Inserts
