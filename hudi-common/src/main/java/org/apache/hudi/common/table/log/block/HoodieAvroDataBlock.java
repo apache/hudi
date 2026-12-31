@@ -423,7 +423,17 @@ public class HoodieAvroDataBlock extends HoodieDataBlock {
    */
   @Deprecated
   public HoodieAvroDataBlock(List<HoodieRecord> records, HoodieSchema schema) {
-    super(records, Collections.singletonMap(HeaderMetadataType.SCHEMA, schema.toString()), new HashMap<>(), HoodieRecord.RECORD_KEY_METADATA_FIELD);
+    this(records, schema, Option.empty());
+  }
+
+  /**
+   * This constructor is retained to provide backwards compatibility to HoodieArchivedLogs which were written using
+   * HoodieLogFormat V1.
+   */
+  @Deprecated
+  public HoodieAvroDataBlock(List<HoodieRecord> records, HoodieSchema schema, Option<HoodieLogBlockContentLocation> contentLocation) {
+    super(records, Collections.singletonMap(HeaderMetadataType.SCHEMA, schema.toString()), new HashMap<>(),
+        HoodieRecord.RECORD_KEY_METADATA_FIELD, contentLocation);
   }
 
   public static HoodieAvroDataBlock getBlock(byte[] content, HoodieSchema readerSchema) throws IOException {
@@ -436,6 +446,16 @@ public class HoodieAvroDataBlock extends HoodieDataBlock {
    */
   @Deprecated
   public static HoodieAvroDataBlock getBlock(byte[] content, HoodieSchema readerSchema, InternalSchema internalSchema) throws IOException {
+    return getBlock(content, readerSchema, internalSchema, Option.empty());
+  }
+
+  /**
+   * This method is retained to provide backwards compatibility to HoodieArchivedLogs which were written using
+   * HoodieLogFormat V1.
+   */
+  @Deprecated
+  public static HoodieAvroDataBlock getBlock(byte[] content, HoodieSchema readerSchema, InternalSchema internalSchema,
+                                             Option<HoodieLogBlockContentLocation> contentLocation) throws IOException {
 
     SizeAwareDataInputStream dis = new SizeAwareDataInputStream(new DataInputStream(new ByteArrayInputStream(content)));
 
@@ -464,7 +484,7 @@ public class HoodieAvroDataBlock extends HoodieDataBlock {
       dis.skipBytes(recordLength);
     }
     dis.close();
-    return new HoodieAvroDataBlock(records, readerSchema);
+    return new HoodieAvroDataBlock(records, readerSchema, contentLocation);
   }
 
   private static byte[] compress(String text) {

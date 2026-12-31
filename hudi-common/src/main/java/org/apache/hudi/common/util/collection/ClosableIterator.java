@@ -29,6 +29,14 @@ public interface ClosableIterator<R> extends Iterator<R>, AutoCloseable {
   @Override
   void close(); // override to not throw exception
 
+  /**
+   * @return the estimated number of bytes this iterator retains in memory, which an engine that accounts for the
+   * memory of a read has to charge to the task reading it. An iterator that holds no memory of its own returns 0.
+   */
+  default long getRetainedSizeInBytes() {
+    return 0L;
+  }
+
   static <E> ClosableIterator<E> wrap(Iterator<E> iterator) {
     return new ClosableIterator<E>() {
       @Override

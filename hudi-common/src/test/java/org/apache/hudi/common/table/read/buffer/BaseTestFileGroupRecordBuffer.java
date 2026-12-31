@@ -19,6 +19,7 @@
 
 package org.apache.hudi.common.table.read.buffer;
 
+import org.apache.hudi.common.avro.HoodieAvroReaderContext;
 import org.apache.hudi.common.config.RecordMergeMode;
 import org.apache.hudi.common.config.TypedProperties;
 import org.apache.hudi.common.engine.HoodieReaderContext;
@@ -51,7 +52,9 @@ import org.apache.hudi.common.table.read.TableState;
 import org.apache.hudi.common.table.read.UpdateProcessor;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.OrderingValues;
+import org.apache.hudi.common.util.SizeEstimator;
 import org.apache.hudi.common.util.collection.Pair;
+import org.apache.hudi.storage.StorageConfiguration;
 
 import org.apache.avro.Schema;
 import org.apache.avro.generic.GenericData;
@@ -172,6 +175,25 @@ public class BaseTestFileGroupRecordBuffer {
       when(readerParameters.isSortOutputs()).thenReturn(false);
       return (KeyBasedFileGroupRecordBuffer<IndexedRecord>) recordBufferLoader.getRecordBuffer(readerContext, mockMetaClient.getStorage(), inputSplit,
           orderingFieldNames, TableState.fromMetaClient(mockMetaClient), props, readerParameters, readStats, Option.empty()).getKey();
+    }
+  }
+
+  /**
+   * A reader context whose estimate of the size of a buffered record is a constant, so that a test can assert on the
+   * memory a buffer reports without depending on the object graph of its records: the estimator Hudi uses walks that
+   * graph with JOL, which returns a negative number for some of them.
+   */
+  protected static class FixedRecordSizeReaderContext extends HoodieAvroReaderContext {
+    private final long recordSizeInBytes;
+
+    FixedRecordSizeReaderContext(StorageConfiguration<?> storageConfiguration, HoodieTableConfig tableConfig, long recordSizeInBytes) {
+      super(storageConfiguration, tableConfig, Option.empty(), Option.empty());
+      this.recordSizeInBytes = recordSizeInBytes;
+    }
+
+    @Override
+    public SizeEstimator<BufferedRecord<IndexedRecord>> getRecordSizeEstimator() {
+      return record -> recordSizeInBytes;
     }
   }
 

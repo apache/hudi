@@ -133,8 +133,30 @@ public class ExternalSpillableMap<T extends Serializable, R> implements Map<T, R
    * A custom iterator to wrap over iterating in-memory + disk spilled data.
    */
   @Override
-  public Iterator<R> iterator() {
-    return diskBasedMap == null ? inMemoryMap.values().iterator() : new IteratorWrapper<>(inMemoryMap.values().iterator(), diskBasedMap.iterator());
+  public InMemoryAwareIterator<R> iterator() {
+    Iterator<R> inMemoryIterator = inMemoryMap.values().iterator();
+    if (diskBasedMap == null) {
+      return new InMemoryAwareIterator<R>() {
+        private boolean nextCalled;
+
+        @Override
+        public boolean hasNext() {
+          return inMemoryIterator.hasNext();
+        }
+
+        @Override
+        public R next() {
+          nextCalled = true;
+          return inMemoryIterator.next();
+        }
+
+        @Override
+        public boolean isLastValueInMemory() {
+          return nextCalled;
+        }
+      };
+    }
+    return new IteratorWrapper<>(inMemoryIterator, diskBasedMap.iterator());
   }
 
   /**
@@ -347,6 +369,21 @@ public class ExternalSpillableMap<T extends Serializable, R> implements Map<T, R
   }
 
   /**
+   * An iterator over the values of this map that tells whether the value it returned last is held in memory: only the
+   * values held in memory are part of {@link #getCurrentInMemoryMapSize()}, the ones that spilled to disk are read
+   * back one at a time.
+   *
+   * @param <R> the type of the values
+   */
+  public interface InMemoryAwareIterator<R> extends Iterator<R> {
+    /**
+     * @return whether the value the last call to {@link #next()} returned is held in memory; false when it was read
+     * back from disk, and before the first call to {@code next()}.
+     */
+    boolean isLastValueInMemory();
+  }
+
+  /**
    * The type of map to use for storing the Key, values on disk after it spills
    * from memory in the {@link ExternalSpillableMap}.
    */
@@ -358,12 +395,14 @@ public class ExternalSpillableMap<T extends Serializable, R> implements Map<T, R
 
   /**
    * Iterator that wraps iterating over all the values for this map 1) inMemoryIterator - Iterates over all the data
-   * in-memory map 2) diskLazyFileIterator - Iterates over all the data spilled to disk.
+   * in-memory map 2) diskLazyFileIterator - Iterates over all the data spilled to disk. It tells which of the two the
+   * value it returned last came from.
    */
-  private class IteratorWrapper<R> implements Iterator<R> {
+  private class IteratorWrapper<R> implements InMemoryAwareIterator<R> {
 
     private final Iterator<R> inMemoryIterator;
     private final Iterator<R> diskLazyFileIterator;
+    private boolean lastValueInMemory;
 
     public IteratorWrapper(Iterator<R> inMemoryIterator, Iterator<R> diskLazyFileIterator) {
       this.inMemoryIterator = inMemoryIterator;
@@ -381,9 +420,16 @@ public class ExternalSpillableMap<T extends Serializable, R> implements Map<T, R
     @Override
     public R next() {
       if (inMemoryIterator.hasNext()) {
+        lastValueInMemory = true;
         return inMemoryIterator.next();
       }
+      lastValueInMemory = false;
       return diskLazyFileIterator.next();
+    }
+
+    @Override
+    public boolean isLastValueInMemory() {
+      return lastValueInMemory;
     }
   }
 }
