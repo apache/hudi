@@ -75,6 +75,7 @@ class FakeSpec:
         self.active, self.archived = list(active), list(archived)
         self.contents = contents or {}
         self.file_groups = list(file_groups)
+        self.timezone, self.plans = None, None
         self.legacy = legacy  # an older hudi-rs without the timeline listing and the archive
 
 
@@ -95,6 +96,16 @@ class FakeTimeline:
 
     def get_instant_metadata_in_json(self, instant):
         value = self.spec.contents.get(instant.key(), "")
+        if isinstance(value, Exception):
+            raise value
+        return value if isinstance(value, str) else json.dumps(value)
+
+
+class PlanTimeline(FakeTimeline):
+    """What a later hudi-rs adds: the plan in an instant's requested file."""
+
+    def get_instant_plan_in_json(self, instant):
+        value = self.spec.plans[instant.key()]
         if isinstance(value, Exception):
             raise value
         return value if isinstance(value, str) else json.dumps(value)
@@ -145,14 +156,18 @@ class FakeHudi:
                 self.options = options or {}
 
             def hudi_options(self):
-                return {"hoodie.table.version": str(self.spec.version),
-                        "hoodie.table.type": self.spec.table_type,
-                        "hoodie.table.name": self.spec.name}
+                options = {"hoodie.table.version": str(self.spec.version),
+                           "hoodie.table.type": self.spec.table_type,
+                           "hoodie.table.name": self.spec.name}
+                if self.spec.timezone:
+                    options["hoodie.table.timeline.timezone"] = self.spec.timezone
+                return options
 
             def get_timeline(self):
                 if self.spec.legacy:
                     return LegacyTimeline(self.spec)
-                return FakeTimeline(self.spec, self.options.get(ARCHIVE) == "true")
+                kind = FakeTimeline if self.spec.plans is None else PlanTimeline
+                return kind(self.spec, self.options.get(ARCHIVE) == "true")
 
             def get_file_groups(self, partition_path=None):
                 return [g for g in self.spec.file_groups
@@ -739,7 +754,8 @@ class TimelineInspectTest(ToolCase):
                           (T4, "clean", "completed"), (T3, "savepoint", "completed"),
                           (T3, "replacecommit", "completed"), (T2, "commit", "completed"),
                           (T1, "commit", "completed")])
-        self.assertIn("state transition", out["gaps"][-1]["capability"])
+        self.assertEqual([g["capability"] for g in out["gaps"]],
+                         ["Time of each state transition", "Indexing instants"])
 
     def test_filters(self):
         out = self.ok("timeline_inspect", "--path", "/t/cow", "--state", "pending")
@@ -780,6 +796,61 @@ class TimelineInspectTest(ToolCase):
         out = self.ok("timeline_inspect", "--path", "/t/cow", "--instant", A1,
                       "--include-archived")
         self.assertEqual(self.records(out)[0]["timeline"], "archived")
+
+    def test_the_plan_of_an_inflight_table_service(self):
+        spec = self.tables["/t/cow"]
+        spec.active += [FakeInstant(T6, "compaction", "inflight"),
+                        FakeInstant(T6, "rollback", "inflight")]
+        argv = ("timeline_inspect", "--path", "/t/cow", "--instant", T6, "--action")
+        for action in ("compaction", "rollback"):
+            with self.subTest(action):
+                out = self.ok(*argv, action)
+                self.assertIsNone(out["rows"][0][5])
+                self.assertIn("(%s, inflight): its plan was not read" % action,
+                              out["warnings"][0])
+                self.assertIn("apache/hudi-rs#1718", out["warnings"][0])
+        # an inflight commit has no plan, and an empty file says nothing is wrong
+        self.assertNotIn("warnings", self.ok(*argv, "commit"))
+        spec.plans = {(T6, "compaction", "inflight"): {"operations": [{"fileId": "f1"}]},
+                      (T6, "rollback", "inflight"): HudiCoreError("no requested file")}
+        out = self.ok(*argv, "compaction")
+        self.assertEqual(out["rows"][0][5], {"operations": [{"fileId": "f1"}]})
+        self.assertNotIn("warnings", out)
+        out = self.ok(*argv, "rollback")
+        self.assertIsNone(out["rows"][0][5])
+        self.assertIn("HudiCoreError", out["warnings"][0])
+        spec.plans[(T6, "compaction", "inflight")] = ""
+        self.assertIn("no plan to show", self.ok(*argv, "compaction")["warnings"][0])
+
+    def test_indexing_instants_are_a_gap(self):
+        def names(*argv):
+            out = self.ok("timeline_inspect", "--path", "/t/cow", *argv)
+            return [g["capability"] for g in out["gaps"]]
+        self.assertIn("Indexing instants", names())
+        self.assertIn("Indexing instants", names("--state", "pending"))
+        self.assertNotIn("Indexing instants", names("--action", "clean"))
+        self.assertNotIn("Indexing instants", names("--metadata-table"))
+
+    def test_an_age_in_local_time_is_a_warning(self):
+        path = ("timeline_inspect", "--path", "/t/cow")
+        for timezone, warned in ((None, True), ("LOCAL", True), ("UTC", False), ("utc", False)):
+            self.tables["/t/cow"].timezone = timezone
+            with self.subTest(timezone):
+                self.assertNotIn("warnings", self.ok(*path))
+                out = self.ok(*path, "--min-age-minutes", "5")
+                self.assertEqual("warnings" in out, warned)
+
+    def test_a_trace_says_that_the_archive_was_not_read(self):
+        for argv in (["--file-group", "f1"], ["--trace-partition", "p=a"]):
+            with self.subTest(argv):
+                out = self.ok("timeline_inspect", "--path", "/t/cow", *argv)
+                self.assertEqual(len(out["warnings"]), 1)
+                self.assertIn("--include-archived", out["warnings"][0])
+                out = self.ok("timeline_inspect", "--path", "/t/cow", *argv, "--include-archived")
+                self.assertNotIn("warnings", out)
+        error = self.error("timeline_inspect", "INVALID_ARGUMENT", "--path", "/t/cow", "--file",
+                           "gone.parquet")
+        self.assertIn("--include-archived", error["remedy"])
 
     def test_trace_file_group(self):
         rows = self.records(self.ok("timeline_inspect", "--path", "/t/cow", "--file-group", "f1",

@@ -47,6 +47,8 @@ TRACKED = {
     "instants": "apache/hudi-rs#1413",
     "completion_time": "apache/hudi#21214",
     "archive": "apache/hudi#21215",
+    "plans": "apache/hudi-rs#1718",
+    "indexing": "apache/hudi-rs#1412",
 }
 PENDING_SERVICES = ("compaction", "logcompaction", "clustering")
 
@@ -257,17 +259,43 @@ def show_metadata(timeline, entry):
                                                   exc.message)
     if not text:
         return None, None
+    return _shown_text("Instant %s (%s, %s)" % (entry.instant, entry.action, entry.state), text)
+
+
+def _shown_text(name, text):
     try:
         contents, too_deep = json.loads(text), False
     except RecursionError:
         contents, too_deep = None, True
     except ValueError:
-        return text, ("Instant %s (%s, %s) is not JSON; its text is shown as it is."
-                      % (entry.instant, entry.action, entry.state))
+        return text, "%s is not JSON; its text is shown as it is." % name
     if too_deep or _too_deep(contents, MAX_SHOWN_DEPTH):
-        return None, ("Instant %s (%s, %s) is nested more than %d levels deep and is not shown."
-                      % (entry.instant, entry.action, entry.state, MAX_SHOWN_DEPTH))
+        return None, ("%s is nested more than %d levels deep and is not shown."
+                      % (name, MAX_SHOWN_DEPTH))
     return contents, None
+
+
+# Actions whose plan stays in the requested file while the inflight one is empty. On table
+# version 6 a pending clustering is a replacecommit.
+PLANNED_ACTIONS = ("compaction", "logcompaction", "clustering", "clean", "rollback", "restore",
+                   "replacecommit")
+
+
+def show_plan(timeline, entry):
+    """(plan, warning) of an instant that has gone inflight, whose own file is empty."""
+    name = "Instant %s (%s, %s)" % (entry.instant, entry.action, entry.state)
+    get_plan = getattr(timeline, "get_instant_plan_in_json", None)
+    if get_plan is None:
+        return None, ("%s: its plan was not read. It is in the requested file of the instant, "
+                      "which the installed hudi-rs (%s) cannot read; that needs %s."
+                      % (name, lt.hudi_rs_version() or "unknown version", TRACKED["plans"]))
+    try:
+        text = lt.hudi_call("reading the plan of instant %s" % entry.instant, get_plan, entry.raw)
+    except lt.ToolError as exc:
+        return None, "%s: its plan was not read: %s" % (name, exc.message)
+    if not text:
+        return None, "%s: its requested file is empty, so it has no plan to show." % name
+    return _shown_text(name, text)
 
 
 def _too_deep(value, limit):

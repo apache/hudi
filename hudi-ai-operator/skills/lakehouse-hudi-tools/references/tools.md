@@ -405,11 +405,16 @@ or `log`), `partition`, `file_id`, `base_instant`, `size_bytes`, `replaced_by`,
 
 **Reading it.** Each instant is listed once, in the latest state it reached. The list always
 carries a gap: when each state was reached is unknown, only the completion time is, and on table
-version 6 not even that. The archive adds completed instants only; `--archive-entries` shows the
+version 6 not even that. Another gap says that indexing instants are not listed: use
+`show_inflight_commits` for a stuck index build. `--min-age-minutes` warns when the table keeps
+instant times in its writer's local time: say so before calling a write stuck, unless this machine
+is in the writer's timezone. The archive adds completed instants only; `--archive-entries` shows the
 requested and inflight ones too on version 6, and on version 8 or later a gap says that `hudi-rs`
-lists only the completed ones. A null `metadata` with a warning is one that could not be read. A trace skips a commit it cannot
-read, with a warning, so its history may be incomplete. In `--empty-metadata` a null `error` is an
+lists only the completed ones. A null `metadata` with a warning is one that could not be read;
+for a table service that has gone inflight, `--instant` gives its plan or warns that it was not
+read. A trace covers the active timeline only, with a warning, unless `--include-archived` is
+passed, and skips a commit it cannot read, with a warning, so its history may be incomplete. In `--empty-metadata` a null `error` is an
 empty file and any other says why the metadata could not be read. `--file` finds only files of
 the slices the latest snapshot retains: `INVALID_ARGUMENT` for one the cleaner removed, whose
-history `--file-group` still shows. `INSTANT_NOT_FOUND` means the timeline read has no such
+history `--file-group` with `--include-archived` still shows. `INSTANT_NOT_FOUND` means the timeline read has no such
 instant; `TABLE_NOT_FOUND` with `--metadata-table`, that the table has no metadata table.
