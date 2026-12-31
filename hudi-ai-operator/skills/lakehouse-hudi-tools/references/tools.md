@@ -156,8 +156,10 @@ lines and the last one wins, as in Spark and in Java properties. In Flink SQL th
 within its own clause, the `WITH` of a table, the `SET` of an `ALTER TABLE` or an `OPTIONS` hint:
 when the text has several, a warning gives the line where the options of each start, so match the
 rows to their table by `line`, and let an `ALTER TABLE` change the table it names. Session settings
-(`SET 'key' = 'value'`) are apart from table options. Commented-out options are left out. `redacted: true` means the
-value was changed before it was shown: all of it is `***` when the key names a secret or a
+(`SET 'key' = 'value'`) are apart from table options. Commented-out options are left out, and a
+warning gives their lines with those of options that a missing quote hides: look at these lines,
+and ask if one should count. `redacted: true` means
+the value was changed before it was shown: all of it is `***` when the key names a secret or a
 credential (such as `basic.auth.user.info`), or a credential inside it was replaced by `***`
 (as in `https://***@host`). A warning lists lines that were not understood,
 such as DataFrame writer code or XML, without their text: ask for those settings as

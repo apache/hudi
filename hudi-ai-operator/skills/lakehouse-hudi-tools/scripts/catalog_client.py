@@ -104,9 +104,11 @@ def hive_site_uri():
     for conf_dir in (os.environ.get("HIVE_CONF_DIR"),
                      spark_home and os.path.join(spark_home, "conf")):
         site = conf_dir and os.path.join(conf_dir, "hive-site.xml")
-        if site and os.path.isfile(site):
+        if site:
             try:
                 text = Path(site).read_text(encoding="utf-8", errors="replace")
+            except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
+                continue
             except OSError as exc:
                 problem = problem or "%s %s: %s" % (CANNOT_READ, site, exc.strerror)
                 continue
