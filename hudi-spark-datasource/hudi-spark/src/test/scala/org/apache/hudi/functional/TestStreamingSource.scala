@@ -17,9 +17,10 @@
 
 package org.apache.hudi.functional
 
-import org.apache.hudi.{DataSourceReadOptions, HoodieSparkUtils, SparkAdapterSupport}
+import org.apache.hudi.{DataSourceReadOptions, HoodieCLIUtils, HoodieSparkUtils, SparkAdapterSupport}
 import org.apache.hudi.DataSourceReadOptions.{START_OFFSET, STREAMING_READ_TABLE_VERSION}
 import org.apache.hudi.DataSourceWriteOptions.{ORDERING_FIELDS, PARTITIONPATH_FIELD, RECORDKEY_FIELD, TABLE_TYPE}
+import org.apache.hudi.client.bootstrap.ZeroCopyBootstrapPartitionRegistrar
 import org.apache.hudi.common.config.HoodieReaderConfig
 import org.apache.hudi.common.fs.FSUtils
 import org.apache.hudi.common.model.HoodieTableType
@@ -155,6 +156,48 @@ class TestStreamingSource extends StreamTest with SparkAdapterSupport {
         assert(batchIds(source().getBatch(Some(caughtUp), source().getOffset.get)) == Seq("2"))
       }
     }
+  }
+
+  Seq("1", "2").foreach { readVersion =>
+    test(s"stream continues over a registration of zero copy bootstrap: readVersion=$readVersion") {
+      withZeroCopyTable { (tablePath, checkpoint, append, register) =>
+        def source: org.apache.spark.sql.execution.streaming.Source = new org.apache.hudi.DefaultSource().createSource(
+          spark.sqlContext, checkpoint, None, "hudi", Map("path" -> tablePath, STREAMING_READ_TABLE_VERSION.key -> readVersion))
+        val beforeRegistration = source.getOffset.get
+        register()
+        // the registered rows are not new records, so the stream leaves them out
+        val registration = source.getOffset.get
+        assert(batchIds(source.getBatch(Some(beforeRegistration), registration)).isEmpty)
+        append("2")
+        assert(batchIds(source.getBatch(Some(beforeRegistration), source.getOffset.get)) == Seq("2"))
+        assert(batchIds(source.getBatch(Some(registration), source.getOffset.get)) == Seq("2"))
+      }
+    }
+  }
+
+  /**
+   * Runs the test on a table with the native row "1". `append` adds a native row, and `register` registers a partition
+   * of another directory, with the row "100".
+   */
+  private def withZeroCopyTable(f: (String, String, String => Unit, () => Unit) => Unit): Unit = withTempDir { dir =>
+    val tablePath = s"${dir.getCanonicalPath}/zero_copy"
+    val hivePath = s"${dir.getCanonicalPath}/hive"
+    val noStats = Map("hoodie.metadata.index.column.stats.enable" -> "false", "hoodie.metadata.index.partition.stats.enable" -> "false")
+    def append(id: String): Unit = Seq((id, "native", "10", "001")).toDF(columns: _*).write.format("hudi")
+      .options(commonOptions ++ noStats).option(TBL_NAME.key, "zero_copy").option(PARTITIONPATH_FIELD.key, "name")
+      .option("hoodie.datasource.write.hive_style_partitioning", "true").mode(SaveMode.Append).save(tablePath)
+    Seq(("100", "10", "001")).toDF("id", "price", "ts").write.parquet(s"$hivePath/name=cold")
+    def register(): Unit = {
+      val client = HoodieCLIUtils.createHoodieWriteClient(spark, tablePath, noStats, None)
+      try {
+        ZeroCopyBootstrapPartitionRegistrar.register(client, org.apache.hudi.common.util.Option.of(hivePath),
+          java.util.Collections.singletonList("name=cold"))
+      } finally {
+        client.close()
+      }
+    }
+    append("1")
+    f(tablePath, s"${dir.getCanonicalPath}/checkpoint", append, () => register())
   }
 
   test("streaming commit caps capture flow SQLConf and explicit options win") {

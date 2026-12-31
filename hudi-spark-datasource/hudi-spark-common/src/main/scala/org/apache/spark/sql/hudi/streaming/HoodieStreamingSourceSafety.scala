@@ -18,6 +18,7 @@
 package org.apache.spark.sql.hudi.streaming
 
 import org.apache.hudi.{DataSourceReadOptions, DefaultSource, SparkAdapterSupport}
+import org.apache.hudi.common.bootstrap.ZeroCopyBootstrapRegistry
 import org.apache.hudi.common.model.WriteOperationType
 import org.apache.hudi.common.table.HoodieTableMetaClient
 import org.apache.hudi.common.table.timeline.{HoodieInstant, HoodieTimeline, TimelineUtils}
@@ -203,8 +204,10 @@ private[streaming] object HoodieStreamingSourceSafety extends SparkAdapterSuppor
 
     completed.filter(i => i.getAction == HoodieTimeline.REPLACE_COMMIT_ACTION &&
       offset(i) > start).foreach { instant =>
-      val operation = timeline.readReplaceCommitMetadata(instant).getOperationType
-      if (operation != WriteOperationType.CLUSTER) {
+      val metadata = timeline.readReplaceCommitMetadata(instant)
+      val operation = metadata.getOperationType
+      // a registration of zero copy bootstrap replaces nothing, and incremental reads skip it
+      if (operation != WriteOperationType.CLUSTER && !ZeroCopyBootstrapRegistry.isRegistrationCommit(metadata)) {
         fail(s"logical reset $operation at ${instant.requestedTime()} follows offset $start")
       }
     }

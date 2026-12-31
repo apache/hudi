@@ -20,6 +20,7 @@ package org.apache.hudi.common.table;
 
 import org.apache.hudi.common.HoodieTableFormat;
 import org.apache.hudi.common.NativeTableFormat;
+import org.apache.hudi.common.bootstrap.ZeroCopyBootstrapRegistry;
 import org.apache.hudi.common.config.ConfigProperty;
 import org.apache.hudi.common.config.HoodieConfig;
 import org.apache.hudi.common.config.HoodieMetaserverConfig;
@@ -153,6 +154,7 @@ public class HoodieTableMetaClient implements Serializable {
       + StoragePath.SEPARATOR + ".partitions";
   public static final String BOOTSTRAP_INDEX_BY_FILE_ID_FOLDER_PATH =
       BOOTSTRAP_INDEX_ROOT_FOLDER_PATH + StoragePath.SEPARATOR + ".fileids";
+  public static final String REGISTER_ONLY_BOOTSTRAP_FOLDER_PATH = AUXILIARYFOLDER_NAME + StoragePath.SEPARATOR + ".register_only_bootstrap";
 
   public static final String LOCKS_FOLDER_NAME = METAFOLDER_NAME + StoragePath.SEPARATOR + ".locks";
 
@@ -196,6 +198,9 @@ public class HoodieTableMetaClient implements Serializable {
   @Getter(AccessLevel.NONE)
   private Option<HoodieIndexMetadata> indexMetadataOpt;
   private HoodieTableFormat tableFormat;
+  // zero copy bootstrap registry, with the active timeline it was loaded as of
+  @Getter(AccessLevel.NONE)
+  private transient Pair<HoodieActiveTimeline, ZeroCopyBootstrapRegistry> zeroCopyBootstrapRegistry;
 
   /**
    * Instantiate HoodieTableMetaClient.
@@ -544,6 +549,18 @@ public class HoodieTableMetaClient implements Serializable {
       activeTimeline = tableFormat.getTimelineFactory().createActiveTimeline(this);
     }
     return activeTimeline;
+  }
+
+  /**
+   * Returns the zero copy bootstrap registry as of the active timeline, loading it at most once per timeline load.
+   * Use {@link ZeroCopyBootstrapRegistry#load}, which skips this for tables without zero copy bootstrap.
+   */
+  public synchronized ZeroCopyBootstrapRegistry getZeroCopyBootstrapRegistry() {
+    HoodieActiveTimeline timeline = getActiveTimeline();
+    if (zeroCopyBootstrapRegistry == null || zeroCopyBootstrapRegistry.getKey() != timeline) {
+      zeroCopyBootstrapRegistry = Pair.of(timeline, ZeroCopyBootstrapRegistry.read(this, timeline));
+    }
+    return zeroCopyBootstrapRegistry.getValue();
   }
 
   /**
@@ -1025,6 +1042,7 @@ public class HoodieTableMetaClient implements Serializable {
     private String bootstrapIndexClass;
     private String bootstrapBasePath;
     private Boolean bootstrapIndexEnable;
+    private Boolean registerOnlyBootstrapEnable;
     private Boolean populateMetaFields;
     private MetaFieldsMode metaFieldsMode;
     private ComplexKeyGenEncoding complexKeyGenEncoding;
@@ -1183,6 +1201,11 @@ public class HoodieTableMetaClient implements Serializable {
 
     public TableBuilder setBootstrapIndexEnable(Boolean bootstrapIndexEnable) {
       this.bootstrapIndexEnable = bootstrapIndexEnable;
+      return this;
+    }
+
+    public TableBuilder setRegisterOnlyBootstrapEnable(Boolean registerOnlyBootstrapEnable) {
+      this.registerOnlyBootstrapEnable = registerOnlyBootstrapEnable;
       return this;
     }
 
@@ -1368,11 +1391,13 @@ public class HoodieTableMetaClient implements Serializable {
     /**
      * Sets this builder from the config of an existing table, to write that table's properties again (a rename, a
      * truncate): as {@link #fromProperties(Properties)}, and keeps the properties {@link HoodieTableConfig} does not define,
-     * which the table was created with through {@link #setAdditionalProperties(Properties)}.
+     * which the table was created with through {@link #setAdditionalProperties(Properties)}. It also keeps that the table
+     * may have partitions registered by zero copy bootstrap; a caller that deletes them must unset it.
      */
     public TableBuilder fromTableConfig(HoodieTableConfig tableConfig) {
       Properties tableProperties = tableConfig.getProps();
       fromProperties(tableProperties);
+      setRegisterOnlyBootstrapEnable(tableConfig.isRegisterOnlyBootstrapEnabled());
       Set<String> definedKeys = definedTableConfigKeys();
       Properties additional = new Properties();
       tableProperties.stringPropertyNames().stream().filter(key -> !definedKeys.contains(key))
@@ -1638,6 +1663,10 @@ public class HoodieTableMetaClient implements Serializable {
 
       if (null != bootstrapBasePath) {
         tableConfig.setValue(HoodieTableConfig.BOOTSTRAP_BASE_PATH, bootstrapBasePath);
+      }
+
+      if (Boolean.TRUE.equals(registerOnlyBootstrapEnable)) {
+        tableConfig.setValue(HoodieTableConfig.REGISTER_ONLY_BOOTSTRAP_ENABLE, "true");
       }
 
       if (StringUtils.nonEmpty(orderingFields)) {

@@ -17,17 +17,21 @@
 
 package org.apache.spark.sql.hudi.common
 
-import org.apache.hudi.DataSourceReadOptions
+import org.apache.hudi.{DataSourceReadOptions, HoodieCLIUtils}
+import org.apache.hudi.client.bootstrap.ZeroCopyBootstrapPartitionRegistrar
 import org.apache.hudi.client.common.HoodieSparkEngineContext
 import org.apache.hudi.common.table.HoodieTableMetaClient
+import org.apache.hudi.common.util.{Option => HOption}
 import org.apache.hudi.hadoop.fs.HadoopFSUtils
 import org.apache.hudi.metadata.CatalogBackedTableMetadata
 import org.apache.hudi.storage.StoragePath
 
 import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTablePartition}
 import org.junit.jupiter.api.Assertions.{assertEquals, assertFalse, assertNull, assertTrue}
 
 import java.io.{ByteArrayInputStream, ByteArrayOutputStream, ObjectInputStream, ObjectOutputStream}
+import java.util
 import java.util.stream.Collectors
 
 /**
@@ -605,6 +609,60 @@ class TestCatalogBackedTableMetadata extends HoodieSparkSqlTestBase {
 
       catalogBackedMetadata.close()
       fsBackedMetadata.close()
+    }
+  }
+
+  test("Test catalog-backed listing adds partitions registered by zero copy bootstrap before a sync") {
+    withTempDir { tmp =>
+      val targetTable = generateTableName
+      val tablePath = s"${tmp.getCanonicalPath}/table"
+      val sourcePath = s"${tmp.getCanonicalPath}/source"
+      val statsDisabled = Map(
+        "hoodie.metadata.index.column.stats.enable" -> "false",
+        "hoodie.metadata.index.partition.stats.enable" -> "false")
+      withSQLConf((statsDisabled + (DataSourceReadOptions.FILE_INDEX_PARTITION_LISTING_VIA_CATALOG.key -> "true")).toSeq: _*) {
+        spark.sql(
+          s"""
+             |create table $targetTable (id string, name string, ts bigint, year string, month string) using hudi
+             | tblproperties (primaryKey = 'id', type = 'cow', preCombineField = 'ts')
+             | partitioned by (year, month)
+             | location '$tablePath'
+          """.stripMargin)
+        spark.sql(s"insert into $targetTable values ('1', 'a1', 1000, '2024', '01')")
+        syncPartitionsToCatalog(targetTable)
+        Seq("2023" -> "2", "2022" -> "3").foreach { case (year, id) =>
+          spark.sql(s"select '$id' as id, 'a$id' as name, 1000L as ts").write.parquet(s"$sourcePath/year=$year/month=01")
+        }
+
+        val client = HoodieCLIUtils.createHoodieWriteClient(spark, tablePath, statsDisabled, Option(targetTable))
+        try {
+          ZeroCopyBootstrapPartitionRegistrar.register(client, HOption.of(sourcePath),
+            util.Arrays.asList("year=2023/month=01", "year=2022/month=01"))
+        } finally {
+          client.close()
+        }
+        spark.catalog.refreshTable(targetTable)
+
+        def assertRegisteredPartitionsAreRead(): Unit = {
+          checkAnswer(s"select id, name from $targetTable order by id")(Seq("1", "a1"), Seq("2", "a2"), Seq("3", "a3"))
+          checkAnswer(s"select id, name from $targetTable where year = '2023'")(Seq("2", "a2"))
+          checkAnswer(s"select id, name from $targetTable where month = '01' and year < '2024' order by id")(Seq("2", "a2"), Seq("3", "a3"))
+          checkAnswer(s"select id, name from $targetTable where year = '2024'")(Seq("1", "a1"))
+        }
+        val catalog = spark.sessionState.catalog
+        val database = catalog.getCurrentDatabase
+        // not SHOW PARTITIONS, which lists the partitions of the Hudi table
+        assertEquals(1, catalog.externalCatalog.listPartitions(database, targetTable).size, "the registered partitions are not synced")
+        assertRegisteredPartitionsAreRead()
+
+        // once they are in the catalog too, they are listed once
+        val synced = CatalogTablePartition(Map("year" -> "2023", "month" -> "01"),
+          CatalogStorageFormat.empty.copy(locationUri = Some(new StoragePath(tablePath, "year=2023/month=01").toUri)))
+        catalog.externalCatalog.createPartitions(database, targetTable, Seq(synced), ignoreIfExists = false)
+        assertEquals(2, catalog.externalCatalog.listPartitions(database, targetTable).size)
+        spark.catalog.refreshTable(targetTable)
+        assertRegisteredPartitionsAreRead()
+      }
     }
   }
 

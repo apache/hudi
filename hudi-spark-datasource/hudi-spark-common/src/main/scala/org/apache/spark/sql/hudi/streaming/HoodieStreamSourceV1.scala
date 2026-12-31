@@ -22,6 +22,7 @@ package org.apache.spark.sql.hudi.streaming
 import org.apache.hudi.{DataSourceOptionsHelper, DataSourceReadOptions, HoodieCopyOnWriteCDCHadoopFsRelationFactory, HoodieCopyOnWriteIncrementalHadoopFsRelationFactoryV1, HoodieMergeOnReadCDCHadoopFsRelationFactory, HoodieMergeOnReadIncrementalHadoopFsRelationFactoryV1, HoodieSchemaConversionUtils, HoodieSparkUtils, IncrementalRelationV1, MergeOnReadIncrementalRelationV1, SparkAdapterSupport}
 import org.apache.hudi.DataSourceReadOptions.INCREMENTAL_READ_HANDLE_HOLLOW_COMMIT
 import org.apache.hudi.cdc.HoodieCDCFileIndex
+import org.apache.hudi.common.bootstrap.ZeroCopyBootstrapRegistry
 import org.apache.hudi.common.config.HoodieReaderConfig
 import org.apache.hudi.common.model.HoodieTableType
 import org.apache.hudi.common.table.{HoodieTableMetaClient, HoodieTableVersion, TableSchemaResolver}
@@ -64,7 +65,7 @@ class HoodieStreamSourceV1(sqlContext: SQLContext,
 
   private lazy val tableType = metaClient.getTableType
 
-  private lazy val isBootstrappedTable = metaClient.getTableConfig.getBootstrapBasePath.isPresent
+  private lazy val isBootstrappedTable = ZeroCopyBootstrapRegistry.needsBootstrapReadPath(metaClient)
 
   private val isCDCQuery = HoodieCDCFileIndex.isCDCEnabled(metaClient) &&
     parameters.get(DataSourceReadOptions.QUERY_TYPE.key).contains(DataSourceReadOptions.QUERY_TYPE_INCREMENTAL_OPT_VAL) &&
