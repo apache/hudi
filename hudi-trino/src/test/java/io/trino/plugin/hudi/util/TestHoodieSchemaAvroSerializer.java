@@ -590,6 +590,24 @@ final class TestHoodieSchemaAvroSerializer
         }
     }
 
+    @Test
+    void testDateOrderingValueComparesWithDeleteRecordOrderingValue()
+    {
+        HoodieSchema schema = HoodieSchema.createRecord("rec", null, null, List.of(
+                HoodieSchemaField.of("day", HoodieSchema.createDate())));
+        PageBuilder pageBuilder = new PageBuilder(List.of(DATE));
+        pageBuilder.declarePosition();
+        DATE.writeLong(pageBuilder.getBlockBuilder(0), 10);
+        IndexedRecord baseRow = new HoodieSchemaAvroSerializer(List.of(dataColumn("day", DATE)), schema.toAvroSchema())
+                .serialize(pageBuilder.build(), 0);
+
+        Comparable baseOrderingValue = (Comparable) AvroRecordContext.getOrderingValueFromIndexedRecord(baseRow, "day", false);
+        AvroOrderingValueConverter converter = AvroOrderingValueConverter.create(schema, List.of("day"), false);
+        assertThat(baseOrderingValue.compareTo(converter.convert(9))).isPositive();
+        assertThat(baseOrderingValue.compareTo(converter.convert(10))).isZero();
+        assertThat(baseOrderingValue.compareTo(converter.convert(11))).isNegative();
+    }
+
     /**
      * hudi-common compares the ordering value of a serialized base row with those of Avro log rows and delete records,
      * which are Utf8 (AvroOrderingValueConverter turns a delete record's String into Utf8), so a string ordering field
