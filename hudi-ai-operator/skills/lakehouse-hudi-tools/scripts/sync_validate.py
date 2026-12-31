@@ -38,26 +38,36 @@ import lakehouse_tool as lt
 COLUMNS = ["catalog", "database", "table", "check", "status", "catalog_value", "storage_value",
            "detail"]
 
+# hudi-rs gives no completion times, which last_commit_completion_time_sync would be compared with.
+LATE_COMMIT = ("compared by requested time: a commit requested before this one that completed "
+               "after the sync is not detected")
+
 # Arrow type names as the Hive metastore and Glue write the same types.
 HIVE_TYPES = {"int8": "tinyint", "int16": "smallint", "int32": "int", "int64": "bigint",
               "float": "float", "double": "double", "bool": "boolean", "string": "string",
               "large_string": "string", "binary": "binary", "large_binary": "binary",
-              "date32[day]": "date"}
+              "date32[day]": "date", "time32[ms]": "int", "time64[us]": "bigint"}
 
 
-def hive_type(arrow_type):
+def hive_type(arrow_type, timestamp="timestamp"):
+    """The type the sync registers for an Arrow type. ``timestamp`` is what it registers for a
+    timestamp at any depth: timestamp, or bigint unless it was told to keep timestamps."""
     import pyarrow as pa
 
     if pa.types.is_struct(arrow_type):
-        return "struct<%s>" % ",".join("%s:%s" % (f.name, hive_type(f.type)) for f in arrow_type)
+        return "struct<%s>" % ",".join("%s:%s" % (f.name, hive_type(f.type, timestamp))
+                                     for f in arrow_type)
     if pa.types.is_list(arrow_type) or pa.types.is_large_list(arrow_type):
-        return "array<%s>" % hive_type(arrow_type.value_type)
+        return "array<%s>" % hive_type(arrow_type.value_type, timestamp)
     if pa.types.is_map(arrow_type):
-        return "map<%s,%s>" % (hive_type(arrow_type.key_type), hive_type(arrow_type.item_type))
+        return "map<%s,%s>" % (hive_type(arrow_type.key_type, timestamp),
+                               hive_type(arrow_type.item_type, timestamp))
     if pa.types.is_decimal(arrow_type):
         return "decimal(%d,%d)" % (arrow_type.precision, arrow_type.scale)
     if pa.types.is_timestamp(arrow_type):
-        return "timestamp"
+        return timestamp
+    if pa.types.is_fixed_size_binary(arrow_type):
+        return "binary"
     return HIVE_TYPES.get(str(arrow_type), str(arrow_type))
 
 
@@ -65,10 +75,9 @@ def norm_type(value):
     return "".join((value or "").lower().split())
 
 
-def types_agree(catalog_type, storage_type):
-    a, b = norm_type(catalog_type), norm_type(storage_type)
-    # A timestamp is registered as bigint unless the sync was told to keep timestamps.
-    return a == b or (b == "timestamp" and a == "bigint")
+def types_agree(catalog_type, arrow_type):
+    return norm_type(catalog_type) in {norm_type(hive_type(arrow_type, timestamp))
+                                       for timestamp in ("timestamp", "bigint")}
 
 
 class Storage:
@@ -76,8 +85,6 @@ class Storage:
 
     def __init__(self, path):
         self.table = lt.open_hudi_table(path)
-        self.partition_fields = [f.name for f in lt.hudi_call(
-            "reading the partition schema", self.table.get_partition_schema)]
         timeline = lt.hudi_call("reading the timeline", self.table.get_timeline)
         commits = set()
         for getter in ("get_completed_commits", "get_completed_deltacommits",
@@ -86,8 +93,13 @@ class Storage:
             if fn is not None:
                 commits.update(i.timestamp for i in lt.hudi_call("listing commits", fn))
         self.commits = sorted(commits)
-        self.latest = lt.hudi_call("finding the latest commit",
-                                   timeline.get_latest_commit_timestamp)
+        self.latest = lt.latest_commit(timeline)
+        # Without a commit the schema is the one the table was created with, if it records one.
+        self.has_schema = self.latest is not None or \
+            "hoodie.table.create.schema" in lt.table_options(self.table)
+        self.partition_fields = [f.name for f in lt.hudi_call(
+            "reading the partition schema", self.table.get_partition_schema)] \
+            if self.has_schema else None
         self._schema = None
         self._partitions = None
 
@@ -136,19 +148,35 @@ def validate(reg, storage, path, catalog, max_partitions, rows):
     synced = reg.parameters.get("last_commit_time_sync")
     if synced is None:
         check(rows, reg, "last_synced_commit", None, None, storage.latest,
-              "the registration has no last_commit_time_sync")
+              "the registration has no last_commit_time_sync" if storage.latest else
+              "the table has no completed commit to sync")
     else:
         behind = [c for c in storage.commits if c > synced]
         check(rows, reg, "last_synced_commit", synced == storage.latest, synced, storage.latest,
-              "%d completed commit(s) after the last sync" % len(behind) if behind else "")
+              "%d completed commit(s) after the last sync" % len(behind) if behind else
+              LATE_COMMIT if synced == storage.latest else "")
 
     # The catalogs keep names in lower case, and Hudi's sync compares them ignoring case.
     partition_keys = [k for k, _ in reg.partition_keys]
+    if storage.has_schema:
+        validate_schema(reg, storage, partition_keys, rows)
+    else:
+        for name in ("partition_keys", "columns", "column_types"):
+            check(rows, reg, name, None, None, None,
+                  "the table has no completed commit and records no schema")
+
+    if not partition_keys and storage.partition_fields == []:
+        check(rows, reg, "partitions", True, [], [], "not partitioned")
+        return
+    validate_partitions(reg, storage, path, catalog, max_partitions, rows)
+
+
+def validate_schema(reg, storage, partition_keys, rows):
     check(rows, reg, "partition_keys",
           [k.lower() for k in partition_keys] == [f.lower() for f in storage.partition_fields],
           partition_keys, storage.partition_fields)
 
-    stored = {f.name.lower(): hive_type(f.type) for f in storage.schema()}
+    stored = {f.name.lower(): f.type for f in storage.schema()}
     registered = {c.lower(): t for c, t in reg.columns + reg.partition_keys}
     missing = [c for c in stored if c not in registered]
     extra = [c for c in registered if c not in stored]
@@ -156,13 +184,12 @@ def validate(reg, storage, path, catalog, max_partitions, rows):
           "; ".join(filter(None, ["not registered: " + ", ".join(missing) if missing else "",
                                   "not in the table schema: " + ", ".join(extra) if extra
                                   else ""])))
-    differ = ["%s (%s vs %s)" % (c, registered[c], stored[c]) for c in stored
+    differ = ["%s (%s vs %s)" % (c, registered[c], hive_type(stored[c])) for c in stored
               if c in registered and not types_agree(registered[c], stored[c])]
     check(rows, reg, "column_types", not differ, None, None, "; ".join(differ))
 
-    if not partition_keys and not storage.partition_fields:
-        check(rows, reg, "partitions", True, [], [], "not partitioned")
-        return
+
+def validate_partitions(reg, storage, path, catalog, max_partitions, rows):
     try:
         parts, more = catalog.partitions(reg.database, reg.name, max_partitions)
     except lt.ToolError as exc:
@@ -200,6 +227,8 @@ def execute(args):
             if args.catalog != "all":
                 raise lt.ToolError("CATALOG_NOT_REACHABLE", "The %s catalog is not configured: "
                                    "%s." % (catalog_name, why), "Pass the catalog's address.")
+            if why.startswith(cc.CANNOT_READ):
+                warnings.append("%s not checked: %s" % (catalog_name, why))
             continue
         try:
             catalog.ping()

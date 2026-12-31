@@ -24,7 +24,8 @@
 """Describe a Hudi table from its table properties: table type, table version, record key,
 partition fields, ordering fields, key generator and merge mode.
 
-One row per field, with the property it was read from. A field the table does not record is
+One row per field, with the property it was read from, and one merge_property row for each stored
+hoodie.record.merge.property.* setting. A field the table does not record is
 null, never a default. --all adds every stored property, as hudi-cli `desc` and the
 show_table_properties procedure list them. Works on a table version hudi-rs does not read,
 with a warning, since only the properties are read.
@@ -53,8 +54,11 @@ FIELDS = [
     ("merge_mode", ["hoodie.record.merge.mode"], False),
     ("merge_strategy_id", ["hoodie.record.merge.strategy.id"], False),
     ("payload_class", ["hoodie.compaction.payload.class"], False),
+    ("legacy_payload_class", ["hoodie.table.legacy.payload.class"], False),
+    ("partial_update_mode", ["hoodie.table.partial.update.mode"], False),
     ("base_file_format", ["hoodie.table.base.file.format"], False),
     ("table_format", ["hoodie.table.format"], False),
+    ("meta_fields_mode", ["hoodie.meta.fields.mode"], False),
     ("populate_meta_fields", ["hoodie.populate.meta.fields"], False),
     ("hive_style_partitioning", ["hoodie.datasource.write.hive_style_partitioning"], False),
     ("partition_path_urlencoded", ["hoodie.datasource.write.partitionpath.urlencode"], False),
@@ -62,6 +66,8 @@ FIELDS = [
     ("timeline_timezone", ["hoodie.table.timeline.timezone"], False),
     ("cdc_enabled", ["hoodie.table.cdc.enabled"], False),
 ]
+# Settings of the merge, such as the column and value that mark a delete.
+MERGE_PROPERTY_PREFIX = "hoodie.record.merge.property."
 
 
 def split_fields(value):
@@ -80,7 +86,12 @@ def execute(args):
         value = options.get(key) if key else None
         if value is not None and is_list:
             value = split_fields(value)
+        if value and field == "partition_fields":
+            # CustomKeyGenerator stores field:type, such as ts:timestamp.
+            value = [name.split(":")[0] for name in value]
         rows.append([field, value, key])
+    rows += [["merge_property", options[key], key] for key in sorted(options)
+             if key.startswith(MERGE_PROPERTY_PREFIX)]
     if options.get("hoodie.record.merge.mode") is None:
         gaps.append(lt.gap(
             "Resolve the merge mode of a table that does not record it", "apache/hudi#21224",
