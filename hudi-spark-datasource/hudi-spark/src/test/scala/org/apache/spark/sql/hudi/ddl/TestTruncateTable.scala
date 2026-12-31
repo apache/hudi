@@ -65,6 +65,33 @@ class TestTruncateTable extends HoodieSparkSqlTestBase {
     }
   }
 
+  test("Rename keeps and truncate removes that partitions may be registered by zero copy bootstrap") {
+    withTempDir { tmp =>
+      Seq(true, false).foreach { byProcedure =>
+        val tableName = generateTableName
+        val tablePath = s"${tmp.getCanonicalPath}/$tableName"
+        spark.sql(s"create table $tableName (id int, value string) using hudi partitioned by (value) " +
+          s"location '$tablePath' tblproperties (type='cow', primaryKey='id')")
+        val created = createMetaClient(spark, tablePath)
+        val enabled = new java.util.Properties()
+        enabled.setProperty(HoodieTableConfig.REGISTER_ONLY_BOOTSTRAP_ENABLE.key, "true")
+        HoodieTableConfig.update(created.getStorage, created.getMetaPath, enabled)
+        spark.sql(s"refresh table $tableName")
+
+        val renamed = s"${tableName}_renamed"
+        spark.sql(s"alter table $tableName rename to $renamed")
+        assert(createMetaClient(spark, tablePath).getTableConfig.isRegisterOnlyBootstrapEnabled)
+
+        if (byProcedure) {
+          spark.sql(s"call truncate_table(table => '$renamed')").collect()
+        } else {
+          spark.sql(s"truncate table $renamed")
+        }
+        assert(!createMetaClient(spark, tablePath).getTableConfig.isRegisterOnlyBootstrapEnabled)
+      }
+    }
+  }
+
   test("Test Truncate non-partitioned Table") {
     Seq("cow", "mor").foreach { tableType =>
       val tableName = generateTableName

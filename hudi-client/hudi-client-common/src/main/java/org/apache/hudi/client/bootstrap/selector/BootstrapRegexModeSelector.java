@@ -22,6 +22,7 @@ import org.apache.hudi.avro.model.HoodieFileStatus;
 import org.apache.hudi.client.bootstrap.BootstrapMode;
 import org.apache.hudi.common.util.collection.Pair;
 import org.apache.hudi.config.HoodieWriteConfig;
+import org.apache.hudi.exception.HoodieNotSupportedException;
 
 import lombok.extern.slf4j.Slf4j;
 
@@ -46,6 +47,11 @@ public class BootstrapRegexModeSelector extends BootstrapModeSelector {
     super(writeConfig);
     this.pattern = Pattern.compile(writeConfig.getBootstrapModeSelectorRegex());
     this.bootstrapModeOnMatch = writeConfig.getBootstrapModeForRegexMatch();
+    if (BootstrapMode.REGISTER_ONLY.equals(bootstrapModeOnMatch)) {
+      // The other partitions would get "the other mode", which is not defined once there are three modes.
+      throw new HoodieNotSupportedException("Bootstrap mode " + BootstrapMode.REGISTER_ONLY + " is not supported by "
+          + BootstrapRegexModeSelector.class.getSimpleName() + "; use " + RegisterOnlyBootstrapModeSelector.class.getName());
+    }
     this.defaultMode = BootstrapMode.FULL_RECORD.equals(bootstrapModeOnMatch)
         ? BootstrapMode.METADATA_ONLY : BootstrapMode.FULL_RECORD;
     log.info("Default Mode :{}, on Match Mode :{}", defaultMode, bootstrapModeOnMatch);

@@ -514,9 +514,11 @@ public abstract class AbstractTableFileSystemView implements SyncableFileSystemV
       } else if (isMultipleBaseFileFormatsEnabled) {
         return pathName.contains(HoodieFileFormat.PARQUET.getFileExtension())
             || pathName.contains(HoodieFileFormat.ORC.getFileExtension())
-            || pathName.contains(HoodieFileFormat.HFILE.getFileExtension());
+            || pathName.contains(HoodieFileFormat.HFILE.getFileExtension())
+            || ExternalFilePathUtil.isExternallyCreatedFile(pathName);
       } else {
-        return pathName.contains(baseFileExtension);
+        // an externally created file keeps its original name, which may have no extension, e.g. Hive's 000000_0
+        return pathName.contains(baseFileExtension) || ExternalFilePathUtil.isExternallyCreatedFile(pathName);
       }
     };
     // A table of a non-native table format can hold data files that Hudi did not write; they carry

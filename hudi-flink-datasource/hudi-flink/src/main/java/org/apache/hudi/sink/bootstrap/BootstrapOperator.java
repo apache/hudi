@@ -20,6 +20,7 @@ package org.apache.hudi.sink.bootstrap;
 
 import org.apache.hudi.client.common.HoodieFlinkEngineContext;
 import org.apache.hudi.client.model.HoodieFlinkInternalRow;
+import org.apache.hudi.common.bootstrap.ZeroCopyBootstrapRegistry;
 import org.apache.hudi.common.fs.FSUtils;
 import org.apache.hudi.common.model.FileSlice;
 import org.apache.hudi.common.schema.HoodieSchema;
@@ -161,6 +162,12 @@ public class BootstrapOperator
     final int parallelism = RuntimeContextUtils.getNumberOfParallelSubtasks(getRuntimeContext());
     final int maxParallelism = RuntimeContextUtils.getMaxNumberOfParallelSubtasks(getRuntimeContext());
     final int taskID = RuntimeContextUtils.getIndexOfThisSubtask(getRuntimeContext());
+
+    if (ZeroCopyBootstrapRegistry.load(this.hoodieTable.getMetaClient()).contains(partitionPath)) {
+      // its files are read-only, may be in cold storage and hold no record keys
+      log.info("Skip loading the index of partition {}, registered by zero copy bootstrap", partitionPath);
+      return;
+    }
 
     HoodieTimeline commitsTimeline = this.hoodieTable.getMetaClient().getCommitsTimeline();
     if (!StringUtils.isNullOrEmpty(lastInstantTime)) {
