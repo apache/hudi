@@ -49,6 +49,10 @@ public class HoodieSparkClusteringClient<T> extends
     log.info("Executing clustering instance {}", instantTime);
     SparkRDDWriteClient<T> writeClient = (SparkRDDWriteClient<T>) clusteringClient;
     Option<HoodieCommitMetadata> commitMetadata = writeClient.cluster(instantTime).getCommitMetadata();
+    if (!commitMetadata.isPresent()) {
+      log.warn("Clustering for instant ({}) was not committed because of a concurrent write", instantTime);
+      return;
+    }
     Stream<HoodieWriteStat> hoodieWriteStatStream = commitMetadata.get().getPartitionToWriteStats().entrySet().stream().flatMap(e ->
             e.getValue().stream());
     long errorsCount = hoodieWriteStatStream.mapToLong(HoodieWriteStat::getTotalWriteErrors).sum();

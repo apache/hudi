@@ -27,6 +27,7 @@ import org.apache.hudi.avro.model.HoodieRollbackMetadata;
 import org.apache.hudi.callback.common.WriteStatusValidator;
 import org.apache.hudi.client.embedded.EmbeddedTimelineService;
 import org.apache.hudi.client.heartbeat.WriterHeartbeatUtils;
+import org.apache.hudi.client.transaction.ClusteringCommitCheck;
 import org.apache.hudi.client.transaction.TransactionManager;
 import org.apache.hudi.client.transaction.TransactionUtils;
 import org.apache.hudi.client.validator.PreWriteValidatorUtils;
@@ -85,6 +86,7 @@ import org.apache.hudi.exception.HoodieNotSupportedException;
 import org.apache.hudi.exception.HoodieRestoreException;
 import org.apache.hudi.exception.HoodieRollbackException;
 import org.apache.hudi.exception.HoodieSavepointException;
+import org.apache.hudi.exception.HoodieWriteConflictException;
 import org.apache.hudi.index.HoodieIndex;
 import org.apache.hudi.keygen.KeyGenUtils;
 import org.apache.hudi.keygen.constant.KeyGeneratorType;
@@ -288,7 +290,7 @@ public abstract class BaseHoodieWriteClient<T, I, K, O> extends BaseHoodieClient
     this.txnManager.beginStateChange(Option.of(inflightInstant),
         lastCompletedTxnAndMetadata.isPresent() ? Option.of(lastCompletedTxnAndMetadata.get().getLeft()) : Option.empty());
     try {
-      preCommit(table, metadata);
+      preCommit(table, metadata, instantTime);
       if (config.shouldWriteUpdatesAsDeletesAndInserts() && HoodieTimeline.DELTA_COMMIT_ACTION.equals(commitActionType)) {
         BaseWriteHelper.validateNoCompactionRequestedAfterDeletes(createMetaClient(true), instantTime, metadata);
       }
@@ -442,18 +444,35 @@ public abstract class BaseHoodieWriteClient<T, I, K, O> extends BaseHoodieClient
    * Any pre-commit actions like conflict resolution goes here.
    * @param commitTable the table the commit was prepared with, created before the transaction started.
    * @param metadata commit metadata for which pre commit is being invoked.
+   * @param instantTime instant time of the commit.
    */
-  protected void preCommit(HoodieTable commitTable, HoodieCommitMetadata metadata) {
+  protected void preCommit(HoodieTable commitTable, HoodieCommitMetadata metadata, String instantTime) {
     // Create a Hoodie table after startTxn which encapsulated the commits and files visible.
     // Important to create this after the lock to ensure the latest commits show up in the timeline without need for reload.
-    // Only conflict resolution and rolling metadata read the timeline of this table.
+    // Only conflict resolution and rolling metadata need the table. The clustering check only needs the timeline.
     boolean readsTimeline = config.needResolveWriteConflict(metadata.getOperationType(), commitTable.isMetadataTable(), config,
         commitTable.getMetaClient().getTableConfig()) || (!commitTable.isMetadataTable() && !config.getRollingMetadataKeys().isEmpty());
     HoodieTable table = readsTimeline ? createTable(config) : commitTable;
     resolveWriteConflict(table, metadata, this.pendingInflightAndRequestedInstants);
+    if (config.isClusteringCommitCheckEnabled() && !table.isMetadataTable() && ClusteringCommitCheck.updatesFileGroups(metadata)) {
+      // The table of the commit was created before taking the lock
+      checkNotReplacedByClustering(table.getMetaClient(),
+          readsTimeline ? table.getActiveTimeline() : loadActiveTimeline(table.getMetaClient()), instantTime, metadata);
+    }
 
     // Merge rolling metadata after conflict resolution, still within the lock
     mergeRollingMetadata(table, metadata);
+  }
+
+  private void checkNotReplacedByClustering(HoodieTableMetaClient metaClient, HoodieActiveTimeline timeline, String instantTime,
+                                            HoodieCommitMetadata metadata) {
+    try {
+      ClusteringCommitCheck.checkNotReplacedByClustering(timeline, metaClient.getInstantGenerator(), instantTime, metadata);
+    } catch (HoodieWriteConflictException e) {
+      metrics.emitConflictResolutionFailed();
+      e.getCategory().ifPresent(metrics::emitConflictResolutionByCategory);
+      throw e;
+    }
   }
 
   /**

@@ -284,6 +284,17 @@ public class HoodieClusteringConfig extends HoodieConfig {
           + "considered expired unless its instant creation time is at least this many minutes old. This serves as a guardrail to avoid "
           + "unnecessary work in rolling back clustering instants that other writers are already attempting to roll back.");
 
+  public static final ConfigProperty<Boolean> CLUSTERING_COMMIT_CHECK_ENABLE = ConfigProperty
+      .key("hoodie.clustering.commit.check.enable")
+      .defaultValue(true)
+      .markAdvanced()
+      .sinceVersion("1.3.0")
+      .withDocumentation("Whether writers and clustering check for each other at commit, in every concurrency mode. Clustering replaces "
+          + "file groups as a whole, so without the check, an update of a file group that is being clustered can be committed and "
+          + "never be read. A writer fails if clustering replaced a file group that it updated. Clustering is not committed, and its "
+          + "plan is removed, if one of its file groups has an update that it did not read. The check needs a lock provider that is "
+          + "shared by the writers and the clustering job.");
+
   public static final ConfigProperty<String> SCHEDULE_INLINE_CLUSTERING = ConfigProperty
       .key("hoodie.clustering.schedule.inline")
       .defaultValue("false")
@@ -691,6 +702,11 @@ public class HoodieClusteringConfig extends HoodieConfig {
 
     public Builder withAsyncClustering(Boolean asyncClustering) {
       clusteringConfig.setValue(ASYNC_CLUSTERING_ENABLE, String.valueOf(asyncClustering));
+      return this;
+    }
+
+    public Builder withClusteringCommitCheck(boolean enable) {
+      clusteringConfig.setValue(CLUSTERING_COMMIT_CHECK_ENABLE, String.valueOf(enable));
       return this;
     }
 

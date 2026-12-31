@@ -2159,6 +2159,10 @@ public class HoodieWriteConfig extends HoodieConfig {
     return inlineClusteringEnabled() || isAsyncClusteringEnabled();
   }
 
+  public boolean isClusteringCommitCheckEnabled() {
+    return getBooleanOrDefault(HoodieClusteringConfig.CLUSTERING_COMMIT_CHECK_ENABLE);
+  }
+
   public boolean isRollbackPendingClustering() {
     return getBoolean(HoodieClusteringConfig.ROLLBACK_PENDING_CLUSTERING_ON_CONFLICT);
   }

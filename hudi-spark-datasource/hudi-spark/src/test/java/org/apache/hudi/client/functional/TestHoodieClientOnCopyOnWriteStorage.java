@@ -162,6 +162,7 @@ import static org.apache.hudi.testutils.Assertions.assertNoWriteErrors;
 import static org.apache.hudi.testutils.Assertions.assertPartitionMetadata;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -1198,15 +1199,19 @@ public class TestHoodieClientOnCopyOnWriteStorage extends HoodieClientTestBase {
     allRecords.addAll(dataGen.generateUpdates(commitTime, 200));
     writeAndVerifyBatch(client, allRecords, commitTime, true);
 
-    // verify inflight clustering was rolled back
+    // The pending clustering has not read the update. It is rolled back by the writer if rollbackPendingClustering is true, and
+    // otherwise by the clustering itself when it tries to commit. The inline clustering after the update then succeeds.
     metaClient.reloadActiveTimeline();
-    if (rollbackPendingClustering) {
-      // if rollbackPendingClustering is true, first one will be rolled back and 2nd one will succeed
-      assertEquals(1, metaClient.getActiveTimeline().getCommitsTimeline().filterCompletedInstants().filter(instant -> instant.getAction().equals(REPLACE_COMMIT_ACTION)).countInstants());
-    } else {
-      // if rollbackPendingClustering is false, two completed RC should be found
-      assertEquals(2, metaClient.getActiveTimeline().getCommitsTimeline().filterCompletedInstants().filter(instant -> instant.getAction().equals(REPLACE_COMMIT_ACTION)).countInstants());
-    }
+    List<HoodieInstant> completedClusterings = metaClient.getActiveTimeline().getCommitsTimeline().filterCompletedInstants()
+        .filter(instant -> instant.getAction().equals(REPLACE_COMMIT_ACTION)).getInstants();
+    assertEquals(1, completedClusterings.size());
+    assertNotEquals(pendingClusteringInstant.requestedTime(), completedClusterings.get(0).requestedTime());
+    assertEquals(0, metaClient.getActiveTimeline().filterPendingReplaceOrClusteringTimeline().countInstants());
+
+    // Counting the rows is not enough, since a hidden update leaves the old rows
+    Dataset<Row> rows = sparkSession.read().format("hudi").load(basePath);
+    assertEquals(400, rows.count());
+    assertEquals(400, rows.filter("_hoodie_commit_time = '" + commitTime + "'").count());
   }
 
   @Test

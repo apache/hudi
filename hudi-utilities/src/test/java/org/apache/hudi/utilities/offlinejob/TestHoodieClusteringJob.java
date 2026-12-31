@@ -19,6 +19,7 @@
 package org.apache.hudi.utilities.offlinejob;
 
 import org.apache.hudi.client.SparkRDDWriteClient;
+import org.apache.hudi.client.WriteStatus;
 import org.apache.hudi.common.config.HoodieMetadataConfig;
 import org.apache.hudi.common.config.HoodieStorageConfig;
 import org.apache.hudi.common.model.HoodieAvroPayload;
@@ -37,6 +38,8 @@ import org.apache.hudi.hadoop.fs.HadoopFSUtils;
 import org.apache.hudi.testutils.HoodieClientTestUtils;
 import org.apache.hudi.utilities.HoodieClusteringJob;
 
+import org.apache.spark.sql.Dataset;
+import org.apache.spark.sql.Row;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -50,8 +53,10 @@ import static org.apache.hudi.common.table.HoodieTableMetaClient.METAFOLDER_NAME
 import static org.apache.hudi.common.table.HoodieTableMetaClient.TIMELINEFOLDER_NAME;
 import static org.apache.hudi.common.testutils.HoodieTestDataGenerator.TRIP_EXAMPLE_SCHEMA;
 import static org.apache.hudi.common.testutils.HoodieTestUtils.INSTANT_FILE_NAME_GENERATOR;
+import static org.apache.hudi.utilities.UtilHelpers.EXECUTE;
 import static org.apache.hudi.utilities.UtilHelpers.PURGE_PENDING_INSTANT;
 import static org.apache.hudi.utilities.UtilHelpers.SCHEDULE;
+import static org.apache.hudi.utilities.UtilHelpers.SCHEDULE_AND_EXECUTE;
 import static org.apache.hudi.utilities.testutils.UtilitiesTestBase.Helpers.deleteFileFromDfs;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -99,6 +104,53 @@ public class TestHoodieClusteringJob extends HoodieOfflineJobTestBase {
     if (!skipClean) {
       HoodieOfflineJobTestBase.TestHelpers.assertNCleanCommits(1, tableBasePath);
     }
+  }
+
+  /**
+   * A writer without concurrency control and a separate clustering job, both with the default strategies. The default update strategy
+   * does not reject the update, because the write started before clustering was planned.
+   */
+  @Test
+  public void testUpdateCommittedWhileClusteringIsPending() throws Exception {
+    String tableBasePath = basePath + "/concurrentUpdate";
+    Properties props = getPropertiesForKeyGen(true);
+    HoodieWriteConfig config = getWriteConfig(tableBasePath);
+    props.putAll(config.getProps());
+    metaClient = HoodieTableMetaClient.newTableBuilder()
+        .setTableType(HoodieTableType.COPY_ON_WRITE)
+        .setPayloadClass(HoodieAvroPayload.class)
+        .fromProperties(props)
+        .initTable(HadoopFSUtils.getStorageConfWithCopy(jsc.hadoopConfiguration()), tableBasePath);
+    client = new SparkRDDWriteClient(context, config);
+    writeData(false, 100, true);
+
+    String updateInstant = client.startCommit();
+    List<WriteStatus> statuses = client.upsert(jsc.parallelize(dataGen.generateUniqueUpdates(updateInstant, 100), 2), updateInstant).collect();
+    assertEquals(0, init(tableBasePath, true, SCHEDULE, false, true).cluster(0));
+    metaClient = HoodieTableMetaClient.reload(metaClient);
+    HoodieInstant clusteringInstant = metaClient.getActiveTimeline().getFirstPendingClusterInstant().get();
+    assertTrue(client.commit(updateInstant, jsc.parallelize(statuses)));
+
+    // The job does not commit the clustering, and does not fail
+    assertEquals(0, init(tableBasePath, true, EXECUTE, false, true).cluster(0));
+    metaClient = HoodieTableMetaClient.reload(metaClient);
+    assertFalse(metaClient.getActiveTimeline().filterCompletedAndCompactionInstants().containsInstant(clusteringInstant.requestedTime()));
+    assertFalse(metaClient.getActiveTimeline().getFirstPendingClusterInstant().isPresent());
+    assertRowsWrittenBy(updateInstant, tableBasePath);
+
+    // The next run plans again
+    assertEquals(0, init(tableBasePath, true, SCHEDULE_AND_EXECUTE, false, true).cluster(0));
+    HoodieOfflineJobTestBase.TestHelpers.assertNClusteringCommits(1, tableBasePath);
+    assertRowsWrittenBy(updateInstant, tableBasePath);
+  }
+
+  /**
+   * Checks the 100 rows by their commit time, because a hidden update leaves 100 old rows.
+   */
+  private void assertRowsWrittenBy(String instantTime, String tableBasePath) {
+    Dataset<Row> rows = sqlContext.read().format("hudi").load(tableBasePath);
+    assertEquals(100, rows.count());
+    assertEquals(100, rows.filter("_hoodie_commit_time = '" + instantTime + "'").count());
   }
 
   @Test

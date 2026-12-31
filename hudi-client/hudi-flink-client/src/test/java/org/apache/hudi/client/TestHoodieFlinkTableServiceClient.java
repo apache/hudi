@@ -31,6 +31,7 @@ import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
 import org.apache.hudi.common.util.ClusteringUtils;
 import org.apache.hudi.common.util.Option;
+import org.apache.hudi.config.HoodieClusteringConfig;
 import org.apache.hudi.config.HoodieLockConfig;
 import org.apache.hudi.config.HoodieWriteCommitCallbackConfig;
 import org.apache.hudi.config.HoodieWriteConfig;
@@ -233,6 +234,8 @@ public class TestHoodieFlinkTableServiceClient extends HoodieFlinkClientTestHarn
     HoodieWriteConfig writeConfig = HoodieWriteConfig.newBuilder()
         .withPath(metaClient.getBasePath())
         .withMetadataConfig(HoodieMetadataConfig.newBuilder().enable(false).build())
+        // The timeline is mocked, see TestFlinkWriteClient for the check
+        .withClusteringConfig(HoodieClusteringConfig.newBuilder().withClusteringCommitCheck(false).build())
         .withCallbackConfig(HoodieWriteCommitCallbackConfig.newBuilder()
             .writeCommitCallbackOn("true")
             .withCallbackClass(RecordingCommitCallback.class.getName())
