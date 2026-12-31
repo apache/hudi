@@ -19,7 +19,7 @@
 # Tool: metadata | Formats: Hudi | Backends: python | Benefits from Spark: no
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["hudi>=0.7.0"]
+# dependencies = ["hudi==0.7.0"]
 # ///
 """Inspect a table's timeline: list its instants, show one, trace a file group or a partition
 across commits, find a file, dump the archive, or find commits with empty metadata.
@@ -35,17 +35,21 @@ Modes (one at a time; the default lists instants):
   active|incomplete``, ``commits show_inflights`` and ``show archived commits``; matches the
   instants, actions, states and completion times of the Spark SQL procedures ``show_timeline``
   and ``show_inflight_commits``, without their per-state file times and ``rollback_info``.
-  ``commits show_inflights`` reads the write actions only; --state pending lists every action,
-  as ``show_inflight_commits`` does, and --action narrows it.
+  ``commits show_inflights`` reads the write actions only; --state pending lists every action
+  but indexing, which hudi-rs does not list and ``show_inflight_commits`` does, and --action
+  narrows it. --min-age-minutes reads instant times in this machine's timezone unless the table
+  keeps them in UTC.
 - --instant T: every instant at that time, with its contents as JSON (commit metadata, the
   metadata of a clean, rollback, restore or savepoint, or the plan of a pending table service).
+  The plan of one that has gone inflight stays in its requested file; it is null with a warning
+  when the installed hudi-rs cannot read that file.
   Contents that are not JSON are shown as text, and one that hudi-rs cannot read is null with
   a warning.
 - --file-group ID [--partition P], or --trace-partition P: every write statistic for that file
   group or partition in the completed commits, newest first, and each replace commit that
   replaced the file group. Replaces hudi-cli ``diff file`` and ``diff partition``, which read
-  from 10 days ago to 1 day ago unless given a window; the tool reads the whole timeline
-  unless --start or --end narrows it.
+  from 10 days ago to 1 day ago unless given a window; the tool reads the whole active
+  timeline, and the archived one with --include-archived, unless --start or --end narrows it.
 - --file NAME: the file group, partition and base instant of a base or log file, found among
   the file slices of the latest snapshot.
 - --archive-entries: every entry of the archived timeline, in each state the archive records,
@@ -84,7 +88,7 @@ def parser():
     p = lt.Parser(prog="timeline_inspect.py", description=__doc__.split("\n\n")[0])
     p.add_path()
     mode = p.add_mutually_exclusive_group()
-    mode.add_argument("--instant", type=ts.instant_arg, default=None,
+    mode.add_argument("--instant", type=lt.instant_time, default=None,
                       help="Show every instant at this time with its contents.")
     mode.add_argument("--file-group", default=None,
                       help="Trace this file group (file id) across the completed commits.")
@@ -186,7 +190,14 @@ def list_instants(table, args):
     entries = ts.list_entries(timeline, actions=args.action, states=states,
                               include_archived=args.include_archived,
                               archived_only=args.archived_only, start=args.start, end=args.end)
+    warnings = []
     if args.min_age_minutes is not None:
+        timezone = lt.table_options(table).get("hoodie.table.timeline.timezone") or "LOCAL"
+        if timezone.upper() != "UTC":
+            warnings.append(
+                "The table keeps instant times in its writer's local time and does not record "
+                "which timezone that is. --min-age-minutes assumes that this machine is in the "
+                "same one; if it is not, pending instants are missing here or listed too early.")
         cutoff = int(time.time() * 1000) - args.min_age_minutes * 60000
         entries = [e for e in entries if e.raw.epoch_millis <= cutoff]
     gaps = version_gaps(table, entries, args.include_archived or args.archived_only)
@@ -195,8 +206,13 @@ def list_instants(table, args):
         "show_timeline reports when each state file was written (requested_time, "
         "inflight_time, completed_time from file modification times); hudi-rs exposes only "
         "the instant time and the completion time."))
+    if not args.action and not args.metadata_table:
+        gaps.append(lt.gap(
+            "Indexing instants", ts.TRACKED["indexing"],
+            "hudi-rs does not list them, so an index build is missing here, also a stuck one; "
+            "the procedure show_inflight_commits lists the pending ones."))
     return lt.result(LIST_COLUMNS, [e.row() for e in entries], table=lt.table_identity(table),
-                     gaps=gaps, limit=args.limit)
+                     warnings=warnings, gaps=gaps, limit=args.limit)
 
 
 def show_instant(table, args):
@@ -213,6 +229,11 @@ def show_instant(table, args):
             "List the instants with timeline_inspect.py%s." % (
                 "" if args.include_archived else ", or pass --include-archived for an older one"))
     rows, warnings = shown(timeline, entries)
+    for row, entry in zip(rows, entries):
+        if row[-1] is None and entry.state == "inflight" and entry.action in ts.PLANNED_ACTIONS:
+            row[-1], warning = ts.show_plan(timeline, entry)
+            if warning:
+                warnings.append(warning)
     return lt.result(INSTANT_COLUMNS, rows, table=lt.table_identity(table), warnings=warnings,
                      gaps=version_gaps(table, entries, False), limit=args.limit)
 
@@ -273,6 +294,9 @@ def trace(table, args):
         warnings.append("No %scompleted commit on the %s timeline wrote %s." % (
             "readable " if warnings else "",
             "active or archived" if args.include_archived else "active", target))
+    if not args.include_archived:
+        warnings.append("Only the active timeline was read; pass --include-archived for the "
+                        "commits that have been archived.")
     return lt.result(TRACE_COLUMNS, rows, table=lt.table_identity(table), warnings=warnings,
                      gaps=ts.completion_time_gaps(table, entries), limit=args.limit)
 
@@ -308,7 +332,7 @@ def find_file(table, args):
             "%s is not a file of any slice that the latest snapshot retains%s."
             % (name, " in partition '%s'" % partition if partition is not None else ""),
             "Check the name. For a file the cleaner removed, trace its file group with "
-            "--file-group, using the file id from the name.")
+            "--file-group and --include-archived, using the file id from the name.")
     return lt.result(FILE_COLUMNS, rows, table=lt.table_identity(table), limit=args.limit,
                      warnings=["hudi-rs has no binding that parses a file name on its own, so "
                                "only files of retained slices are found."])

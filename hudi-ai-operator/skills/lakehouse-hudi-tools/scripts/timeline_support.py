@@ -27,7 +27,6 @@ they equal what the Spark SQL procedures report.
 
 import json
 import os
-import re
 from urllib.parse import unquote, urlsplit
 
 import lakehouse_tool as lt
@@ -39,6 +38,8 @@ ACTIONS = ("commit", "deltacommit", "replacecommit", "clean", "rollback", "resto
            "compaction", "logcompaction", "clustering")
 STATES = ("requested", "inflight", "completed")
 ACTIVE, ARCHIVED = "active", "archived"
+# Partitions that one warning names.
+MAX_NAMED_PARTITIONS = 20
 # The previous commit that a write statistic records for a new file group.
 NULL_COMMIT = "null"
 
@@ -46,6 +47,8 @@ TRACKED = {
     "instants": "apache/hudi-rs#1413",
     "completion_time": "apache/hudi#21214",
     "archive": "apache/hudi#21215",
+    "plans": "apache/hudi-rs#1718",
+    "indexing": "apache/hudi-rs#1412",
 }
 PENDING_SERVICES = ("compaction", "logcompaction", "clustering")
 
@@ -96,21 +99,6 @@ def open_table(path, archived=False):
             "Use a hudi-rs release that reads table version %d, or the Spark SQL procedure."
             % version)
     return lt.open_hudi_table(path, {ARCHIVE_OPTION: "true"} if archived else None)
-
-
-# An instant time: 14 or 17 digits, and on table version 6 a metadata table's own instants
-# add a 3-digit suffix to the 17.
-INSTANT_TIME = re.compile(r"[0-9]{14}(?:[0-9]{3}(?:[0-9]{3})?)?")
-
-
-def instant_arg(value):
-    """An argparse type for an instant time as the timelines list it."""
-    if not INSTANT_TIME.fullmatch(value or ""):
-        raise ValueError("an instant time is 14, 17 or 20 digits")
-    return value
-
-
-instant_arg.__name__ = "instant time"
 
 
 def metadata_table_path(path):
@@ -271,17 +259,43 @@ def show_metadata(timeline, entry):
                                                   exc.message)
     if not text:
         return None, None
+    return _shown_text("Instant %s (%s, %s)" % (entry.instant, entry.action, entry.state), text)
+
+
+def _shown_text(name, text):
     try:
         contents, too_deep = json.loads(text), False
     except RecursionError:
         contents, too_deep = None, True
     except ValueError:
-        return text, ("Instant %s (%s, %s) is not JSON; its text is shown as it is."
-                      % (entry.instant, entry.action, entry.state))
+        return text, "%s is not JSON; its text is shown as it is." % name
     if too_deep or _too_deep(contents, MAX_SHOWN_DEPTH):
-        return None, ("Instant %s (%s, %s) is nested more than %d levels deep and is not shown."
-                      % (entry.instant, entry.action, entry.state, MAX_SHOWN_DEPTH))
+        return None, ("%s is nested more than %d levels deep and is not shown."
+                      % (name, MAX_SHOWN_DEPTH))
     return contents, None
+
+
+# Actions whose plan stays in the requested file while the inflight one is empty. On table
+# version 6 a pending clustering is a replacecommit.
+PLANNED_ACTIONS = ("compaction", "logcompaction", "clustering", "clean", "rollback", "restore",
+                   "replacecommit")
+
+
+def show_plan(timeline, entry):
+    """(plan, warning) of an instant that has gone inflight, whose own file is empty."""
+    name = "Instant %s (%s, %s)" % (entry.instant, entry.action, entry.state)
+    get_plan = getattr(timeline, "get_instant_plan_in_json", None)
+    if get_plan is None:
+        return None, ("%s: its plan was not read. It is in the requested file of the instant, "
+                      "which the installed hudi-rs (%s) cannot read; that needs %s."
+                      % (name, lt.hudi_rs_version() or "unknown version", TRACKED["plans"]))
+    try:
+        text = lt.hudi_call("reading the plan of instant %s" % entry.instant, get_plan, entry.raw)
+    except lt.ToolError as exc:
+        return None, "%s: its plan was not read: %s" % (name, exc.message)
+    if not text:
+        return None, "%s: its requested file is empty, so it has no plan to show." % name
+    return _shown_text(name, text)
 
 
 def _too_deep(value, limit):
@@ -361,6 +375,22 @@ def empty_warning(entry):
 def write_stats(metadata):
     """``partition path -> [write stat]`` of commit metadata (empty for an empty commit)."""
     return (metadata or {}).get("partitionToWriteStats") or {}
+
+
+def replaced_only_warning(entry, metadata, wanted=None):
+    """A warning that names the partitions where the commit replaced files and wrote none, or
+    None. Dropping a partition, or overwriting a table with data for fewer partitions, leaves
+    them without a write statistic. ``wanted``: a partition to look at alone."""
+    written = write_stats(metadata)
+    names = sorted(p for p, ids in ((metadata or {}).get("partitionToReplaceFileIds") or {}).items()
+                   if ids and p not in written and wanted in (None, p.strip("/")))
+    if not names:
+        return None
+    more = len(names) - MAX_NAMED_PARTITIONS
+    return ("Commit %s (%s) replaced files and wrote none in %d partition(s), which have no row: "
+            "%s%s." % (entry.instant, metadata.get("operationType") or entry.action, len(names),
+                       ", ".join("'%s'" % n for n in names[:MAX_NAMED_PARTITIONS]),
+                       " and %d more" % more if more > 0 else ""))
 
 
 def all_stats(partition_to_stats):
@@ -448,9 +478,9 @@ def check_window(start, end):
 
 
 def add_window(parser):
-    parser.add_argument("--start", type=instant_arg, default=None,
+    parser.add_argument("--start", type=lt.instant_time, default=None,
                         help="Keep instants requested at or after this time.")
-    parser.add_argument("--end", type=instant_arg, default=None,
+    parser.add_argument("--end", type=lt.instant_time, default=None,
                         help="Keep instants requested at or before this time.")
 
 

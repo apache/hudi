@@ -28,6 +28,7 @@ import importlib
 import io
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -76,6 +77,7 @@ class FakeSpec:
         self.active, self.archived = list(active), list(archived)
         self.contents = contents or {}
         self.file_groups = list(file_groups)
+        self.timezone, self.plans = None, None
         self.legacy = legacy  # an older hudi-rs without the timeline listing and the archive
 
 
@@ -96,6 +98,16 @@ class FakeTimeline:
 
     def get_instant_metadata_in_json(self, instant):
         value = self.spec.contents.get(instant.key(), "")
+        if isinstance(value, Exception):
+            raise value
+        return value if isinstance(value, str) else json.dumps(value)
+
+
+class PlanTimeline(FakeTimeline):
+    """What a later hudi-rs adds: the plan in an instant's requested file."""
+
+    def get_instant_plan_in_json(self, instant):
+        value = self.spec.plans[instant.key()]
         if isinstance(value, Exception):
             raise value
         return value if isinstance(value, str) else json.dumps(value)
@@ -146,14 +158,18 @@ class FakeHudi:
                 self.options = options or {}
 
             def hudi_options(self):
-                return {"hoodie.table.version": str(self.spec.version),
-                        "hoodie.table.type": self.spec.table_type,
-                        "hoodie.table.name": self.spec.name}
+                options = {"hoodie.table.version": str(self.spec.version),
+                           "hoodie.table.type": self.spec.table_type,
+                           "hoodie.table.name": self.spec.name}
+                if self.spec.timezone:
+                    options["hoodie.table.timeline.timezone"] = self.spec.timezone
+                return options
 
             def get_timeline(self):
                 if self.spec.legacy:
                     return LegacyTimeline(self.spec)
-                return FakeTimeline(self.spec, self.options.get(ARCHIVE) == "true")
+                kind = FakeTimeline if self.spec.plans is None else PlanTimeline
+                return kind(self.spec, self.options.get(ARCHIVE) == "true")
 
             def get_file_groups(self, partition_path=None):
                 return [g for g in self.spec.file_groups
@@ -364,7 +380,36 @@ class CommitsShowTest(ToolCase):
         self.assertEqual(out["rows"], [[T6, "commit", False, True], [T2, "commit", True, False]])
         same = self.ok("commits_show", "--path", "/t/cow", "--compare-path", "/t/cow")
         self.assertEqual(same["rows"], [])
-        self.assertTrue(same["warnings"])
+        self.assertEqual(same["warnings"], ["The two tables have the same 5 commits."])
+
+    def test_compare_reads_the_archive_of_both_tables(self):
+        # one table archived the commits that its copy, which stopped earlier, still has active
+        copied = sample_table(8)
+        completed = [i for i in copied.archived if not i.state and i.requested_time != T1]
+        copied.active = completed + [i for i in copied.active if i.requested_time in (T1, T2)]
+        copied.archived = []
+        self.tables["/t/copied"] = copied
+        for path, other, here in (("/t/cow", "/t/copied", True), ("/t/copied", "/t/cow", False)):
+            for flags in ([], ["--include-archived"]):
+                with self.subTest(path, flags=flags):
+                    out = self.ok("commits_show", "--path", path, "--compare-path", other, *flags)
+                    self.assertEqual(out["rows"], [[T3, "replacecommit", here, not here]])
+        out = self.ok("commits_show", "--path", "/t/cow", "--compare-path", "/t/copied", "--end",
+                      A2)
+        self.assertEqual(out["warnings"], ["The two tables have the same 2 commits."])
+        error = self.error("commits_show", "INVALID_ARGUMENT", "--path", "/t/cow",
+                           "--compare-path", "/t/copied", "--archived-only")
+        self.assertIn("--archived-only", error["message"])
+
+    def test_every_instant_time_that_a_timeline_lists_is_an_argument(self):
+        for suffix in ("", "010", "010001"):
+            instant = T2 + suffix
+            self.tables["/t/mdt"] = FakeSpec(version=6, active=[
+                FakeInstant(instant, "deltacommit")])
+            with self.subTest(len(instant)):
+                out = self.ok("commits_show", "--path", "/t/mdt", "--start", instant, "--end",
+                              instant)
+                self.assertEqual([r[0] for r in out["rows"]], [instant])
 
     def test_argument_errors(self):
         self.error("commits_show", "INVALID_ARGUMENT", "--path", "/t/cow", "--start", T3,
@@ -465,6 +510,38 @@ class CommitShowPartitionsTest(ToolCase):
                       "--partition", "p=z")
         self.assertEqual(out["rows"], [])
         self.assertTrue(out["warnings"])
+
+    def test_partitions_with_files_replaced_and_none_written_are_named(self):
+        overwrite = commit_metadata(
+            "INSERT_OVERWRITE_TABLE", stat("p=a", "f9", writes=1, inserts=1),
+            replaced={"p=a": ["f1"], "p=b": ["f2"], "p=c": []})
+        dropped = commit_metadata("DELETE_PARTITION",
+                                  replaced={"p=%02d" % i: ["f"] for i in range(22)})
+        dropped["partitionToWriteStats"] = None
+        self.tables["/t/replace"] = FakeSpec(
+            active=[FakeInstant(T1, "replacecommit", "", T1),
+                    FakeInstant(T2, "replacecommit", "", T2)],
+            contents={(T1, "replacecommit", ""): overwrite, (T2, "replacecommit", ""): dropped})
+        path = ("--path", "/t/replace")
+        one = ("Commit %s (INSERT_OVERWRITE_TABLE) replaced files and wrote none in 1 "
+               "partition(s), which have no row: 'p=b'." % T1)
+        many = ("Commit %s (DELETE_PARTITION) replaced files and wrote none in 22 partition(s), "
+                "which have no row: %s and 2 more."
+                % (T2, ", ".join("'p=%02d'" % i for i in range(20))))
+        out = self.ok("commit_showpartitions", *path, "--commit", T1)
+        self.assertEqual(([r[2] for r in out["rows"]], out["warnings"]), (["p=a"], [one]))
+        for tool in ("commit_showpartitions", "commit_showfiles"):
+            with self.subTest(tool):
+                out = self.ok(tool, *path, "--commit", T2)
+                self.assertEqual((out["rows"], out["warnings"]), ([], [many]))
+        out = self.ok("commit_showpartitions", *path, "--latest", "2", "--by-partition")
+        self.assertEqual(out["warnings"][:2], [many, one])
+        for tool in ("commit_showpartitions", "commit_showfiles"):
+            with self.subTest(tool, partition=True):
+                out = self.ok(tool, *path, "--commit", T1, "--partition", "/p=b")
+                self.assertEqual((out["rows"], out["warnings"][0]), ([], one))
+                out = self.ok(tool, *path, "--commit", T1, "--partition", "p=a")
+                self.assertNotIn("warnings", out)
 
     def test_archived_commit_needs_the_flag(self):
         self.error("commit_showpartitions", "INSTANT_NOT_FOUND", "--path", "/t/cow", "--commit",
@@ -622,6 +699,41 @@ class WriteAmplificationTest(ToolCase):
         out = self.ok("write_amplification", "--path", "/t/mor", "--include-deltacommits")
         self.assertEqual(out["rows"][0][5], 2.0)
 
+    def test_updates_that_a_compaction_merges_count_once_in_the_total(self):
+        def spec(*commits):
+            return FakeSpec(
+                table_type="MERGE_ON_READ",
+                active=[FakeInstant(t, action, "", t) for t, action, *_ in commits],
+                contents={(t, action, ""): commit_metadata(
+                    op, stat("p", "f", prev=A1, writes=writes, updates=updates, nbytes=writes))
+                    for t, action, op, writes, updates in commits})
+        self.tables["/t/mor"] = spec((T1, "deltacommit", "UPSERT", 100, 100),
+                                     (T2, "deltacommit", "LOG_COMPACT", 100, 100),
+                                     (T3, "commit", "COMPACT", 10000, 100),
+                                     (T4, "replacecommit", "CLUSTER", 50, 0))
+        path = ("--path", "/t/mor")
+        out = self.ok("write_amplification", *path, "--include-deltacommits")
+        self.assertEqual([r[2] for r in out["rows"]], [0, 100, 100, 100, 100])
+        self.assertEqual(out["rows"][-1], ["Total", None, 100, 10250, 10250, 102.5, 103])
+        self.assertNotIn("warnings", out)
+        # without the flag the compaction is the only one to count them
+        out = self.ok("write_amplification", *path)
+        self.assertEqual(out["rows"][-1][2:4], [100, 10050])
+        self.assertNotIn("warnings", out)
+        for narrowed in (["--start", T1], ["--start", T3], ["--limit", "2"]):
+            with self.subTest(narrowed):
+                out = self.ok("write_amplification", *path, "--include-deltacommits", *narrowed)
+                self.assertIn("may have merged delta commits that are not listed",
+                              out["warnings"][0])
+        self.assertIsNone(out["rows"][-1][5], "no update is listed")
+        out = self.ok("write_amplification", *path, "--include-deltacommits", "--limit", "1")
+        self.assertNotIn("warnings", out, "no compaction is listed")
+        # the delta commits before the first compaction are archived
+        self.tables["/t/mor"] = spec((T3, "commit", "COMPACT", 10000, 100),
+                                     (T4, "deltacommit", "UPSERT", 10, 10))
+        out = self.ok("write_amplification", *path, "--include-deltacommits")
+        self.assertEqual(len(out["warnings"]), 1)
+
     def test_factor_rounds_as_stats_wa(self):
         import write_amplification as wa
         # 43 / 40 is 1.075: a 32-bit float holds it just above, so DecimalFormat gives 1.08
@@ -644,7 +756,8 @@ class TimelineInspectTest(ToolCase):
                           (T4, "clean", "completed"), (T3, "savepoint", "completed"),
                           (T3, "replacecommit", "completed"), (T2, "commit", "completed"),
                           (T1, "commit", "completed")])
-        self.assertIn("state transition", out["gaps"][-1]["capability"])
+        self.assertEqual([g["capability"] for g in out["gaps"]],
+                         ["Time of each state transition", "Indexing instants"])
 
     def test_filters(self):
         out = self.ok("timeline_inspect", "--path", "/t/cow", "--state", "pending")
@@ -685,6 +798,61 @@ class TimelineInspectTest(ToolCase):
         out = self.ok("timeline_inspect", "--path", "/t/cow", "--instant", A1,
                       "--include-archived")
         self.assertEqual(self.records(out)[0]["timeline"], "archived")
+
+    def test_the_plan_of_an_inflight_table_service(self):
+        spec = self.tables["/t/cow"]
+        spec.active += [FakeInstant(T6, "compaction", "inflight"),
+                        FakeInstant(T6, "rollback", "inflight")]
+        argv = ("timeline_inspect", "--path", "/t/cow", "--instant", T6, "--action")
+        for action in ("compaction", "rollback"):
+            with self.subTest(action):
+                out = self.ok(*argv, action)
+                self.assertIsNone(out["rows"][0][5])
+                self.assertIn("(%s, inflight): its plan was not read" % action,
+                              out["warnings"][0])
+                self.assertIn("apache/hudi-rs#1718", out["warnings"][0])
+        # an inflight commit has no plan, and an empty file says nothing is wrong
+        self.assertNotIn("warnings", self.ok(*argv, "commit"))
+        spec.plans = {(T6, "compaction", "inflight"): {"operations": [{"fileId": "f1"}]},
+                      (T6, "rollback", "inflight"): HudiCoreError("no requested file")}
+        out = self.ok(*argv, "compaction")
+        self.assertEqual(out["rows"][0][5], {"operations": [{"fileId": "f1"}]})
+        self.assertNotIn("warnings", out)
+        out = self.ok(*argv, "rollback")
+        self.assertIsNone(out["rows"][0][5])
+        self.assertIn("HudiCoreError", out["warnings"][0])
+        spec.plans[(T6, "compaction", "inflight")] = ""
+        self.assertIn("no plan to show", self.ok(*argv, "compaction")["warnings"][0])
+
+    def test_indexing_instants_are_a_gap(self):
+        def names(*argv):
+            out = self.ok("timeline_inspect", "--path", "/t/cow", *argv)
+            return [g["capability"] for g in out["gaps"]]
+        self.assertIn("Indexing instants", names())
+        self.assertIn("Indexing instants", names("--state", "pending"))
+        self.assertNotIn("Indexing instants", names("--action", "clean"))
+        self.assertNotIn("Indexing instants", names("--metadata-table"))
+
+    def test_an_age_in_local_time_is_a_warning(self):
+        path = ("timeline_inspect", "--path", "/t/cow")
+        for timezone, warned in ((None, True), ("LOCAL", True), ("UTC", False), ("utc", False)):
+            self.tables["/t/cow"].timezone = timezone
+            with self.subTest(timezone):
+                self.assertNotIn("warnings", self.ok(*path))
+                out = self.ok(*path, "--min-age-minutes", "5")
+                self.assertEqual("warnings" in out, warned)
+
+    def test_a_trace_says_that_the_archive_was_not_read(self):
+        for argv in (["--file-group", "f1"], ["--trace-partition", "p=a"]):
+            with self.subTest(argv):
+                out = self.ok("timeline_inspect", "--path", "/t/cow", *argv)
+                self.assertEqual(len(out["warnings"]), 1)
+                self.assertIn("--include-archived", out["warnings"][0])
+                out = self.ok("timeline_inspect", "--path", "/t/cow", *argv, "--include-archived")
+                self.assertNotIn("warnings", out)
+        error = self.error("timeline_inspect", "INVALID_ARGUMENT", "--path", "/t/cow", "--file",
+                           "gone.parquet")
+        self.assertIn("--include-archived", error["remedy"])
 
     def test_trace_file_group(self):
         rows = self.records(self.ok("timeline_inspect", "--path", "/t/cow", "--file-group", "f1",
@@ -1387,6 +1555,14 @@ class HeaderTest(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual(headers.header_problems(text), [])
                 self.assertEqual(headers.parse_header(text)["cls"], "metadata")
+
+    def test_every_tool_pins_the_same_hudi_rs(self):
+        pins = {script.name: re.findall(r'"(hudi\b[^"]*)"', line)
+                for script in SCRIPTS.glob("*.py")
+                for line in script.read_text(encoding="utf-8").splitlines()
+                if line.startswith("# dependencies = ") and '"hudi' in line}
+        self.assertLessEqual({name + ".py" for name in self.NAMES}, set(pins))
+        self.assertEqual({pin for found in pins.values() for pin in found}, {"hudi==0.7.0"})
 
     def test_every_tool_and_column_is_described(self):
         text = (SCRIPTS.parent / "references" / "tools.md").read_text(encoding="utf-8")
