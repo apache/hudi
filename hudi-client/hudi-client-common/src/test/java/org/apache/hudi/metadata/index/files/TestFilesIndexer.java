@@ -129,6 +129,11 @@ class TestFilesIndexer {
     writeStat.setPath("p1/f1.parquet");
     writeStat.setFileSizeInBytes(123L);
     commitMetadata.addWriteStat("p1", writeStat);
+    // Added no file, so it has no path
+    HoodieWriteStat noFileAdded = new HoodieWriteStat();
+    noFileAdded.setPartitionPath("p1");
+    noFileAdded.setFileId("f2");
+    commitMetadata.addWriteStat("p1", noFileAdded);
 
     FilesIndexer indexer = new FilesIndexer(engineContext, writeConfig, metaClient);
     List<IndexPartitionAndRecords> result = indexer.buildUpdate(IndexUpdateContext.of(

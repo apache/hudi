@@ -19,6 +19,7 @@
 
 package org.apache.hudi.metadata;
 
+import org.apache.hudi.common.DeletionVectorRef;
 import org.apache.hudi.common.config.HoodieMetadataConfig;
 import org.apache.hudi.common.config.TypedProperties;
 import org.apache.hudi.common.engine.HoodieLocalEngineContext;
@@ -38,6 +39,7 @@ import org.apache.hudi.common.util.Option;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieIOException;
+import org.apache.hudi.metadata.model.FileSliceAndPartition;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.storage.StoragePathInfo;
 
@@ -156,5 +158,43 @@ class TestSecondaryIndexRecordGenerationUtils {
         () -> SecondaryIndexRecordGenerationUtils.getRecordKeyToSecondaryKey(
             metaClient, mock(HoodieReaderContext.class), fileSlice, schema, indexDefinition, "001", new TypedProperties(), false));
     assertTrue(logFiles.getMessage().contains("needs a base file and no log files"), logFiles.getMessage());
+  }
+
+  @Test
+  void rejectsDeletionVectorOnTableWithoutRecordKeys() {
+    // the reader skips the deleted rows, so the rows it returns would be keyed by the wrong positions
+    HoodieTableMetaClient metaClient = mock(HoodieTableMetaClient.class);
+    HoodieTableConfig tableConfig = mock(HoodieTableConfig.class);
+    when(metaClient.getTableConfig()).thenReturn(tableConfig);
+    when(tableConfig.hasRecordKey()).thenReturn(false);
+    when(tableConfig.getRecordKeyFields()).thenReturn(Option.empty());
+    HoodieIndexDefinition indexDefinition = mock(HoodieIndexDefinition.class);
+    when(indexDefinition.getSourceFieldsKey()).thenReturn("name");
+    HoodieSchema schema = HoodieSchema.createRecord("external", null, null, false, Arrays.asList(
+        HoodieSchemaField.of("id", HoodieSchema.create(HoodieSchemaType.INT)),
+        HoodieSchemaField.of("name", HoodieSchema.create(HoodieSchemaType.STRING))));
+    FileSlice fileSlice = new FileSlice("p1", "001", "file1");
+    fileSlice.setBaseFile(new HoodieBaseFile(new StoragePathInfo(
+        new StoragePath("/tmp/table/p1/file1_001_hudiext"), 100L, false, (short) 0, 0L, 0L)));
+
+    IllegalStateException deletionVector = assertThrows(IllegalStateException.class,
+        () -> SecondaryIndexRecordGenerationUtils.getRecordKeyToSecondaryKey(metaClient, mock(HoodieReaderContext.class),
+            fileSlice.withDeletionVector(mock(DeletionVectorRef.class)), schema, indexDefinition, "001", new TypedProperties(), false));
+    assertTrue(deletionVector.getMessage().contains("has a deletion vector"), deletionVector.getMessage());
+  }
+
+  @Test
+  void skipsFileSliceWithoutRows() {
+    // the table format can have removed the base file, and there is no log file with newer rows
+    DeletionVectorRef deletionVector = mock(DeletionVectorRef.class);
+    when(deletionVector.deletesAllRows()).thenReturn(true);
+    FileSlice fileSlice = new FileSlice("p1", "001", "file1");
+    fileSlice.setBaseFile(new HoodieBaseFile(new StoragePathInfo(
+        new StoragePath("/tmp/table/p1/file1_1-0-1_001.parquet"), 100L, false, (short) 0, 0L, 0L)));
+
+    assertTrue(SecondaryIndexRecordGenerationUtils.readSecondaryKeysFromFileSlices(
+        new HoodieLocalEngineContext(getDefaultStorageConf()),
+        Collections.singletonList(FileSliceAndPartition.of("p1", fileSlice.withDeletionVector(deletionVector))),
+        1, "test", mock(HoodieTableMetaClient.class), mock(HoodieIndexDefinition.class), new TypedProperties()).isEmpty());
   }
 }

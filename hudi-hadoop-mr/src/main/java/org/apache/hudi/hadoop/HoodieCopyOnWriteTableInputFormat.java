@@ -24,6 +24,7 @@ import org.apache.hudi.common.model.FileSlice;
 import org.apache.hudi.common.model.HoodieBaseFile;
 import org.apache.hudi.common.model.HoodieLogFile;
 import org.apache.hudi.common.model.HoodieTableQueryType;
+import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
@@ -31,6 +32,7 @@ import org.apache.hudi.common.table.view.FileSystemViewManager;
 import org.apache.hudi.common.table.view.HoodieTableFileSystemView;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.exception.HoodieIOException;
+import org.apache.hudi.exception.HoodieNotSupportedException;
 import org.apache.hudi.hadoop.fs.HadoopFSUtils;
 import org.apache.hudi.hadoop.utils.HoodieHiveUtils;
 import org.apache.hudi.hadoop.utils.HoodieInputFormatUtils;
@@ -113,6 +115,12 @@ public class HoodieCopyOnWriteTableInputFormat extends HoodieTableInputFormat {
     List<FileStatus> returns = new ArrayList<>();
 
     Map<String, HoodieTableMetaClient> tableMetaClientMap = inputPathHandler.getTableMetaClientMap();
+    // The splits of these input formats do not carry deletion vectors, so a table whose deletes live in them is refused
+    tableMetaClientMap.values().stream().filter(metaClient -> metaClient.getTableConfig().isDeletionVectorsEnabled()).findFirst()
+        .ifPresent(metaClient -> {
+          throw new HoodieNotSupportedException("Hive input formats do not apply deletion vectors, which table " + metaClient.getBasePath()
+              + " keeps its deletes in (" + HoodieTableConfig.DELETION_VECTORS_ENABLE.key() + "=true)");
+        });
     // process incremental pulls first
     for (String table : incrementalTables) {
       HoodieTableMetaClient metaClient = tableMetaClientMap.get(table);

@@ -201,7 +201,8 @@ public class FileSystemBackedTableMetadata extends AbstractHoodieTableMetadata {
                 fileInfoPair -> {
                   StoragePath path = fileInfoPair.getKey();
                   if (fileInfoPair.getValue()) {
-                    if (path.getName().equals(HoodieTableMetaClient.METAFOLDER_NAME)) {
+                    if (path.getName().equals(HoodieTableMetaClient.METAFOLDER_NAME)
+                        || path.getName().equals(HoodieTableMetaClient.DELETION_VECTORS_FOLDER_NAME)) {
                       return Pair.of(Option.empty(), Option.empty());
                     } else if (HoodiePartitionMetadata.hasPartitionMetadata(getStorage(), path)) {
                       return Pair.of(

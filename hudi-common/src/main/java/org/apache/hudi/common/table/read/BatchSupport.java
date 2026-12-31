@@ -26,7 +26,7 @@ import java.io.IOException;
 import java.util.List;
 
 /**
- * Engine hooks for the vectorized merge-on-read read of {@link HoodieFileGroupReader#getClosableBatchIterator()}:
+ * Engine hooks for the vectorized read of {@link HoodieFileGroupReader#getClosableBatchIterator()}:
  * reading a base file as columnar batches and building the batches the read returns.
  *
  * <p>A base batch holds the columns of the read schema in order. The engine may append columns after them, such as

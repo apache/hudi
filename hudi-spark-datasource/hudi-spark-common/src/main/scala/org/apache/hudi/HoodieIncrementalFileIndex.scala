@@ -50,6 +50,9 @@ class HoodieIncrementalFileIndex(override val spark: SparkSession,
   // listFileSplits(). Overridden rather than set so that it also holds after refresh().
   override def hasPredicatesPushedDown: Boolean = true
 
+  // The incremental relation resolves the deletion vectors of the slices it serves at the end of its range
+  override protected def shouldResolveDeletionVectors(): Boolean = false
+
   // Serve file slices from the incremental relation rather than the base class listing, in case
   // anything still calls this.
   override def filterFileSlices(dataFilters: Seq[Expression], partitionFilters: Seq[Expression],

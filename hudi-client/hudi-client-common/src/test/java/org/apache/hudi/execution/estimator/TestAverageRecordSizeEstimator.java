@@ -237,6 +237,13 @@ public class TestAverageRecordSizeEstimator {
             Pair.of(generateCompletedInstant(HoodieTimeline.DELTA_COMMIT_ACTION, Long.toString(baseInstant + 200)),
                 Collections.singletonList(generateBaseWriteStat(baseInstant + 200, 0L, 1000L)))), 49L));
 
+    // 11. 2nd delta commit added no file, so its write stat has no path. and so we honor 1st delta commit size.
+    arguments.add(Arguments.of(
+        Arrays.asList(Pair.of(generateCompletedInstant(HoodieTimeline.DELTA_COMMIT_ACTION, Long.toString(baseInstant)),
+                Collections.singletonList(generateBaseWriteStat(baseInstant, standardCount, 100L))),
+            Pair.of(generateCompletedInstant(HoodieTimeline.DELTA_COMMIT_ACTION, Long.toString(baseInstant + 100)),
+                Collections.singletonList(new HWriteStat(null, standardCount, 200L)))), 99L));
+
     return arguments.stream();
   }
 

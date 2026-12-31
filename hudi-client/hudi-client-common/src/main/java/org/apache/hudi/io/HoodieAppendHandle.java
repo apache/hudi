@@ -215,9 +215,7 @@ public abstract class HoodieAppendHandle<T, I, K, O> extends HoodieWriteHandle<T
       }
 
       if (isSecondaryIndexStatsStreamingWritesEnabled && !statuses.isEmpty()) {
-        SecondaryIndexStreamingTracker.trackSecondaryIndexStats(partitionPath, fileId, getReadFileSlice(),
-            statuses.stream().map(status -> status.getStat().getPath()).collect(Collectors.toList()),
-            statuses.get(statuses.size() - 1), hoodieTable, secondaryIndexDefns, config, instantTime, writeSchemaWithMetaFields);
+        trackSecondaryIndexStats();
       }
 
       return statuses;
@@ -228,6 +226,15 @@ public abstract class HoodieAppendHandle<T, I, K, O> extends HoodieWriteHandle<T
       closeLogWriterQuietly(e);
       throw e;
     }
+  }
+
+  /**
+   * Adds the changes this append made to the secondary indexes to the last write status.
+   */
+  protected void trackSecondaryIndexStats() {
+    SecondaryIndexStreamingTracker.trackSecondaryIndexStats(partitionPath, fileId, getReadFileSlice(),
+        statuses.stream().map(status -> status.getStat().getPath()).collect(Collectors.toList()),
+        statuses.get(statuses.size() - 1), hoodieTable, secondaryIndexDefns, config, instantTime, writeSchemaWithMetaFields);
   }
 
   private void closeLogWriterQuietly(Throwable failure) {

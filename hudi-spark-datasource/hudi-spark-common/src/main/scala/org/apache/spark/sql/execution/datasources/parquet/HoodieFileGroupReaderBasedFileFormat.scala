@@ -273,6 +273,15 @@ class HoodieFileGroupReaderBasedFileFormat(tablePath: String,
       RowBatchWriter.isSupported(schema) && detectVectorColumnsCached(schema).isEmpty && vectorizedMorTableSupported
   }
 
+  /**
+   * Whether the table format stores deletes as deletion vectors; the file group reader then reads every slice with a
+   * deletion vector, and a scan that returns batches needs an output schema whose rows can be written into batches.
+   * Read from the meta client of the relation, which every relation passes; false for a format built without one,
+   * which then plans its scans as for a table without deletion vectors.
+   */
+  @transient private lazy val hasDeletionVectorSupport: Boolean =
+    Option(tableMetaClient).flatten.exists(_.getTableFormat.getDeletionVectorSupport.isPresent)
+
   /** A session setting given as `key` or, as spark-submit passes it, `spark.key`. */
   private def sessionConf(sparkSession: SparkSession, key: String): Option[String] =
     sparkSession.conf.getOption(key).orElse(sparkSession.conf.getOption("spark." + key))
@@ -288,7 +297,8 @@ class HoodieFileGroupReaderBasedFileFormat(tablePath: String,
     // Required filters (the commit-time range of an incremental query) must hold for every row, but the
     // vectorized reader only uses them to prune row groups. Unless the plan already filters on them, return
     // rows rather than batches so that the base file read can evaluate them row by row; decoding stays vectorized.
-    val returningBatch = vectorized && !evaluateRequiredFiltersPerRow && (!isMOR || supportsVectorizedMor(sparkSession, schema))
+    val returningBatch = vectorized && !evaluateRequiredFiltersPerRow && (!isMOR || supportsVectorizedMor(sparkSession, schema)) &&
+      (!hasDeletionVectorSupport || RowBatchWriter.isSupported(schema) && detectVectorColumnsCached(schema).isEmpty)
     logDebug(s"supportReturningBatch: $returningBatch, supportVectorizedRead: $vectorized, " +
       s"isIncremental: $isIncremental, isCDC: $isCDC, isBootstrap: $isBootstrap, isMOR: $isMOR")
     returningBatch
@@ -300,9 +310,10 @@ class HoodieFileGroupReaderBasedFileFormat(tablePath: String,
                            partitionSchema: StructType,
                            sqlConf: SQLConf): Option[Seq[String]] = {
     val originalVectorTypes = super.vectorTypes(requiredSchema, partitionSchema, sqlConf)
-    if (isMOR) {
+    if (isMOR || hasDeletionVectorSupport) {
       // A merge-on-read batch mixes the Parquet reader's vectors with row-id views and vectors written from log rows,
-      // so the generated code reads them through the ColumnVector interface
+      // and a batch of a slice with a deletion vector is such a view or is written from rows, so the generated code
+      // reads them through the ColumnVector interface
       None
     } else if (mandatoryFields.isEmpty) {
       originalVectorTypes
@@ -421,7 +432,14 @@ class HoodieFileGroupReaderBasedFileFormat(tablePath: String,
     val vectorizedRead = canReadVectorized(spark, outputSchema)
 
     val baseFileReader = spark.sparkContext.broadcast(buildBaseFileReader(spark, options, augmentedStorageConf.unwrap(), dataStructType, vectorizedRead))
-    val fileGroupBaseFileReader = if (isMOR && vectorizedRead) {
+    // The relation's meta client carries the timeline the scan was planned against; build one only when the
+    // format is used without a relation. The field is null rather than None on a deserialized format.
+    val metaClient: HoodieTableMetaClient = Option(tableMetaClient).flatten.getOrElse(HoodieTableMetaClient
+      .builder().setConf(augmentedStorageConf).setBasePath(tablePath).build)
+    val deletionVectorSupport = metaClient.getTableFormat.getDeletionVectorSupport.orElse(null)
+    // A slice with a deletion vector is read through the file group reader even on a copy-on-write table, which
+    // falls back to a row-based read where it cannot skip the deleted rows in batches
+    val fileGroupBaseFileReader = if ((isMOR || deletionVectorSupport != null) && vectorizedRead) {
       // The row-based merge of the file group reader reads base files row by row; its vectorized merge reads them
       // with baseFileReader
       spark.sparkContext.broadcast(buildBaseFileReader(spark, options, augmentedStorageConf.unwrap(), dataStructType, enableVectorizedRead = false))
@@ -436,10 +454,6 @@ class HoodieFileGroupReaderBasedFileFormat(tablePath: String,
     val engineContext = new HoodieSparkEngineContext(new JavaSparkContext(spark.sparkContext))
     val maxMemoryPerCompaction = MergeUtils.getMaxMemoryPerCompaction(engineContext.getTaskContextSupplier, options.asJava)
 
-    // The relation's meta client carries the timeline the scan was planned against; build one only when the
-    // format is used without a relation. The field is null rather than None on a deserialized format.
-    val metaClient: HoodieTableMetaClient = Option(tableMetaClient).flatten.getOrElse(HoodieTableMetaClient
-      .builder().setConf(augmentedStorageConf).setBasePath(tablePath).build)
     // Only a MOR scan is given log files, the only files checked against the committed instants or resolved
     // through schema versions; base files resolve their schema-on-read versions in the parquet reader.
     val tableState = TableState.snapshotOf(metaClient, isMOR, isMOR && internalSchemaOpt.isPresent)
@@ -447,9 +461,10 @@ class HoodieFileGroupReaderBasedFileFormat(tablePath: String,
     val readerProps = TypedProperties.copy(metaClient.getTableConfig.getProps)
     options.foreach(kv => readerProps.setProperty(kv._1, kv._2))
     readerProps.put(HoodieMemoryConfig.MAX_MEMORY_FOR_MERGE.key(), String.valueOf(maxMemoryPerCompaction))
-    // A merge-on-read scan that returns batches needs every file slice as batches, including slices with log files.
-    // Without the scan's decision in the options, it is recomputed the way supportBatch made it.
-    val scanReturnsBatch = isMOR && options.get(FileFormat.OPTION_RETURNING_BATCH).map(_.toBoolean)
+    // A merge-on-read scan that returns batches needs every file slice as batches, including slices with log files,
+    // and so does any scan of a table with deletion vectors, for its slices with one. Without the scan's decision in
+    // the options, it is recomputed the way supportBatch made it.
+    val scanReturnsBatch = (isMOR || deletionVectorSupport != null) && options.get(FileFormat.OPTION_RETURNING_BATCH).map(_.toBoolean)
       .getOrElse(supportBatch(spark, outputSchema))
     readerProps.setProperty(HoodieFileGroupReaderFunction.SCAN_RETURNS_BATCH_KEY, scanReturnsBatch.toString)
     Seq(HoodieReaderConfig.VECTORIZED_MOR_READ_ENABLED.key, HoodieReaderConfig.VECTORIZED_MOR_READ_MAX_LOG_RECORDS.key,
@@ -477,7 +492,7 @@ class HoodieFileGroupReaderBasedFileFormat(tablePath: String,
     val state = new HoodieFileGroupReadState(tableState, tableSchema, queryTimestamp, readerProps, cdcProps,
       dataSchema, requestedSchema, internalSchemaOpt, instantRangeOpt, shouldUseRecordPosition, isCount, filters,
       requiredFilters, requiredSchema, partitionSchema, remainingPartitionSchema, fixedPartitionIndexes, outputSchema,
-      projectionInputSchema, baseFileReadSchemas, evaluateRequiredFiltersPerRow)
+      projectionInputSchema, baseFileReadSchemas, evaluateRequiredFiltersPerRow, deletionVectorSupport)
     new HoodieFileGroupReaderFunction(baseFileReader, fileGroupBaseFileReader, broadcastedStorageConf,
       spark.sparkContext.broadcast(JavaSerializedValue(state)))
   }

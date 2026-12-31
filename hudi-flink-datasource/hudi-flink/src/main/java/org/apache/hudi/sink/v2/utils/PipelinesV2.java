@@ -35,6 +35,7 @@ import org.apache.hudi.sink.v2.CleanFunctionV2;
 import org.apache.hudi.sink.v2.HoodieSink;
 import org.apache.hudi.sink.v2.clustering.ClusteringCommitSinkV2;
 import org.apache.hudi.sink.v2.compact.CompactionCommitSinkV2;
+import org.apache.hudi.util.StreamerUtil;
 
 import org.apache.flink.api.common.typeinfo.TypeInformation;
 import org.apache.flink.configuration.Configuration;
@@ -98,6 +99,7 @@ public class PipelinesV2 {
       RowType rowType,
       boolean overwrite,
       boolean isBounded) {
+    StreamerUtil.checkWriteSupported(conf);
     // bulk_insert mode
     if (OptionsResolver.isBulkInsertOperation(conf)) {
       if (!isBounded) {
