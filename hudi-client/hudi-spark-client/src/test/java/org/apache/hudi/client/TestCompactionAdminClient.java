@@ -18,8 +18,11 @@
 
 package org.apache.hudi.client;
 
+import org.apache.hudi.avro.model.HoodieCompactionOperation;
+import org.apache.hudi.avro.model.HoodieCompactionPlan;
 import org.apache.hudi.client.CompactionAdminClient.ValidationOpResult;
 import org.apache.hudi.common.model.CompactionOperation;
+import org.apache.hudi.common.model.HoodieFileGroupId;
 import org.apache.hudi.common.model.HoodieLogFile;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.view.HoodieTableFileSystemView;
@@ -81,6 +84,34 @@ public class TestCompactionAdminClient extends HoodieClientTestBase {
     validateUnSchedulePlan(client, "004", "005", numEntriesPerInstant);
     // There are no delta-commits after compaction instant
     validateUnSchedulePlan(client, "006", "007", numEntriesPerInstant);
+  }
+
+  @Test
+  public void testUnscheduleCompactionFileIdKeepsSiblingOpsInSamePartition() throws Exception {
+    String compactionInstant = "001";
+    HoodieCompactionPlan plan = CompactionTestUtils.createCompactionPlan(metaClient, "000", compactionInstant, 2, true, true);
+    HoodieCompactionOperation target = plan.getOperations().get(0);
+    HoodieCompactionOperation sibling = plan.getOperations().get(1);
+    // Bucket indexes can use the same file ID in more than one partition.
+    HoodieCompactionOperation otherPartition = HoodieCompactionOperation.newBuilder(target)
+        .setPartitionPath(HoodieTestUtils.DEFAULT_PARTITION_PATHS[1])
+        .build();
+    plan.getOperations().add(otherPartition);
+    CompactionTestUtils.scheduleCompaction(metaClient, compactionInstant, plan);
+    CompactionTestUtils.createDeltaCommit(metaClient, "000");
+
+    client.unscheduleCompactionFileId(
+        new HoodieFileGroupId(target.getPartitionPath(), target.getFileId()), false, false);
+
+    metaClient = HoodieTestUtils.createMetaClient(metaClient.getStorageConf(), basePath);
+    HoodieCompactionPlan planAfter = CompactionUtils.getCompactionPlan(metaClient, compactionInstant);
+    assertEquals(2, planAfter.getOperations().size());
+    Set<HoodieFileGroupId> remaining = planAfter.getOperations().stream()
+        .map(op -> new HoodieFileGroupId(op.getPartitionPath(), op.getFileId()))
+        .collect(Collectors.toSet());
+    assertEquals(CollectionUtils.createSet(
+        new HoodieFileGroupId(sibling.getPartitionPath(), sibling.getFileId()),
+        new HoodieFileGroupId(otherPartition.getPartitionPath(), otherPartition.getFileId())), remaining);
   }
 
   @Test
