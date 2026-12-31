@@ -3664,4 +3664,46 @@ class TestMergeIntoTable2 extends HoodieSparkSqlTestBase {
       }
     }
   }
+
+  Seq("cow", "mor").foreach { tableType =>
+    Seq(true, false).foreach { keyed =>
+      test(s"Test MergeInto fails when the write of a record fails on $tableType table with record key $keyed") {
+        withTempDir { tmp =>
+          val tableName = generateTableName
+          val keyProps = if (keyed) ", primaryKey = 'id', preCombineField = 'ts'" else ""
+          spark.sql(
+            s"""
+               | create table $tableName (id int, v int, ts long) using hudi
+               | tblproperties (type = '$tableType' $keyProps)
+               | location '${tmp.getCanonicalPath}/$tableName'
+             """.stripMargin)
+          spark.sql(s"insert into $tableName values (1, 10, 1), (2, 20, 1)")
+
+          def mergeFrom(rows: (Int, Long)*): Unit = {
+            val source = rows.map { case (id, v) => s"select $id as id, cast($v as bigint) as v, 2L as ts" }.mkString(" union all ")
+            spark.sql(
+              s"""
+                 | merge into $tableName t using ($source) s on t.id = s.id
+                 | when matched then update set v = s.v, ts = s.ts
+                 | when not matched then insert (id, v, ts) values (s.id, s.v, s.ts)
+               """.stripMargin)
+          }
+
+          // An int column cannot hold 3000000000: for the only record of the write, next to a record that can be
+          // written, and for a new record
+          Seq(Seq(1 -> 3000000000L), Seq(1 -> 11L, 2 -> 3000000000L), Seq(3 -> 3000000000L)).foreach { rows =>
+            withClue(rows) {
+              checkNestedExceptionContains(new Runnable {
+                override def run(): Unit = mergeFrom(rows: _*)
+              })("CAST_OVERFLOW")
+              checkAnswer(s"select id, v, ts from $tableName order by id")(Seq(1, 10, 1L), Seq(2, 20, 1L))
+            }
+          }
+
+          mergeFrom(1 -> 11L, 3 -> 30L)
+          checkAnswer(s"select id, v, ts from $tableName order by id")(Seq(1, 11, 2L), Seq(2, 20, 1L), Seq(3, 30, 2L))
+        }
+      }
+    }
+  }
 }
