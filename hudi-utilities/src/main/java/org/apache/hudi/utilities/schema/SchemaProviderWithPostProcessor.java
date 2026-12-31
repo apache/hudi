@@ -60,6 +60,11 @@ public class SchemaProviderWithPostProcessor extends SchemaProvider {
         .orElse(targetSchema.toAvroSchema());
   }
 
+  @Override
+  public void refresh() {
+    schemaProvider.refresh();
+  }
+
   public SchemaProvider getOriginalSchemaProvider() {
     return schemaProvider;
   }
