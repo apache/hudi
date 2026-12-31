@@ -447,9 +447,10 @@ Point the other tools at `--dest` to read it. Warnings give the number of files 
 links and special files left out, and a table that `hudi-rs` cannot open, which is copied as it
 is. `TABLE_NOT_READABLE` saying that the table or its archived timeline changed means a writer
 removed a file, or archived instants, during the copy: run it again. A warning that the archived
-timeline is damaged means that the table itself lacks the manifest its `_version_` file names. When it says that a file cannot be copied, follow the remedy it gives.
-Instants added after the copy began can be missing from it. `TABLE_NOT_READABLE` also refuses a `.hoodie` that is a link, and `--export-json`
-when `.hoodie` holds links. `INVALID_ARGUMENT` covers a `--dest` in use and a timeline larger than
+timeline is damaged means that the table itself lacks a file that its `_version_` file or its
+manifest names. When it says that a file cannot be copied, follow the remedy it gives. Instants
+added after the copy began can be missing from it. `TABLE_NOT_READABLE` also refuses a `.hoodie`
+that is a link, and `--export-json` when `.hoodie` holds links. `INVALID_ARGUMENT` covers a `--dest` in use and a timeline larger than
 `--max-bytes` (1 GiB by default). A failed copy keeps nothing. Without `--export-json` the copy
 works with `hudi-rs` 0.7.0 too. The files can hold paths, schemas and user names: say so before
 the user shares them.
