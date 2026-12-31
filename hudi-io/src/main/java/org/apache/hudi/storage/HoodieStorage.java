@@ -149,6 +149,27 @@ public abstract class HoodieStorage implements Closeable {
   public abstract SeekableDataInputStream openSeekable(StoragePath path, int bufferSize, boolean wrapStream) throws IOException;
 
   /**
+   * Opens a SeekableDataInputStream at the indicated path, using what the caller already knows about the file.
+   * A storage that takes neither hint opens the file as {@link #openSeekable(StoragePath, int, boolean)} does.
+   *
+   * @param path           the file to open.
+   * @param bufferSize     buffer size to use.
+   * @param knownInfo      the info of the file when the caller has it, else {@code null}. Only its length is read from
+   *                       an info the caller built itself: it saves a storage that supports it a status request
+   *                       before the first read. That length must be the file's exact current one, since such a storage
+   *                       ends the read there; 0 or less counts as unknown. An info returned by {@link #getVersionedPathInfo} of this storage
+   *                       also lets a storage that supports it fail a read of content that changed since.
+   * @param readaheadBytes the read-ahead to request on the stream, or 0 to keep the storage's own.
+   * @return the InputStream to read from.
+   * @throws IOException IO error.
+   */
+  @PublicAPIMethod(maturity = ApiMaturityLevel.EVOLVING)
+  public SeekableDataInputStream openSeekable(StoragePath path, int bufferSize, StoragePathInfo knownInfo,
+                                              long readaheadBytes) throws IOException {
+    return openSeekable(path, bufferSize, false);
+  }
+
+  /**
    * Appends to an existing file (optional operation).
    *
    * @param path the file to append.
@@ -178,6 +199,21 @@ public abstract class HoodieStorage implements Closeable {
    */
   @PublicAPIMethod(maturity = ApiMaturityLevel.EVOLVING)
   public abstract StoragePathInfo getPathInfo(StoragePath path) throws IOException;
+
+  /**
+   * Returns the {@link StoragePathInfo} of a path together with the content version the storage reports for it
+   * ({@link StoragePathInfo#getContentVersion()}), for a caller that verifies later that the content has not changed.
+   * A storage without content versions returns what {@link #getPathInfo} returns.
+   *
+   * @param path to check.
+   * @return a {@link StoragePathInfo} object.
+   * @throws FileNotFoundException when the path does not exist.
+   * @throws IOException           IO error.
+   */
+  @PublicAPIMethod(maturity = ApiMaturityLevel.EVOLVING)
+  public StoragePathInfo getVersionedPathInfo(StoragePath path) throws IOException {
+    return getPathInfo(path);
+  }
 
   /**
    * Creates the directory and non-existent parent directories.

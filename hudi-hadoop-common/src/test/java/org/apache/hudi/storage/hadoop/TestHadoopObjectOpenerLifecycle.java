@@ -16,7 +16,7 @@
  * limitations under the License.
  */
 
-package org.apache.hudi.utilities.unstructured.embedding.source;
+package org.apache.hudi.storage.hadoop;
 
 import org.apache.hadoop.fs.FSDataInputStream;
 import org.apache.hadoop.fs.FSInputStream;
@@ -41,7 +41,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Ownership of an asynchronous object open abandoned by an interrupted task. */
-class TestSourceObjectOpenerLifecycle {
+class TestHadoopObjectOpenerLifecycle {
   @Test
   void interruptedOpenClosesTheStreamThatArrivesLater() throws Exception {
     CountDownLatch waiting = new CountDownLatch(1);
@@ -104,7 +104,7 @@ class TestSourceObjectOpenerLifecycle {
   }
 
   private static FSDataInputStream await(CompletableFuture<?> future) throws Exception {
-    Method method = SourceObjectOpener.OpenFileApi.class.getDeclaredMethod("await", CompletableFuture.class, Path.class);
+    Method method = HadoopObjectOpener.OpenFileApi.class.getDeclaredMethod("await", CompletableFuture.class, Path.class);
     method.setAccessible(true);
     try {
       return (FSDataInputStream) method.invoke(null, future, new Path("file:///test/open"));
