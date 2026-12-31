@@ -379,30 +379,55 @@ def check_complete(copy):
 
 def check_archive_versions(fs, root, copy, files):
     """Warnings about the archived timelines copied. Each has a _version_ file that names its
-    latest manifest. A writer that archives after the listing adds a manifest and rewrites that
-    file, and the copy then lacks the manifest: TABLE_NOT_READABLE. When the table lacks it too,
-    the copy is as the table is, with a warning."""
-    copied, warnings = {relative for relative, _ in files}, []
-    for relative in sorted(copied):
+    latest manifest, which names the files of the archive. A writer that archives during the copy
+    changes all of them, and the copy can then lack a file that it names: TABLE_NOT_READABLE. When
+    the table did not change and lacks the file too, the copy is as the table is, with a
+    warning."""
+    from pyarrow import fs as pafs
+    copied, manifests, warnings = {relative for relative, _ in files}, {}, []
+    for relative in copied:
         folder, _, name = relative.rpartition("/")
-        if name != "_version_":
+        if re.fullmatch(r"manifest_[0-9]+", name):
+            manifests.setdefault(folder, []).append(int(name[len("manifest_"):]))
+        elif name == "_version_":
+            manifests.setdefault(folder, [])
+    for folder, numbers in sorted(manifests.items()):
+        version, named = folder + "/_version_", b""
+        if version in copied:
+            with open(os.path.join(copy.dest, version), "rb") as source:
+                named = source.read(CHUNK).strip()
+        if not named.isdigit() and not numbers:
             continue
-        with open(os.path.join(copy.dest, relative), "rb") as version:
-            number = version.read(CHUNK).strip()
-        if not number.isdigit():
-            continue  # Hudi then takes the latest manifest there is
-        manifest = "%s/manifest_%d" % (folder, int(number))
-        if manifest in copied:
+        # Hudi takes the latest manifest there is when _version_ names none
+        manifest = "%s/manifest_%d" % (folder, int(named) if named.isdigit() else max(numbers))
+        missing = [n for n in [manifest] + manifest_files(copy, manifest) if n not in copied]
+        if not missing:
             continue
-        from pyarrow import fs as pafs
-        if fs.get_file_info(root + "/" + manifest).type == pafs.FileType.NotFound:
-            warnings.append("%s names %s, which the table does not have: its archived timeline is "
-                            "damaged." % (relative, manifest))
+        try:
+            with fs.open_input_stream(root + "/" + version, compression=None) as source:
+                now = source.read(CHUNK).strip()
+        except FileNotFoundError:
+            now = b""
+        found = fs.get_file_info([root + "/" + name for name in missing])
+        if now == named and all(info.type == pafs.FileType.NotFound for info in found):
+            warnings.append("%s needs %s, which the table does not have: its archived timeline is "
+                            "damaged." % (version if missing[0] == manifest else manifest,
+                                          missing[0]))
             continue
         raise lt.ToolError(
-            "TABLE_NOT_READABLE", "The archived timeline changed during the copy (%s is new); "
-            "nothing was kept." % manifest, "A writer archived instants: run the copy again.")
+            "TABLE_NOT_READABLE", "The archived timeline changed during the copy, which lacks %s; "
+            "nothing was kept." % missing[0], "A writer archived instants: run the copy again.")
     return warnings
+
+
+def manifest_files(copy, manifest):
+    """The files that a copied manifest names; none when it was not copied or is damaged."""
+    try:
+        with open(os.path.join(copy.dest, manifest), encoding="utf-8") as source:
+            names = [entry["fileName"] for entry in json.load(source)["files"]]
+    except (FileNotFoundError, ValueError, KeyError, TypeError):
+        return []
+    return [manifest.rpartition("/")[0] + "/" + name for name in names if isinstance(name, str)]
 
 
 def export_json(copy, actions, budget):

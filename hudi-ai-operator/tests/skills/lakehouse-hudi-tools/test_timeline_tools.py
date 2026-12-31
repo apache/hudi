@@ -718,10 +718,15 @@ class WriteAmplificationTest(ToolCase):
                                      (T3, "commit", "COMPACT", 10000, 100),
                                      (T4, "replacecommit", "CLUSTER", 50, 0))
         path = ("--path", "/t/mor")
+        archived = self.ok("write_amplification", *path, "--include-deltacommits",
+                           "--include-archived")
+        self.assertNotIn("warnings", archived)
         out = self.ok("write_amplification", *path, "--include-deltacommits")
+        self.assertEqual(archived["rows"], out["rows"])
         self.assertEqual([r[2] for r in out["rows"]], [0, 100, 100, 100, 100])
         self.assertEqual(out["rows"][-1], ["Total", None, 100, 10250, 10250, 102.5, 103])
-        self.assertNotIn("warnings", out)
+        # some delta commits of the first compaction can be archived, and the others not
+        self.assertIn("may have merged delta commits that are not listed", out["warnings"][0])
         # without the flag the compaction is the only one to count them
         out = self.ok("write_amplification", *path)
         self.assertEqual(out["rows"][-1][2:4], [100, 10050])
@@ -1028,11 +1033,66 @@ class TimelineCopyTest(ToolCase):
             with self.subTest(folder):
                 with mock.patch.object(tc, "timeline_files", then_archive):
                     err = self.error(argv[0], "TABLE_NOT_READABLE", *argv[1:])
-                self.assertIn(folder + "/manifest_2 is new", err["message"])
+                self.assertIn(folder + "/manifest_2", err["message"])
                 self.assertIn("run the copy again", err["remedy"])
                 self.assertFalse((self.root / "copy").exists())
                 self.ok(*argv)
                 shutil.rmtree(str(self.root / "copy"))
+
+    def test_an_archived_file_that_the_copy_lacks(self):
+        import timeline_copy as tc
+        history = self.table / ".hoodie" / "timeline" / "history"
+        listed = tc.timeline_files
+
+        def manifest(number):
+            (history / ("manifest_%d" % number)).write_text(
+                json.dumps({"files": [{"fileName": "%d.parquet" % number, "fileLen": 1}]}))
+
+        def without_the_file(*args):
+            files, *rest = listed(*args)
+            return ([f for f in files if not f[0].endswith("/1.parquet")], *rest)
+
+        def then_two_archivals(*args):
+            files = without_the_file(*args)
+            self.archive("3", 3)
+            manifest(3)
+            (history / "1.parquet").unlink()
+            return files
+        self.archive("1", 1)
+        manifest(1)
+        argv = ("--path", str(self.table), "--dest", str(self.root / "copy"))
+        for versioned in (True, False):
+            for changed in (without_the_file, then_two_archivals):
+                with self.subTest(changed.__name__, versioned=versioned):
+                    self.archive("1", 1)
+                    manifest(1)
+                    (history / "1.parquet").write_text("p")
+                    if not versioned:
+                        (history / "_version_").unlink()
+                        (history / "manifest_3").unlink(missing_ok=True)
+                    with mock.patch.object(tc, "timeline_files", changed):
+                        err = self.error("timeline_copy", "TABLE_NOT_READABLE", *argv)
+                    self.assertIn("changed during the copy, which lacks .hoodie/timeline/history/",
+                                  err["message"])
+                    self.assertIn("run the copy again", err["remedy"])
+                    self.assertFalse((self.root / "copy").exists())
+        # the manifest that the copied _version_ names is gone from the table, which moved on
+        self.archive("1")
+        (history / "manifest_1").unlink()
+        check = tc.check_archive_versions
+
+        def after_an_archival(*args):
+            self.archive("3", 3)
+            return check(*args)
+        with mock.patch.object(tc, "check_archive_versions", after_an_archival):
+            err = self.error("timeline_copy", "TABLE_NOT_READABLE", *argv)
+        self.assertIn("lacks .hoodie/timeline/history/manifest_1;", err["message"])
+        # the table lacks it as well, and did not change
+        self.archive("1", 1)
+        manifest(1)
+        (history / "1.parquet").unlink(missing_ok=True)
+        out = self.ok("timeline_copy", *argv)
+        self.assertIn("1.parquet, which the table does not have", " ".join(out["warnings"]))
 
     def test_an_archived_timeline_that_was_damaged_is_copied_as_it_is(self):
         for number, (version, warned) in enumerate((("7", True), ("1\n", False), ("", False),
