@@ -34,6 +34,7 @@ public class FilterIterator<R> implements Iterator<R> {
   private final Predicate<R> filter;
 
   private R current;
+  private boolean hasCurrent;
 
   public FilterIterator(Iterator<R> source, Predicate<R> filter) {
     this.source = source;
@@ -42,14 +43,15 @@ public class FilterIterator<R> implements Iterator<R> {
 
   @Override
   public boolean hasNext() {
-    while (current == null && source.hasNext()) {
+    while (!hasCurrent && source.hasNext()) {
       R next = source.next();
       if (filter.test(next)) {
         current = next;
+        hasCurrent = true;
         break;
       }
     }
-    return current != null;
+    return hasCurrent;
   }
 
   @Override
@@ -57,6 +59,7 @@ public class FilterIterator<R> implements Iterator<R> {
     ValidationUtils.checkArgument(hasNext(), "No more elements to iterate");
     R next = current;
     current = null;
+    hasCurrent = false;
     return next;
   }
 }

@@ -38,6 +38,17 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 public class TestClosableSortedDedupingIterator {
 
   @Test
+  public void testLeadingNulls() {
+    List<String> values = Arrays.asList(null, null, "a", "a");
+    ClosableSortedDedupingIterator<String> iterator = new ClosableSortedDedupingIterator<>(values.iterator());
+    assertTrue(iterator.hasNext());
+    assertTrue(iterator.hasNext());
+    assertNull(iterator.next());
+    assertEquals("a", iterator.next());
+    assertFalse(iterator.hasNext());
+  }
+
+  @Test
   public void testEmptyIterator() {
     Iterator<String> emptyIterator = Collections.emptyIterator();
     ClosableSortedDedupingIterator<String> dedupingIterator = 
