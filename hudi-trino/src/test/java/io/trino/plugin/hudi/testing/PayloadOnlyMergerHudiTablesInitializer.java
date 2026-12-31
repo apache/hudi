@@ -32,6 +32,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.Properties;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
@@ -81,19 +82,19 @@ public class PayloadOnlyMergerHudiTablesInitializer
     {
         // Only the payload class: the merge mode and the merge strategy id must stay out of hoodie.properties
         // so the reader has to infer them, which is what makes this a pre-1.0 payload-only table.
-        tableBuilder
-                .setTableVersion(TABLE_VERSION)
-                .setPayloadClassName(RankBasedTestPayload.class.getName());
+        tableBuilder.setPayloadClassName(RankBasedTestPayload.class.getName());
     }
 
     @Override
     protected void configureWriteConfig(HoodieWriteConfig.Builder writeConfigBuilder)
     {
-        writeConfigBuilder
-                .withWriteTableVersion(TABLE_VERSION.versionCode())
-                // Without this the write client silently upgrades the table to the current version on the first commit.
-                .withAutoUpgradeVersion(false)
-                .withWritePayLoad(RankBasedTestPayload.class.getName());
+        writeConfigBuilder.withWritePayLoad(RankBasedTestPayload.class.getName());
+    }
+
+    @Override
+    protected Optional<HoodieTableVersion> tableVersion()
+    {
+        return Optional.of(TABLE_VERSION);
     }
 
     @Override

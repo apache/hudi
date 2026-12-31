@@ -20,6 +20,7 @@ package org.apache.hudi.sink.utils;
 
 import org.apache.hudi.common.model.HoodieKey;
 import org.apache.hudi.common.model.HoodieRecord;
+import org.apache.hudi.common.util.Option;
 import org.apache.hudi.sink.StreamWriteOperatorCoordinator;
 import org.apache.hudi.sink.common.AbstractWriteFunction;
 import org.apache.hudi.sink.event.WriteMetadataEvent;
@@ -76,6 +77,14 @@ public interface TestFunctionWrapper<I> {
     return false;
   }
 
+  static WriteMetadataEvent[] dataEvents(PendingTransaction transaction) {
+    return transaction.getBuffer().getDataWriteEventBuffer();
+  }
+
+  static WriteMetadataEvent[] indexEvents(PendingTransaction transaction) {
+    return transaction.getBuffer().getIndexWriteEventBuffer();
+  }
+
   /**
    * Returns the latest index event buffer sent by the index write tasks.
    */
@@ -86,12 +95,16 @@ public interface TestFunctionWrapper<I> {
   /**
    * Returns the latest event buffer sent by the write tasks.
    */
-  WriteMetadataEvent[] getEventBuffer();
+  default WriteMetadataEvent[] getEventBuffer() {
+    return Option.ofNullable(getCoordinator().getPendingTransaction()).map(TestFunctionWrapper::dataEvents).orElse(null);
+  }
 
   /**
    * Returns the event buffer sent by the write tasks with given checkpoint ID.
    */
-  WriteMetadataEvent[] getEventBuffer(long checkpointId);
+  default WriteMetadataEvent[] getEventBuffer(long checkpointId) {
+    return Option.ofNullable(getCoordinator().getPendingTransaction(checkpointId)).map(TestFunctionWrapper::dataEvents).orElse(null);
+  }
 
   /**
    * Returns the next event sent to Coordinator.

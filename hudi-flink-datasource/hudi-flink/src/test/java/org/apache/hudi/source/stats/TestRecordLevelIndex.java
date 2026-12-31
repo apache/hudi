@@ -57,6 +57,7 @@ import java.math.BigDecimal;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
@@ -179,6 +180,63 @@ public class TestRecordLevelIndex {
   }
 
   @Test
+  void testPartitionedRliStopsCollectingPartitionsAtThreshold() {
+    HoodieTableMetadata metadataTable = mock(HoodieTableMetadata.class);
+    RecordLevelIndex recordLevelIndex = createRecordLevelIndex(metadataTable);
+    List<FileSlice> fileSlices = new ArrayList<>();
+    fileSlices.add(spy(fileSlice("par1", "file1")));
+    fileSlices.add(spy(fileSlice("par1", "file2")));
+    fileSlices.add(spy(fileSlice("par2", "file3")));
+    fileSlices.add(spy(fileSlice("par3", "file4")));
+    fileSlices.add(spy(fileSlice("par2", "file5")));
+    fileSlices.add(spy(fileSlice("par4", "file6")));
+    for (int i = 0; i < 100; i++) {
+      fileSlices.add(spy(fileSlice("par" + (i % 7), "file" + (i + 7))));
+    }
+
+    List<FileSlice> result = recordLevelIndex.computeCandidateFileSlices(fileSlices);
+
+    assertSame(fileSlices, result);
+    // The fourth distinct partition (index 5) returns immediately; later slices are never inspected.
+    for (int i = 0; i < fileSlices.size(); i++) {
+      verify(fileSlices.get(i), times(i < 6 ? 1 : 0)).getPartitionPath();
+    }
+    verify(metadataTable, never()).getBucketizedFileGroupsForPartitionedRLI(any());
+    verify(metadataTable, never()).readRecordIndexLocationsWithKeys(any(), any());
+    verify(metadataTable, never()).readRecordIndexLocationsWithKeys(any());
+  }
+
+  @Test
+  void testPartitionedRliHandlesRepeatedPathsAndIdenticalFileIds() {
+    HoodieTableMetadata metadataTable = mock(HoodieTableMetadata.class);
+    RecordLevelIndex recordLevelIndex = createRecordLevelIndex(metadataTable);
+    List<FileSlice> fileSlices = Arrays.asList(
+        fileSlice("par1", "file1"),
+        fileSlice("par1", "file1"),
+        fileSlice("par2", "file1"),
+        fileSlice("par1", "file2"),
+        fileSlice("par3", "file1"));
+    when(metadataTable.getBucketizedFileGroupsForPartitionedRLI(MetadataPartitionType.RECORD_INDEX))
+        .thenReturn(partitionedRliFileGroups("par1", "par2", "par3"));
+    doAnswer(invocation -> {
+      String partition = invocation.<Option<String>>getArgument(1).get();
+      List<Pair<String, HoodieRecordGlobalLocation>> locations = "par2".equals(partition)
+          ? Collections.singletonList(Pair.of("id1", new HoodieRecordGlobalLocation(partition, "001", "file1")))
+          : Collections.<Pair<String, HoodieRecordGlobalLocation>>emptyList();
+      return HoodieListPairData.eager(locations);
+    }).when(metadataTable).readRecordIndexLocationsWithKeys(any(), any());
+
+    List<FileSlice> result = recordLevelIndex.computeCandidateFileSlices(fileSlices);
+
+    // Only the par2/file1 slice matches, even though par1 and par3 repeat the same path/file IDs.
+    assertEquals(Collections.singletonList(fileSlices.get(2)), result);
+    verify(metadataTable).readRecordIndexLocationsWithKeys(any(), eq(Option.of("par1")));
+    verify(metadataTable).readRecordIndexLocationsWithKeys(any(), eq(Option.of("par2")));
+    verify(metadataTable).readRecordIndexLocationsWithKeys(any(), eq(Option.of("par3")));
+    verify(metadataTable, never()).readRecordIndexLocationsWithKeys(any());
+  }
+
+  @Test
   void testPartitionedRliFallsBackWhenPartitionLookupFails() {
     HoodieTableMetadata metadataTable = mock(HoodieTableMetadata.class);
     RecordLevelIndex recordLevelIndex = createRecordLevelIndex(metadataTable);
@@ -227,6 +285,27 @@ public class TestRecordLevelIndex {
     List<FileSlice> result = recordLevelIndex.computeCandidateFileSlices(fileSlices);
 
     assertEquals(Collections.singletonList(fileSlices.get(0)), result);
+    verify(metadataTable).readRecordIndexLocationsWithKeys(any());
+    verify(metadataTable, never()).readRecordIndexLocationsWithKeys(any(), any());
+  }
+
+  @Test
+  void testGlobalRliIgnoresPartitionedLookupThreshold() {
+    HoodieTableMetadata metadataTable = mock(HoodieTableMetadata.class);
+    GlobalRecordLevelIndex recordLevelIndex = createGlobalRecordLevelIndex(metadataTable);
+    List<FileSlice> fileSlices = Arrays.asList(
+        fileSlice("par1", "file1"),
+        fileSlice("par2", "file2"),
+        fileSlice("par3", "file3"),
+        fileSlice("par4", "file4"),
+        fileSlice("par5", "file5"));
+    when(metadataTable.readRecordIndexLocationsWithKeys(any()))
+        .thenReturn(HoodieListPairData.eager(Collections.singletonList(
+            Pair.of("id1", new HoodieRecordGlobalLocation("par4", "001", "file4")))));
+
+    List<FileSlice> result = recordLevelIndex.computeCandidateFileSlices(fileSlices);
+
+    assertEquals(Collections.singletonList(fileSlices.get(3)), result);
     verify(metadataTable).readRecordIndexLocationsWithKeys(any());
     verify(metadataTable, never()).readRecordIndexLocationsWithKeys(any(), any());
   }

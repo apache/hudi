@@ -22,8 +22,10 @@ import org.apache.hudi.client.HoodieFlinkWriteClient;
 import org.apache.hudi.client.common.HoodieFlinkEngineContext;
 import org.apache.hudi.client.timeline.TimelineArchiverV2;
 import org.apache.hudi.common.config.HoodieCommonConfig;
+import org.apache.hudi.common.model.HoodieCommitMetadata;
 import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.model.HoodieTimelineTimeZone;
+import org.apache.hudi.common.model.HoodieWriteStat;
 import org.apache.hudi.common.model.WriteOperationType;
 import org.apache.hudi.common.schema.internal.InternalSchema;
 import org.apache.hudi.common.schema.internal.Types;
@@ -34,6 +36,7 @@ import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.cdc.HoodieCDCFileSplit;
 import org.apache.hudi.common.table.cdc.HoodieCDCInferenceCase;
 import org.apache.hudi.common.table.log.InstantRange;
+import org.apache.hudi.common.table.timeline.HoodieArchivedTimeline;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.timeline.HoodieInstantTimeGenerator;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
@@ -65,6 +68,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
+import java.util.AbstractList;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -84,8 +88,11 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 /**
  * Test cases for {@link DefaultHoodieSplitDiscover}.
@@ -758,7 +765,272 @@ public class TestDefaultHoodieSplitDiscover extends HoodieCommonTestHarness {
     assertEquals(Collections.emptyMap(), minimal.getSplitLagInfo(Collections.emptyList()));
   }
 
+  @Test
+  void testLagSkipsUnselectedPartitionsOnActiveAndArchivedTimelines() throws Exception {
+    HoodieInstant c1 = HoodieTestUtils.INSTANT_GENERATOR.createNewInstant(
+        HoodieInstant.State.COMPLETED, HoodieTimeline.COMMIT_ACTION, "20240101000001000", "20240101000001100");
+    HoodieInstant c2 = HoodieTestUtils.INSTANT_GENERATOR.createNewInstant(
+        HoodieInstant.State.COMPLETED, HoodieTimeline.COMMIT_ACTION, "20240101000002000", "20240101000002100");
+    HoodieInstant c3 = HoodieTestUtils.INSTANT_GENERATOR.createNewInstant(
+        HoodieInstant.State.COMPLETED, HoodieTimeline.COMMIT_ACTION, "20240101000003000", "20240101000003100");
+
+    Set<String> accessed = new HashSet<>();
+    HoodieCommitMetadata meta1 = new HoodieCommitMetadata();
+    meta1.getPartitionToWriteStats().put("par1", trackingStats(accessed, "c1:par1", createWriteStat("par1", "fg-shared")));
+    meta1.getPartitionToWriteStats().put("par3", trackingStats(accessed, "c1:par3", createWriteStat("par3", "fg-shared")));
+    meta1.getPartitionToWriteStats().put("par4", trackingStats(accessed, "c1:par4", createWriteStat("par4", "fg-snap")));
+
+    HoodieCommitMetadata meta2 = new HoodieCommitMetadata();
+    meta2.getPartitionToWriteStats().put("par2", trackingStats(accessed, "c2:par2", createWriteStat("par2", "fg-shared")));
+    meta2.getPartitionToWriteStats().put("par3", trackingStats(accessed, "c2:par3", createWriteStat("par3", "fg-shared")));
+    meta2.getPartitionToWriteStats().put("par4", trackingStats(accessed, "c2:par4", createWriteStat("par4", "fg-snap")));
+
+    HoodieCommitMetadata meta3 = new HoodieCommitMetadata();
+    meta3.getPartitionToWriteStats().put("par1", trackingStats(accessed, "c3:par1", createWriteStat("par1", "fg-shared")));
+    meta3.getPartitionToWriteStats().put("par2", trackingStats(accessed, "c3:par2", createWriteStat("par2", "fg-shared")));
+    meta3.getPartitionToWriteStats().put("par3", trackingStats(accessed, "c3:par3", createWriteStat("par3", "fg-shared")));
+    meta3.getPartitionToWriteStats().put("par4", trackingStats(accessed, "c3:par4", createWriteStat("par4", "fg-snap")));
+
+    HoodieTimeline activeTimeline = mock(HoodieTimeline.class);
+    when(activeTimeline.filterCompletedInstants()).thenReturn(activeTimeline);
+    when(activeTimeline.getInstants()).thenReturn(Arrays.asList(c2, c3));
+    when(activeTimeline.readCommitMetadata(c2)).thenReturn(meta2);
+    when(activeTimeline.readCommitMetadata(c3)).thenReturn(meta3);
+
+    HoodieTimeline archivedCommits = mock(HoodieTimeline.class);
+    when(archivedCommits.filterCompletedInstants()).thenReturn(archivedCommits);
+    when(archivedCommits.getInstants()).thenReturn(Collections.singletonList(c1));
+    when(archivedCommits.readCommitMetadata(c1)).thenReturn(meta1);
+
+    HoodieArchivedTimeline archivedTimeline = mock(HoodieArchivedTimeline.class);
+    when(archivedTimeline.getCommitsTimeline()).thenReturn(archivedCommits);
+
+    HoodieTableConfig tableConfig = mock(HoodieTableConfig.class);
+    when(tableConfig.getTimelineTimezone()).thenReturn(HoodieTimelineTimeZone.UTC);
+
+    HoodieTableMetaClient client = mock(HoodieTableMetaClient.class);
+    when(client.getTableConfig()).thenReturn(tableConfig);
+    when(client.getCommitsTimeline()).thenReturn(activeTimeline);
+    when(client.getArchivedTimeline(c1.requestedTime(), false)).thenReturn(archivedTimeline);
+
+    InstantRange.ExactMatchRange sharedRange = new InstantRange.ExactMatchRange(
+        new HashSet<>(Arrays.asList(c1.requestedTime(), c2.requestedTime(), c3.requestedTime())));
+    HoodieSourceSplit par1Split = new HoodieSourceSplit(
+        0, "base1.parquet", Option.empty(), basePath, "par1", "read_optimized",
+        c3.requestedTime(), "fg-shared", Option.of(sharedRange));
+    HoodieSourceSplit par2Split = new HoodieSourceSplit(
+        1, "base2.parquet", Option.empty(), basePath, "par2", "read_optimized",
+        c3.requestedTime(), "fg-shared", Option.of(sharedRange));
+
+    HoodieSourceSplitSerializer serializer = new HoodieSourceSplitSerializer();
+    HoodieSourceSplit overlappingSplit = new HoodieSourceSplit(
+        2, "base3.parquet", Option.empty(), basePath, "par1", "read_optimized",
+        c3.requestedTime(), "fg-shared",
+        Option.of(new InstantRange.ExactMatchRange(new HashSet<>(Arrays.asList(c2.requestedTime(), c3.requestedTime())))));
+    HoodieSourceSplit restoredOverlapping =
+        serializer.deserialize(serializer.getVersion(), serializer.serialize(overlappingSplit));
+    HoodieSourceSplit snapshotPar4 = new HoodieSourceSplit(
+        3, "base4.parquet", Option.empty(), basePath, "par4", "read_optimized",
+        c3.requestedTime(), "fg-snap", Option.empty());
+
+    Map<String, SplitLagInfo> lagInfos = SplitReadLagUtils.getSplitLagInfo(
+        client, Arrays.asList(par1Split, par2Split, restoredOverlapping, snapshotPar4));
+
+    ZoneId utc = HoodieTimelineTimeZone.UTC.getZoneId();
+    assertEquals(
+        new SplitLagInfo(new HashSet<>(Arrays.asList(c1.requestedTime(), c3.requestedTime())), toInstant(c1.getCompletionTime(), utc)),
+        lagInfos.get(par1Split.trackingKey()));
+    assertEquals(
+        new SplitLagInfo(new HashSet<>(Arrays.asList(c2.requestedTime(), c3.requestedTime())), toInstant(c2.getCompletionTime(), utc)),
+        lagInfos.get(par2Split.trackingKey()));
+    assertEquals(
+        new SplitLagInfo(Collections.singleton(c3.requestedTime()), toInstant(c3.getCompletionTime(), utc)),
+        lagInfos.get(restoredOverlapping.trackingKey()));
+    assertEquals(
+        new SplitLagInfo(Collections.singleton(c3.requestedTime()), toInstant(c3.getCompletionTime(), utc)),
+        lagInfos.get(snapshotPar4.trackingKey()));
+    assertEquals(new HashSet<>(Arrays.asList("c1:par1", "c2:par2", "c3:par1", "c3:par2")), accessed);
+    verify(archivedCommits, times(1)).readCommitMetadata(c1);
+    verify(activeTimeline, times(1)).readCommitMetadata(c2);
+    verify(activeTimeline, times(1)).readCommitMetadata(c3);
+  }
+
+  @Test
+  void testLagResolvesNonPartitionedTableWithEmptyPartitionPath() throws Exception {
+    metaClient = HoodieTestUtils.init(basePath, HoodieTableType.COPY_ON_WRITE);
+    HoodieTestTable testTable = HoodieTestTable.of(metaClient);
+    String c1 = "20240101000001000";
+    String t1 = "20240101000001100";
+    String c2 = "20240101000002000";
+    String t2 = "20240101000002100";
+
+    HoodieCommitMetadata meta1 = new HoodieCommitMetadata();
+    meta1.addWriteStat("", createWriteStat("", "fg-1"));
+    testTable.addCommit(c1, Option.of(t1), Option.of(meta1));
+
+    HoodieCommitMetadata meta2 = new HoodieCommitMetadata();
+    meta2.addWriteStat("", createWriteStat("", "fg-1"));
+    meta2.addWriteStat("", createWriteStat("", "fg-2"));
+    testTable.addCommit(c2, Option.of(t2), Option.of(meta2));
+
+    Configuration conf = TestConfigurations.getDefaultConf(basePath);
+    conf.set(FlinkOptions.READ_AS_STREAMING, true);
+    DefaultHoodieSplitDiscover discover = new DefaultHoodieSplitDiscover(createScanContext(conf));
+
+    InstantRange.ExactMatchRange sharedRange = new InstantRange.ExactMatchRange(new HashSet<>(Arrays.asList(c1, c2)));
+    HoodieSourceSplit split1 = new HoodieSourceSplit(
+        0, "base1.parquet", Option.empty(), basePath, "", "read_optimized", c2, "fg-1", Option.of(sharedRange));
+    HoodieSourceSplit split2 = new HoodieSourceSplit(
+        1, "base2.parquet", Option.empty(), basePath, "", "read_optimized", c2, "fg-2", Option.of(sharedRange));
+
+    Map<String, SplitLagInfo> lagInfos = discover.getSplitLagInfo(Arrays.asList(split1, split2));
+
+    assertEquals(new SplitLagInfo(new HashSet<>(Arrays.asList(c1, c2)), toInstant(t1)), lagInfos.get(split1.trackingKey()));
+    assertEquals(new SplitLagInfo(Collections.singleton(c2), toInstant(t2)), lagInfos.get(split2.trackingKey()));
+  }
+
+  @Test
+  void testLagResolvesArchivedCommitsForRestoredSplitsAcrossPartitions() throws Exception {
+    metaClient = HoodieTestUtils.init(basePath, HoodieTableType.COPY_ON_WRITE);
+    Configuration conf = TestConfigurations.getDefaultConf(basePath);
+    conf.set(FlinkOptions.READ_AS_STREAMING, true);
+    conf.set(FlinkOptions.METADATA_ENABLED, false);
+    conf.set(FlinkOptions.CLEAN_RETAIN_COMMITS, 1);
+    conf.set(FlinkOptions.ARCHIVE_MIN_COMMITS, 2);
+    conf.set(FlinkOptions.ARCHIVE_MAX_COMMITS, 3);
+
+    HoodieTestTable testTable = HoodieTestTable.of(metaClient);
+    String c1 = "20240101000001000";
+    String t1 = "20240101000001100";
+    String c2 = "20240101000002000";
+    String t2 = "20240101000002100";
+    String c3 = "20240101000003000";
+    String t3 = "20240101000003100";
+    String c4 = "20240101000004000";
+    String t4 = "20240101000004100";
+
+    HoodieCommitMetadata meta1 = new HoodieCommitMetadata();
+    meta1.addWriteStat("par1", createWriteStat("par1", "fg-same"));
+    meta1.addWriteStat("par3", createWriteStat("par3", "fg-same"));
+    testTable.addCommit(c1, Option.of(t1), Option.of(meta1));
+
+    HoodieCommitMetadata meta2 = new HoodieCommitMetadata();
+    meta2.addWriteStat("par2", createWriteStat("par2", "fg-same"));
+    meta2.addWriteStat("par3", createWriteStat("par3", "fg-same"));
+    testTable.addCommit(c2, Option.of(t2), Option.of(meta2));
+
+    HoodieCommitMetadata meta3 = new HoodieCommitMetadata();
+    meta3.addWriteStat("par1", createWriteStat("par1", "fg-same"));
+    meta3.addWriteStat("par2", createWriteStat("par2", "fg-same"));
+    meta3.addWriteStat("par3", createWriteStat("par3", "fg-same"));
+    testTable.addCommit(c3, Option.of(t3), Option.of(meta3));
+
+    HoodieCommitMetadata meta4 = new HoodieCommitMetadata();
+    meta4.addWriteStat("par3", createWriteStat("par3", "fg-same"));
+    testTable.addCommit(c4, Option.of(t4), Option.of(meta4));
+
+    try (HoodieFlinkWriteClient writeClient = FlinkWriteClients.createWriteClient(conf, false, false)) {
+      writeClient.getHoodieTable().getMetaClient().reloadActiveTimeline();
+      new TimelineArchiverV2(writeClient.getConfig(), writeClient.getHoodieTable())
+          .archiveIfRequired(HoodieFlinkEngineContext.DEFAULT, true);
+    }
+    metaClient.reloadActiveTimeline();
+    assertFalse(metaClient.getActiveTimeline().containsInstant(c1), "c1 should have been archived");
+
+    HoodieSourceSplitSerializer serializer = new HoodieSourceSplitSerializer();
+    Set<String> threeCommits = new HashSet<>(Arrays.asList(c1, c2, c3));
+    HoodieSourceSplit restoredPar1 = serializer.deserialize(serializer.getVersion(), serializer.serialize(
+        new HoodieSourceSplit(0, "base1.parquet", Option.empty(), basePath, "par1", "read_optimized",
+            c3, "fg-same", Option.of(new InstantRange.ExactMatchRange(threeCommits)))));
+    HoodieSourceSplit restoredPar2 = serializer.deserialize(serializer.getVersion(), serializer.serialize(
+        new HoodieSourceSplit(1, "base2.parquet", Option.empty(), basePath, "par2", "read_optimized",
+            c3, "fg-same", Option.of(new InstantRange.ExactMatchRange(threeCommits)))));
+    HoodieSourceSplit restoredPar2Overlap = serializer.deserialize(serializer.getVersion(), serializer.serialize(
+        new HoodieSourceSplit(2, "base3.parquet", Option.empty(), basePath, "par2", "read_optimized",
+            c2, "fg-same", Option.of(new InstantRange.ExactMatchRange(new HashSet<>(Arrays.asList(c1, c2)))))));
+
+    DefaultHoodieSplitDiscover discover = new DefaultHoodieSplitDiscover(createScanContext(conf));
+    Map<String, SplitLagInfo> lagInfos =
+        discover.getSplitLagInfo(Arrays.asList(restoredPar1, restoredPar2, restoredPar2Overlap));
+
+    assertEquals(new SplitLagInfo(new HashSet<>(Arrays.asList(c1, c3)), toInstant(t1)), lagInfos.get(restoredPar1.trackingKey()));
+    assertEquals(new SplitLagInfo(new HashSet<>(Arrays.asList(c2, c3)), toInstant(t2)), lagInfos.get(restoredPar2.trackingKey()));
+    assertEquals(new SplitLagInfo(Collections.singleton(c2), toInstant(t2)), lagInfos.get(restoredPar2Overlap.trackingKey()));
+  }
+
+  @Test
+  void testLagKeepsConservativeFallbackWhenCommitMetadataIsUnreadable() throws Exception {
+    metaClient = HoodieTestUtils.init(basePath, HoodieTableType.COPY_ON_WRITE);
+    HoodieTestTable testTable = HoodieTestTable.of(metaClient);
+    String c1 = "20240101000001000";
+    String t1 = "20240101000001100";
+    String c2 = "20240101000002000";
+    String t2 = "20240101000002100";
+    String c3 = "20240101000003000";
+    String t3 = "20240101000003100";
+
+    HoodieInstant corruptInstant = metaClient.getInstantGenerator().createNewInstant(
+        HoodieInstant.State.COMPLETED, HoodieTimeline.COMMIT_ACTION, c1, t1);
+    StoragePath corruptFile = new StoragePath(
+        metaClient.getTimelinePath(),
+        metaClient.getInstantFileNameGenerator().getFileName(corruptInstant));
+    try (OutputStream out = metaClient.getStorage().create(corruptFile, true)) {
+      out.write("corrupt-metadata".getBytes(StandardCharsets.UTF_8));
+    }
+
+    HoodieCommitMetadata meta2 = new HoodieCommitMetadata();
+    meta2.addWriteStat("par2", createWriteStat("par2", "fg-1"));
+    meta2.addWriteStat("par3", createWriteStat("par3", "fg-1"));
+    testTable.addCommit(c2, Option.of(t2), Option.of(meta2));
+
+    HoodieCommitMetadata meta3 = new HoodieCommitMetadata();
+    meta3.addWriteStat("par1", createWriteStat("par1", "fg-1"));
+    meta3.addWriteStat("par2", createWriteStat("par2", "fg-1"));
+    testTable.addCommit(c3, Option.of(t3), Option.of(meta3));
+
+    Configuration conf = TestConfigurations.getDefaultConf(basePath);
+    conf.set(FlinkOptions.READ_AS_STREAMING, true);
+    DefaultHoodieSplitDiscover discover = new DefaultHoodieSplitDiscover(createScanContext(conf));
+
+    Set<String> rangeCommits = new HashSet<>(Arrays.asList(c1, c2, c3));
+    InstantRange.ExactMatchRange sharedRange = new InstantRange.ExactMatchRange(rangeCommits);
+    HoodieSourceSplit par1Split = new HoodieSourceSplit(
+        0, "base1.parquet", Option.empty(), basePath, "par1", "read_optimized", c3, "fg-1", Option.of(sharedRange));
+    HoodieSourceSplit nullPartitionSplit = new HoodieSourceSplit(
+        1, "base2.parquet", Option.empty(), basePath, null, "read_optimized", c3, "fg-null", Option.of(sharedRange));
+
+    Map<String, SplitLagInfo> lagInfos = discover.getSplitLagInfo(Arrays.asList(par1Split, nullPartitionSplit));
+
+    assertEquals(new SplitLagInfo(new HashSet<>(Arrays.asList(c1, c3)), toInstant(t1)), lagInfos.get(par1Split.trackingKey()));
+    assertEquals(new SplitLagInfo(Collections.singleton(c1), toInstant(t1)), lagInfos.get(nullPartitionSplit.trackingKey()));
+  }
+
   // Helper methods
+
+  private static HoodieWriteStat createWriteStat(String partition, String fileId) {
+    HoodieWriteStat stat = new HoodieWriteStat();
+    stat.setPartitionPath(partition);
+    stat.setFileId(fileId);
+    stat.setPath(partition.isEmpty() ? fileId + ".parquet" : partition + "/" + fileId + ".parquet");
+    return stat;
+  }
+
+  private static List<HoodieWriteStat> trackingStats(Set<String> accessed, String key, HoodieWriteStat... stats) {
+    List<HoodieWriteStat> delegate = Arrays.asList(stats);
+    return new AbstractList<HoodieWriteStat>() {
+      @Override
+      public HoodieWriteStat get(int index) {
+        accessed.add(key);
+        return delegate.get(index);
+      }
+
+      @Override
+      public int size() {
+        accessed.add(key);
+        return delegate.size();
+      }
+    };
+  }
 
   private void useUtcTimeline() {
     // Setting the timezone during table creation also changes the JVM-wide instant generator.

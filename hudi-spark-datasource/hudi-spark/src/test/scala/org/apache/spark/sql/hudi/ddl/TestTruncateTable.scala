@@ -21,7 +21,7 @@ package org.apache.spark.sql.hudi.ddl
 
 import org.apache.hudi.DataSourceWriteOptions._
 import org.apache.hudi.HoodieSparkUtils
-import org.apache.hudi.common.table.{HoodieTableConfig, TableSchemaResolver}
+import org.apache.hudi.common.table.{HoodieTableConfig, HoodieTableMetaClient, TableSchemaResolver}
 import org.apache.hudi.config.HoodieWriteConfig
 import org.apache.hudi.testutils.HoodieClientTestUtils.createMetaClient
 
@@ -39,6 +39,12 @@ class TestTruncateTable extends HoodieSparkSqlTestBase {
           val partitionClause = if (partitioned) "partitioned by (value)" else ""
           spark.sql(s"create table $tableName (id int, value string) using hudi $partitionClause " +
             s"location '$tablePath' tblproperties (type='$tableType', primaryKey='id')")
+          // a property the table config does not define is kept by the truncate
+          val additional = new java.util.Properties()
+          additional.setProperty("hoodie.test.additional.key", "carried")
+          val created = createMetaClient(spark, tablePath)
+          HoodieTableMetaClient.newTableBuilder().fromTableConfig(created.getTableConfig)
+            .setAdditionalProperties(additional).initTable(created.getStorageConf, tablePath)
           spark.sql(s"insert into $tableName values (1, 'before')")
           spark.sql(s"alter table $tableName add columns (extra string)")
           val expectedSchema = new TableSchemaResolver(createMetaClient(spark, tablePath)).getTableSchema(false)
@@ -49,6 +55,7 @@ class TestTruncateTable extends HoodieSparkSqlTestBase {
             val metaClient = createMetaClient(spark, tablePath)
             assert(metaClient.getActiveTimeline.getWriteTimeline.filterCompletedInstants().empty())
             assertResult(expectedSchema)(metaClient.getTableConfig.getTableCreateSchema.get())
+            assertResult("carried")(metaClient.getTableConfig.getProps.getProperty("hoodie.test.additional.key"))
             checkAnswer(s"select id, value, extra from $tableName")()
           }
           spark.sql(s"insert into $tableName (id, value, extra) values (2, 'after', 'retained')")

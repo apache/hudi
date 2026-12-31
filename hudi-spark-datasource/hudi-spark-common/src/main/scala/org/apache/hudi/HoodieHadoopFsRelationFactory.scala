@@ -169,7 +169,9 @@ abstract class HoodieBaseHadoopFsRelationFactory(val sqlContext: SQLContext,
   }
 
   protected lazy val tableStructSchema: StructType = {
-    val converted = HoodieSchemaConversionUtils.convertHoodieSchemaToStructType(tableSchema)
+    // UPDATE and MERGE INTO commit the schema of the relation, and the cache behind
+    // convertHoodieSchemaToStructType ignores field docs, so it can return outdated comments
+    val converted = HoodieSchemaConversionUtils.convertHoodieSchemaToDataType(tableSchema).asInstanceOf[StructType]
     val metaFieldMetadata = sparkAdapter.createCatalystMetadataForMetaField
 
     // NOTE: Here we annotate meta-fields with corresponding metadata such that Spark (>= 3.2)

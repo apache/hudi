@@ -18,6 +18,9 @@
 
 package org.apache.hudi.source.split;
 
+import org.apache.hudi.common.model.FileSlice;
+import org.apache.hudi.common.model.HoodieBaseFile;
+import org.apache.hudi.common.model.HoodieLogFile;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.cdc.HoodieCDCFileSplit;
 import org.apache.hudi.common.table.cdc.HoodieCDCInferenceCase;
@@ -26,11 +29,16 @@ import org.apache.hudi.common.table.read.TableState;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.storage.StoragePath;
 
+import org.apache.flink.util.InstantiationUtil;
 import org.junit.jupiter.api.Test;
 
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.io.StreamCorruptedException;
+import java.io.UTFDataFormatException;
+import java.lang.reflect.Field;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -42,8 +50,11 @@ import static org.apache.hudi.util.StreamerUtil.EMPTY_PARTITION_PATH;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -270,6 +281,43 @@ public class TestHoodieSourceSplitSerializer {
 
     // Serializing the same object twice should produce identical results
     assertEquals(serialized1.length, serialized2.length);
+  }
+
+  @Test
+  public void testOutputBufferReuseAndCapacityLimit() throws Exception {
+    Field field = HoodieSourceSplitSerializer.class.getDeclaredField("OUTPUT_BUFFER");
+    field.setAccessible(true);
+    ThreadLocal<?> cache = (ThreadLocal<?>) field.get(null);
+    cache.remove();
+    try {
+      HoodieSourceSplit small = new HoodieSourceSplit(1, "base", Option.empty(), "/table", "p1",
+          "read_optimized", "001", "file-1", Option.empty());
+      Object buffer = cache.get();
+      byte[] first = serializer.serialize(small);
+      small.updatePosition(1, 42L);
+      byte[] second = serializer.serialize(small);
+      assertSame(buffer, cache.get());
+      assertEquals(0L, serializer.deserialize(1, first).getConsumed());
+      assertEquals(42L, serializer.deserialize(1, second).getConsumed());
+
+      // A partial write must not leak into the next split on the same thread.
+      small.setFileId("x".repeat(65536));
+      assertThrows(UTFDataFormatException.class, () -> serializer.serialize(small));
+      small.setFileId("file-1");
+      assertSame(buffer, cache.get());
+      assertArrayEquals(second, serializer.serialize(small));
+
+      // Flink doubles the backing array past 1 MiB even though the serialized split is smaller.
+      HoodieSourceSplit large = new HoodieSourceSplit(2, null, Option.of(Collections.nCopies(20, "x".repeat(40 * 1024))),
+          "/table", "p2", "payload_combine", "002", "file-2", Option.empty());
+      byte[] serialized = serializer.serialize(large);
+      assertTrue(serialized.length < 1024 * 1024);
+      assertNotSame(buffer, cache.get());
+      assertEquals(large, serializer.deserialize(1, serialized));
+      assertArrayEquals(second, serializer.serialize(small));
+    } finally {
+      cache.remove();
+    }
   }
 
   @Test
@@ -1261,6 +1309,92 @@ public class TestHoodieSourceSplitSerializer {
     assertEquals(HoodieCDCInferenceCase.LOG_FILE, cdcDeserialized.getChanges()[2].getCdcInferCase());
     assertEquals("20230104000000000", cdcDeserialized.getChanges()[3].getInstant());
     assertEquals(HoodieCDCInferenceCase.REPLACE_COMMIT, cdcDeserialized.getChanges()[3].getCdcInferCase());
+  }
+
+  @Test
+  public void testCdcChangesPreserveV1Format() throws IOException {
+    FileSlice before = new FileSlice("p1", "001", "file-1");
+    before.setBaseFile(new HoodieBaseFile("/table/p1/file-1_0-0-0_001.parquet"));
+    before.addLogFile(new HoodieLogFile("/table/p1/.file-1_002.log.1_0-0-0"));
+    FileSlice after = new FileSlice("p1", "003", "file-1");
+    after.setBaseFile(new HoodieBaseFile("/table/p1/file-1_0-0-0_003.parquet"));
+    HoodieCDCFileSplit update = new HoodieCDCFileSplit("003", HoodieCDCInferenceCase.AS_IS,
+        Arrays.asList("p1/.file-1_003.log.2_0-0-0.cdc", "p1/.file-1_003.log.1_0-0-0.cdc"),
+        Option.of(before), Option.of(after));
+    // Reusing an object must not produce a reference to an earlier change.
+    HoodieCDCFileSplit[] changes = {
+        new HoodieCDCFileSplit("001", HoodieCDCInferenceCase.BASE_FILE_INSERT, "p1/file-1_0-0-0_001.parquet"),
+        update, update,
+        new HoodieCDCFileSplit("004", HoodieCDCInferenceCase.BASE_FILE_DELETE,
+            Collections.emptyList(), Option.of(after), Option.empty())
+    };
+    HoodieCdcSourceSplit split = new HoodieCdcSourceSplit(
+        12, "/table", 64 * 1024 * 1024L, "file-1", "p1", changes, "payload_combine", "004");
+    split.updatePosition(2, 500L);
+
+    byte[] v1 = serializeV1CdcSplit(split);
+    byte[] serialized = serializer.serialize(split);
+    assertArrayEquals(v1, serialized);
+    HoodieCdcSourceSplit restored = assertInstanceOf(HoodieCdcSourceSplit.class, serializer.deserialize(1, serialized));
+    assertArrayEquals(v1, serialized, "Reading a split must not modify its checkpoint bytes");
+    assertEquals(split, restored);
+    assertEquals(split.getMaxCompactionMemoryInBytes(), restored.getMaxCompactionMemoryInBytes());
+    assertEquals(changes.length, restored.getChanges().length);
+    assertNotSame(restored.getChanges()[1], restored.getChanges()[2]);
+    for (int i = 0; i < changes.length; i++) {
+      HoodieCDCFileSplit actual = restored.getChanges()[i];
+      assertEquals(changes[i].getInstant(), actual.getInstant());
+      assertEquals(changes[i].getCdcInferCase(), actual.getCdcInferCase());
+      assertEquals(changes[i].getCdcFiles(), actual.getCdcFiles());
+      assertEquals(changes[i].getBeforeFileSlice(), actual.getBeforeFileSlice());
+      assertEquals(changes[i].getAfterFileSlice(), actual.getAfterFileSlice());
+    }
+    assertThrows(IOException.class, () -> serializer.deserialize(1, Arrays.copyOf(serialized, serialized.length - 1)));
+  }
+
+  @Test
+  public void testRejectInvalidSubsequentChange() throws IOException {
+    HoodieCDCFileSplit change = new HoodieCDCFileSplit("001", HoodieCDCInferenceCase.AS_IS, "change.log");
+    HoodieCdcSourceSplit split = new HoodieCdcSourceSplit(
+        1, "/table", 1024L, "file-1", "p1", new HoodieCDCFileSplit[] {change, change}, "payload_combine", "001");
+    byte[] v1 = serializeV1CdcSplit(split);
+    int length = InstantiationUtil.serializeObject(change).length;
+    int secondHeader = v1.length - length;
+
+    byte[] badHeader = v1.clone();
+    badHeader[secondHeader] ^= 1;
+    assertThrows(StreamCorruptedException.class, () -> serializer.deserialize(1, badHeader));
+
+    // The last byte is still present in the split, but lies outside the declared change length.
+    ByteBuffer.wrap(v1).putInt(secondHeader - Integer.BYTES, length - 1);
+    assertThrows(IOException.class, () -> serializer.deserialize(1, v1));
+  }
+
+  // V1 wrote a separate length-prefixed Java object stream for each change.
+  private static byte[] serializeV1CdcSplit(HoodieCdcSourceSplit split) throws IOException {
+    ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+    try (DataOutputStream out = new DataOutputStream(bytes)) {
+      out.writeInt(split.getSplitNum());
+      out.writeBoolean(false); // base path
+      out.writeBoolean(false); // log paths
+      out.writeUTF(split.getTablePath());
+      out.writeUTF(split.getPartitionPath());
+      out.writeUTF(split.getMergeType());
+      out.writeUTF(split.getLatestCommit());
+      out.writeUTF(split.getFileId());
+      out.writeLong(split.getConsumed());
+      out.writeInt(split.getFileOffset());
+      out.writeBoolean(false); // instant range
+      out.writeBoolean(true); // CDC
+      out.writeLong(split.getMaxCompactionMemoryInBytes());
+      out.writeInt(split.getChanges().length);
+      for (HoodieCDCFileSplit change : split.getChanges()) {
+        byte[] serialized = InstantiationUtil.serializeObject(change);
+        out.writeInt(serialized.length);
+        out.write(serialized);
+      }
+    }
+    return bytes.toByteArray();
   }
 
   @Test

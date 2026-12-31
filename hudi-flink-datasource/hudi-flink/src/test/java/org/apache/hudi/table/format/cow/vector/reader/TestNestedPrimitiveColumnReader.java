@@ -23,17 +23,20 @@ import org.apache.hudi.table.format.cow.vector.position.LevelDelegation;
 
 import org.apache.flink.table.data.DecimalData;
 import org.apache.flink.table.data.RowData;
+import org.apache.flink.table.data.TimestampData;
 import org.apache.flink.table.data.columnar.ColumnarRowData;
 import org.apache.flink.table.data.columnar.vector.ColumnVector;
 import org.apache.flink.table.data.columnar.vector.VectorizedColumnBatch;
 import org.apache.flink.table.data.columnar.vector.heap.AbstractHeapVector;
 import org.apache.flink.table.data.columnar.vector.writable.WritableColumnVector;
+import org.apache.flink.table.types.logical.BigIntType;
 import org.apache.flink.table.types.logical.DateType;
 import org.apache.flink.table.types.logical.DecimalType;
 import org.apache.flink.table.types.logical.IntType;
 import org.apache.flink.table.types.logical.LogicalType;
 import org.apache.flink.table.types.logical.SmallIntType;
 import org.apache.flink.table.types.logical.TimeType;
+import org.apache.flink.table.types.logical.TimestampType;
 import org.apache.flink.table.types.logical.TinyIntType;
 import org.apache.parquet.bytes.BytesInput;
 import org.apache.parquet.bytes.HeapByteBufferAllocator;
@@ -55,6 +58,8 @@ import org.junit.jupiter.params.provider.MethodSource;
 
 import java.io.IOException;
 import java.math.BigDecimal;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.Queue;
@@ -70,9 +75,10 @@ import static org.mockito.Mockito.when;
 /** Checks the leaf values and level streams consumed by the nested row reader. */
 class TestNestedPrimitiveColumnReader {
 
-  private static Stream<Arguments> int32Types() {
+  private static Stream<Arguments> directTypes() {
     return Stream.of(
         Arguments.of(new IntType(), -100_000, 90_000),
+        Arguments.of(new BigIntType(), Long.MIN_VALUE, Long.MAX_VALUE),
         Arguments.of(new DateType(), -365, 20_000),
         Arguments.of(new TimeType(3), 0, 86_399_999),
         Arguments.of(new TinyIntType(), -128, 127),
@@ -81,14 +87,14 @@ class TestNestedPrimitiveColumnReader {
   }
 
   @ParameterizedTest
-  @MethodSource("int32Types")
-  void readsNonRepeatedInt32AcrossBatches(LogicalType type, int low, int high) throws IOException {
+  @MethodSource("directTypes")
+  void readsNonRepeatedValuesAcrossBatches(LogicalType type, long low, long high) throws IOException {
     // Optional parent + optional leaf: 0 = absent parent, 1 = null leaf, 2 = present value.
-    DictionaryPage dictionary = new DictionaryPage(plainInts(low, high), 2, Encoding.PLAIN);
+    DictionaryPage dictionary = new DictionaryPage(plainValues(type, low, high), 2, Encoding.PLAIN);
     DataPage first = page(null, new int[] {2, 0, 2}, Encoding.RLE_DICTIONARY,
         dictionaryIds(1, 0));
-    DataPage second = page(null, new int[] {2, 1}, Encoding.PLAIN, plainInts(high - 1));
-    DataPage third = page(null, new int[] {2, 1, 2}, Encoding.PLAIN, plainInts(low + 1, high));
+    DataPage second = page(null, new int[] {2, 1}, Encoding.PLAIN, plainValues(type, high - 1));
+    DataPage third = page(null, new int[] {2, 1, 2}, Encoding.PLAIN, plainValues(type, low + 1, high));
     NestedPrimitiveColumnReader reader = reader(type, false, dictionary, first, second, third);
 
     // Carry the last dictionary value into the next batch, then look ahead into the first plain page.
@@ -97,6 +103,11 @@ class TestNestedPrimitiveColumnReader {
     // This batch spans two pages and leaves a null leaf as the next lookahead.
     assertBatch(reader, type, 3, new int[4], new int[] {2, 1, 2, 1}, high - 1, null, low + 1);
     assertBatch(reader, type, 2, new int[2], new int[] {1, 2}, null, high);
+
+    // With four rows per batch, the first batch switches from dictionary to plain at row four.
+    NestedPrimitiveColumnReader mixedReader = reader(type, false, dictionary, first, second, third);
+    assertBatch(mixedReader, type, 4, new int[5], new int[] {2, 0, 2, 2, 1}, high, null, low, high - 1);
+    assertBatch(mixedReader, type, 4, new int[4], new int[] {1, 2, 1, 2}, null, low + 1, null, high);
   }
 
   @ParameterizedTest
@@ -111,6 +122,18 @@ class TestNestedPrimitiveColumnReader {
 
     assertBatch(reader, type, 2, new int[3], new int[] {0, 1, 2}, null, null);
     assertBatch(reader, type, 1, new int[1], new int[] {2}, 47);
+  }
+
+  @Test
+  void readsFinalBigIntAfterAllNullBatch() throws IOException {
+    BigIntType type = new BigIntType();
+    DataPage first = page(null, new int[] {0, 1}, Encoding.PLAIN, BytesInput.empty());
+    DataPage second = page(null, new int[] {2}, Encoding.PLAIN, plainLongs(Long.MAX_VALUE));
+    NestedPrimitiveColumnReader reader = reader(type, false, null, first, second);
+
+    assertBatch(reader, type, 2, new int[3], new int[] {0, 1, 2}, null, null);
+    assertBatch(reader, type, 1, new int[1], new int[] {2}, Long.MAX_VALUE);
+    assertThrows(ParquetDecodingException.class, () -> reader.readAndNewVector(1, null));
   }
 
   @Test
@@ -142,11 +165,12 @@ class TestNestedPrimitiveColumnReader {
   }
 
   @ParameterizedTest
-  @MethodSource("int32Types")
-  void rejectsEarlyEofBeforeFillingInt32Batch(LogicalType type, int low, int high) throws IOException {
+  @MethodSource("directTypes")
+  void rejectsEarlyEofBeforeFillingBatch(LogicalType type, long low, long high) throws IOException {
     PageReader pages = mock(PageReader.class);
     when(pages.getTotalValueCount()).thenReturn(6L);
-    when(pages.readPage()).thenReturn(page(null, new int[] {2, 1, 2}, Encoding.PLAIN, plainInts(low, high)), (DataPage) null);
+    DataPage data = page(null, new int[] {2, 1, 2}, Encoding.PLAIN, plainValues(type, low, high));
+    when(pages.readPage()).thenReturn(data, (DataPage) null);
     NestedPrimitiveColumnReader reader = reader(type, false, pages);
 
     assertBatch(reader, type, 1, new int[2], new int[] {2, 1}, low);
@@ -176,33 +200,55 @@ class TestNestedPrimitiveColumnReader {
     assertBatch(reader, type, 4, new int[] {0, 1}, new int[] {2, 2}, 10, 37);
   }
 
-  @Test
-  void readsPlainV1PageWithNulls() throws IOException {
-    IntType type = new IntType();
+  @ParameterizedTest
+  @MethodSource("directTypes")
+  void readsPlainV1PageWithNulls(LogicalType type, long low, long high) throws IOException {
     BytesInput definitions = packedInts(2, 0, 2, 1, 2);
     // V1 stores a length-prefixed definition stream before the payload. With max RL 0 the
     // repetition stream occupies no bytes.
-    BytesInput bytes = BytesInput.concat(BytesInput.fromInt((int) definitions.size()), definitions, plainInts(15, 37));
+    BytesInput bytes = BytesInput.concat(
+        BytesInput.fromInt((int) definitions.size()), definitions, plainValues(type, low, high));
     DataPage data = new DataPageV1(bytes, 4, (int) bytes.size(), null, Encoding.RLE, Encoding.RLE, Encoding.PLAIN);
     NestedPrimitiveColumnReader reader = reader(type, false, null, data);
 
-    assertBatch(reader, type, 2, new int[3], new int[] {0, 2, 1}, null, 15);
-    assertBatch(reader, type, 2, new int[2], new int[] {1, 2}, null, 37);
+    assertBatch(reader, type, 2, new int[3], new int[] {0, 2, 1}, null, low);
+    assertBatch(reader, type, 2, new int[2], new int[] {1, 2}, null, high);
   }
 
-  @Test
-  void readsAllRepeatedValuesForEachRequestedRow() throws IOException {
-    IntType type = new IntType();
+  @ParameterizedTest
+  @MethodSource("directTypes")
+  void readsAllRepeatedValuesForEachRequestedRow(LogicalType type, long low, long high) throws IOException {
     DataPage data = page(new int[] {0, 1, 0, 0, 1}, new int[] {2, 2, 1, 2, 2},
-        Encoding.PLAIN, plainInts(10, 20, 30, 40));
+        Encoding.PLAIN, plainValues(type, low, high, low + 1, high - 1));
     NestedPrimitiveColumnReader reader = reader(type, true, null, data);
 
-    assertBatch(reader, type, 1, new int[] {0, 1, 0}, new int[] {2, 2, 1}, 10, 20);
-    assertBatch(reader, type, 2, new int[] {0, 0, 1}, new int[] {1, 2, 2}, null, 30, 40);
+    assertBatch(reader, type, 1, new int[] {0, 1, 0}, new int[] {2, 2, 1}, low, high);
+    assertBatch(reader, type, 2, new int[] {0, 0, 1}, new int[] {1, 2, 2}, null, low + 1, high - 1);
+  }
+
+  private static Stream<Arguments> annotatedInt64Types() {
+    return Stream.of(
+        Arguments.of(new DecimalType(18, 2), "DECIMAL(18,2)", DecimalData.fromUnscaledLong(12345L, 18, 2)),
+        Arguments.of(new TimestampType(3), "TIMESTAMP_MILLIS", TimestampData.fromEpochMillis(12345L)));
+  }
+
+  @ParameterizedTest
+  @MethodSource("annotatedInt64Types")
+  void preservesInt64LogicalConversions(LogicalType type, String annotation, Object expected) throws IOException {
+    ColumnDescriptor descriptor = MessageTypeParser.parseMessageType(
+        "message root { optional group parent { optional int64 value (" + annotation + "); } }").getColumns().get(0);
+    PageReader pages = mock(PageReader.class);
+    when(pages.readPage()).thenReturn(page(null, new int[] {2}, Encoding.PLAIN, plainLongs(12345L)), (DataPage) null);
+    NestedPrimitiveColumnReader reader =
+        new NestedPrimitiveColumnReader(descriptor, pages, true, descriptor.getPrimitiveType(), type);
+
+    ColumnVector vector = reader.readAndNewVector(1, null);
+    ColumnarRowData row = new ColumnarRowData(new VectorizedColumnBatch(new ColumnVector[] {vector}));
+    assertEquals(expected, RowData.createFieldGetter(type, 0).getFieldOrNull(row));
   }
 
   private static void assertBatch(NestedPrimitiveColumnReader reader, LogicalType type, int batchSize,
-                                  int[] repetitions, int[] definitions, Integer... expected) throws IOException {
+                                  int[] repetitions, int[] definitions, Number... expected) throws IOException {
     WritableColumnVector vector = reader.readAndNewVector(batchSize, null);
     ColumnVector storage = vector instanceof ParquetDecimalVector
         ? ((ParquetDecimalVector) vector).getVector() : vector;
@@ -215,10 +261,10 @@ class TestNestedPrimitiveColumnReader {
       if (expected[i] == null) {
         assertNull(value);
       } else if (type instanceof DecimalType) {
-        BigDecimal decimal = BigDecimal.valueOf(expected[i], ((DecimalType) type).getScale());
+        BigDecimal decimal = BigDecimal.valueOf(expected[i].longValue(), ((DecimalType) type).getScale());
         assertEquals(decimal, ((DecimalData) value).toBigDecimal());
       } else {
-        assertEquals(expected[i].intValue(), ((Number) value).intValue());
+        assertEquals(expected[i].longValue(), ((Number) value).longValue());
       }
     }
     LevelDelegation levels = reader.getLevelDelegation();
@@ -238,8 +284,9 @@ class TestNestedPrimitiveColumnReader {
 
   private static NestedPrimitiveColumnReader reader(LogicalType type, boolean repeated, PageReader pages) throws IOException {
     String leaf = repeated ? "repeated" : "optional";
+    String physicalType = type instanceof BigIntType ? "int64" : "int32";
     ColumnDescriptor descriptor = MessageTypeParser.parseMessageType(
-        "message root { optional group parent { " + leaf + " int32 value; } }").getColumns().get(0);
+        "message root { optional group parent { " + leaf + " " + physicalType + " value; } }").getColumns().get(0);
     return new NestedPrimitiveColumnReader(descriptor, pages, true, descriptor.getPrimitiveType(), type);
   }
 
@@ -252,8 +299,19 @@ class TestNestedPrimitiveColumnReader {
         packedInts(2, definitions), encoding, values, null);
   }
 
+  private static BytesInput plainValues(LogicalType type, long... values) {
+    return type instanceof BigIntType
+        ? plainLongs(values) : plainInts(Arrays.stream(values).mapToInt(Math::toIntExact).toArray());
+  }
+
   private static BytesInput plainInts(int... values) {
     return BytesInput.concat(Arrays.stream(values).mapToObj(BytesInput::fromInt).toArray(BytesInput[]::new));
+  }
+
+  private static BytesInput plainLongs(long... values) {
+    ByteBuffer buffer = ByteBuffer.allocate(values.length * Long.BYTES).order(ByteOrder.LITTLE_ENDIAN);
+    buffer.asLongBuffer().put(values);
+    return BytesInput.from(buffer.array());
   }
 
   private static BytesInput dictionaryIds(int... ids) throws IOException {

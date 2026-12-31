@@ -21,6 +21,7 @@ package org.apache.hudi.utilities.transform;
 
 import org.apache.hudi.common.config.TypedProperties;
 import org.apache.hudi.common.schema.HoodieSchema;
+import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.utilities.exception.HoodieTransformPlanException;
 
@@ -39,7 +40,9 @@ import java.util.List;
 
 import static org.apache.spark.sql.types.DataTypes.IntegerType;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class TestChainedTransformer {
   @Test
@@ -100,4 +103,86 @@ public class TestChainedTransformer {
       return schema.add(props.getString("column"), DataTypes.StringType);
     }
   }
+
+  @Test
+  public void closeRetiresEveryChildAndPreservesCleanupFailures() {
+    IllegalStateException first = new IllegalStateException("first cleanup");
+    IllegalStateException second = new IllegalStateException("second cleanup");
+    ClosingTransformer one = new ClosingTransformer(first);
+    ClosingTransformer two = new ClosingTransformer(second);
+    ChainedTransformer chain = new ChainedTransformer(Arrays.asList(one, two));
+    IllegalStateException failure = assertThrows(IllegalStateException.class, chain::close);
+    assertSame(first, failure);
+    assertTrue(one.closed);
+    assertTrue(two.closed);
+    assertEquals(1, failure.getSuppressed().length);
+    assertSame(second, failure.getSuppressed()[0]);
+  }
+
+  /** An outer chain would run the inner chain's transformer without the instant, by name or by instance. */
+  @Test
+  void rejectsAnInstantAwareChainInsideAChain() {
+    assertThrows(HoodieTransformPlanException.class, () -> new ChainedTransformer(Arrays.asList(new InstantAwareChain())));
+    assertThrows(HoodieTransformPlanException.class,
+        () -> new ChainedTransformer(Arrays.asList(InstantAwareChain.class.getName()), Option::empty));
+    ChainedTransformer stock = new ChainedTransformer(Arrays.asList(new SchemaTransformer()));
+    assertEquals(1, new ChainedTransformer(Arrays.asList(stock)).getTransformersNames().size());
+  }
+
+  /** Each hook gets properties of its own, with or without identifiers: what one changes, the next does not see. */
+  @Test
+  void hooksDoNotShareProperties() {
+    ChainedTransformer chain = new ChainedTransformer(Arrays.asList(new PropertyClearingTransformer(), new PropertyClearingTransformer()));
+    TypedProperties props = new TypedProperties();
+    props.setProperty("column", "kept");
+    chain.onPreCommit(props, "001", null);
+    chain.onCommit(props, "001");
+    assertEquals("kept", props.getString("column"));
+  }
+
+  public static class InstantAwareChain extends ChainedTransformer {
+    public InstantAwareChain() {
+      super(Arrays.asList(new PropertyClearingTransformer()));
+    }
+  }
+
+  /** Fails when its hook does not see {@code column}, then removes it. */
+  private static final class PropertyClearingTransformer extends SchemaTransformer implements InstantAwareTransformer {
+    @Override
+    public Dataset<Row> apply(JavaSparkContext jsc, SparkSession spark, Dataset<Row> dataset, TypedProperties props, String instantTime) {
+      return dataset;
+    }
+
+    @Override
+    public void onPreCommit(TypedProperties props, String instantTime, HoodieTableMetaClient metaClient) {
+      onCommit(props, instantTime);
+    }
+
+    @Override
+    public void onCommit(TypedProperties props, String instantTime) {
+      assertEquals("kept", props.getString("column"));
+      props.remove("column");
+    }
+  }
+
+  private static final class ClosingTransformer implements CloseableTransformer {
+    private final IllegalStateException failure;
+    private boolean closed;
+
+    private ClosingTransformer(IllegalStateException failure) {
+      this.failure = failure;
+    }
+
+    @Override
+    public Dataset<Row> apply(JavaSparkContext jsc, SparkSession sparkSession, Dataset<Row> rows, TypedProperties properties) {
+      return rows;
+    }
+
+    @Override
+    public void close() {
+      closed = true;
+      throw failure;
+    }
+  }
+
 }

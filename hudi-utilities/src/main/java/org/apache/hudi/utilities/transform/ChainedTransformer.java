@@ -21,6 +21,7 @@ package org.apache.hudi.utilities.transform;
 import org.apache.hudi.HoodieSchemaConversionUtils;
 import org.apache.hudi.common.config.TypedProperties;
 import org.apache.hudi.common.schema.HoodieSchema;
+import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.ReflectionUtils;
 import org.apache.hudi.common.util.collection.Pair;
@@ -46,9 +47,10 @@ import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 /**
- * A {@link Transformer} to chain other {@link Transformer}s and apply sequentially.
+ * A {@link Transformer} to chain other {@link Transformer}s and apply sequentially. Given the round's instant, it passes the
+ * instant to each {@link InstantAwareTransformer} among them and calls the others as without one.
  */
-public class ChainedTransformer implements Transformer {
+public class ChainedTransformer implements CloseableTransformer {
 
   // Delimiter used to separate class name and the property key suffix. The suffix comes first.
   private static final String ID_TRANSFORMER_CLASS_NAME_DELIMITER = ":";
@@ -56,11 +58,37 @@ public class ChainedTransformer implements Transformer {
   protected final List<TransformerInfo> transformers;
   private final Supplier<Option<HoodieSchema>> sourceSchemaSupplier;
 
+  /** Closes every {@link CloseableTransformer} of the chain; throws the first failure with later ones suppressed. */
+  @Override
+  public void close() {
+    Throwable failure = null;
+    for (TransformerInfo info : transformers) {
+      try {
+        if (info.getTransformer() instanceof CloseableTransformer) {
+          ((CloseableTransformer) info.getTransformer()).close();
+        }
+      } catch (RuntimeException | Error cleanup) {
+        if (failure == null) {
+          failure = cleanup;
+        } else if (failure != cleanup) {
+          failure.addSuppressed(cleanup);
+        }
+      }
+    }
+    if (failure instanceof Error) {
+      throw (Error) failure;
+    }
+    if (failure != null) {
+      throw (RuntimeException) failure;
+    }
+  }
+
   public ChainedTransformer(List<Transformer> transformersList) {
     this.transformers = new ArrayList<>(transformersList.size());
     for (Transformer transformer : transformersList) {
       this.transformers.add(new TransformerInfo(transformer));
     }
+    rejectNestedInstantAwareChain();
     this.sourceSchemaSupplier = Option::empty;
   }
 
@@ -87,6 +115,17 @@ public class ChainedTransformer implements Transformer {
         || transformers.stream().noneMatch(TransformerInfo::hasIdentifier))) {
       throw new HoodieTransformPlanException("Either all transformers should have identifier or none should");
     }
+    rejectNestedInstantAwareChain();
+  }
+
+  /** This chain passes the instant to its own members only, so a chain inside it would run without one. */
+  private void rejectNestedInstantAwareChain() {
+    for (TransformerInfo info : transformers) {
+      if (info.getTransformer() instanceof ChainedTransformer && ((ChainedTransformer) info.getTransformer()).isInstantAware()) {
+        throw new HoodieTransformPlanException("A chain with an instant-aware transformer cannot be inside another chain: "
+            + info.getTransformer().getClass().getName());
+      }
+    }
   }
 
   /** Parses {@code class} or {@code id:class} into the trimmed id, if any, and class name. */
@@ -102,18 +141,67 @@ public class ChainedTransformer implements Transformer {
     return Pair.of(parts.length == 2 ? Option.of(parts[0].trim()) : Option.empty(), className);
   }
 
+  /** Whether the chain has an {@link InstantAwareTransformer}, so the round's instant must start before it. */
+  public boolean isInstantAware() {
+    return transformers.stream().anyMatch(info -> info.getTransformer() instanceof InstantAwareTransformer);
+  }
+
+  /** Calls {@link InstantAwareTransformer#onPreCommit} of every such transformer of the chain, in order. */
+  public void onPreCommit(TypedProperties properties, String instantTime, HoodieTableMetaClient metaClient) {
+    for (TransformerInfo info : transformers) {
+      if (info.getTransformer() instanceof InstantAwareTransformer) {
+        ((InstantAwareTransformer) info.getTransformer()).onPreCommit(TypedProperties.copy(info.getProperties(properties, transformers)), instantTime, metaClient);
+      }
+    }
+  }
+
+  /** Calls {@link InstantAwareTransformer#onCommit} of every such transformer of the chain, in order. */
+  public void onCommit(TypedProperties properties, String instantTime) {
+    for (TransformerInfo info : transformers) {
+      if (info.getTransformer() instanceof InstantAwareTransformer) {
+        ((InstantAwareTransformer) info.getTransformer()).onCommit(TypedProperties.copy(info.getProperties(properties, transformers)), instantTime);
+      }
+    }
+  }
+
   public List<String> getTransformersNames() {
     return transformers.stream().map(t -> t.getTransformer().getClass().getName()).collect(Collectors.toList());
   }
 
   @Override
   public Dataset<Row> apply(JavaSparkContext jsc, SparkSession sparkSession, Dataset<Row> rowDataset, TypedProperties properties) {
+    return applyChain(jsc, sparkSession, rowDataset, properties, Option.empty(), () -> { });
+  }
+
+  /**
+   * Applies the transformers in order, for the round that writes to {@code instantTime}.
+   *
+   * @param toInflight moves the instant to INFLIGHT; run before each {@link InstantAwareTransformer}, so it must do nothing when
+   *                   run again
+   */
+  public Dataset<Row> apply(JavaSparkContext jsc, SparkSession sparkSession, Dataset<Row> rowDataset, TypedProperties properties,
+                            String instantTime, Runnable toInflight) {
+    return applyChain(jsc, sparkSession, rowDataset, properties, Option.of(instantTime), toInflight);
+  }
+
+  Dataset<Row> applyChain(JavaSparkContext jsc, SparkSession sparkSession, Dataset<Row> rowDataset, TypedProperties properties,
+                          Option<String> instantTime, Runnable toInflight) {
     Dataset<Row> dataset = rowDataset;
     for (TransformerInfo transformerInfo : transformers) {
-      Transformer transformer = transformerInfo.getTransformer();
-      dataset = transformer.apply(jsc, sparkSession, dataset, transformerInfo.getProperties(properties, transformers));
+      dataset = applyOne(transformerInfo, jsc, sparkSession, dataset, properties, instantTime, toInflight);
     }
     return dataset;
+  }
+
+  Dataset<Row> applyOne(TransformerInfo transformerInfo, JavaSparkContext jsc, SparkSession sparkSession, Dataset<Row> dataset,
+                        TypedProperties properties, Option<String> instantTime, Runnable toInflight) {
+    Transformer transformer = transformerInfo.getTransformer();
+    TypedProperties transformerProps = transformerInfo.getProperties(properties, transformers);
+    if (instantTime.isPresent() && transformer instanceof InstantAwareTransformer) {
+      toInflight.run();
+      return ((InstantAwareTransformer) transformer).apply(jsc, sparkSession, dataset, transformerProps, instantTime.get());
+    }
+    return transformer.apply(jsc, sparkSession, dataset, transformerProps);
   }
 
   private void validateIdentifier(String id, Set<String> identifiers, String configuredTransformer) {

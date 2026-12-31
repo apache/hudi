@@ -28,8 +28,8 @@ import java.util.List;
  * Creates a table whose base file was written BEFORE its columns were widened, while the table schema and the metastore
  * report the types they were widened TO -- the state every unrewritten base file is in after a Hudi type evolution
  * followed by a hive sync. {@link #avroSchema()} is what the write client puts in the file; a second, empty commit
- * records {@link #WIDENED_SCHEMA} as the latest table schema, which is what the metastore columns are derived from, as
- * a hive sync of it would.
+ * records {@link #WIDENED_SCHEMA} as the latest table schema, which is what the connector types the columns from and
+ * what the metastore columns are derived from, as a hive sync of it would.
  * <p>
  * No schema-evolution write path is exercised, because none is needed to reproduce apache/hudi#19457 and because
  * neither route can run here. A real evolution is produced either by a DataFrame append carrying a widened schema -
