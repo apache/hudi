@@ -105,6 +105,13 @@ public interface HoodieFileGroupRecordBuffer<T> {
   void setBaseFileIterator(ClosableIterator<T> baseFileIterator);
 
   /**
+   * Called for a record of the base file that is skipped before the merge, ahead of the next record the base file
+   * iterator returns, so that a buffer that counts the records keeps their positions.
+   */
+  default void onSkippedBaseRecord() {
+  }
+
+  /**
    * Check if next merged record exists.
    *
    * @return true if it has, otherwise false.

@@ -26,6 +26,7 @@ import org.apache.hudi.common.config.TypedProperties;
 import org.apache.hudi.common.model.AWSDmsAvroPayload;
 import org.apache.hudi.common.model.DefaultHoodieRecordPayload;
 import org.apache.hudi.common.model.EventTimeAvroPayload;
+import org.apache.hudi.common.model.HoodieFileFormat;
 import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.model.MetaFieldsMode;
 import org.apache.hudi.common.model.OverwriteNonDefaultsWithLatestAvroPayload;
@@ -55,6 +56,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.NullSource;
@@ -155,6 +157,91 @@ class TestHoodieTableConfig extends HoodieCommonTestHarness {
       config.setValue(HoodieTableConfig.TABLE_FORMAT, configuredName);
     }
     assertTrue(config.getTableFormat(TimelineLayoutVersion.CURR_LAYOUT_VERSION) instanceof NativeTableFormat);
+  }
+
+  @ParameterizedTest
+  @CsvSource(delimiter = '|', value = {
+      "9|MERGE_ON_READ|test-format|requires table version 10, the table has version 9",
+      "10|COPY_ON_WRITE|test-format|requires a merge-on-read table, the table is COPY_ON_WRITE",
+      "10|MERGE_ON_READ|test-format|requires a table format that supports deletion vectors, test-format does not",
+      "10|MERGE_ON_READ|native|requires a table format that supports deletion vectors, native does not"})
+  void testGetTableFormatRefusesDeletionVectorsItCannotHold(int tableVersion, HoodieTableType tableType, String tableFormat,
+                                                            String expectedMessage) {
+    HoodieTableConfig config = new HoodieTableConfig();
+    config.setValue(HoodieTableConfig.VERSION, String.valueOf(tableVersion));
+    config.setValue(HoodieTableConfig.TYPE, tableType.name());
+    config.setValue(HoodieTableConfig.TABLE_FORMAT, tableFormat);
+    assertTrue(config.getTableFormat(TimelineLayoutVersion.CURR_LAYOUT_VERSION) != null);
+
+    config.setValue(HoodieTableConfig.DELETION_VECTORS_ENABLE, "true");
+    HoodieException exception = assertThrows(HoodieException.class,
+        () -> config.getTableFormat(TimelineLayoutVersion.CURR_LAYOUT_VERSION));
+    assertEquals(HoodieTableConfig.DELETION_VECTORS_ENABLE.key() + " " + expectedMessage, exception.getMessage());
+  }
+
+  @Test
+  void testUpdateRefusesDeletionVectorsTheTableCannotHold() throws IOException {
+    Properties tableProps = new Properties();
+    tableProps.setProperty(HoodieTableConfig.TYPE.key(), HoodieTableType.COPY_ON_WRITE.name());
+    HoodieTableConfig.update(storage, metaPath, tableProps);
+    Properties enable = new Properties();
+    enable.setProperty(HoodieTableConfig.DELETION_VECTORS_ENABLE.key(), "true");
+    HoodieException exception = assertThrows(HoodieException.class, () -> HoodieTableConfig.update(storage, metaPath, enable));
+    assertTrue(exception.getMessage().contains("requires a merge-on-read table"), exception.getMessage());
+    // Nothing was written, so the table still loads
+    HoodieTableConfig config = new HoodieTableConfig(storage, metaPath);
+    assertFalse(config.isDeletionVectorsEnabled());
+    assertFalse(storage.exists(backupCfgPath));
+  }
+
+  /**
+   * The property cannot be turned off, by update or delete, once a table has it on.
+   */
+  @Test
+  void testDeletionVectorsCannotBeTurnedOff() throws IOException {
+    Properties tableProps = new Properties();
+    tableProps.setProperty(HoodieTableConfig.NAME.key(), "test-table");
+    tableProps.setProperty(HoodieTableConfig.DELETION_VECTORS_ENABLE.key(), "true");
+    initializeNewTableConfig(tableProps);
+    Properties disable = new Properties();
+    disable.setProperty(HoodieTableConfig.DELETION_VECTORS_ENABLE.key(), "false");
+    HoodieException updated = assertThrows(HoodieException.class, () -> HoodieTableConfig.update(storage, metaPath, disable));
+    assertEquals("Cannot turn off " + HoodieTableConfig.DELETION_VECTORS_ENABLE.key() + " once it is on", updated.getMessage());
+    HoodieException deleted = assertThrows(HoodieException.class,
+        () -> HoodieTableConfig.delete(storage, metaPath, Collections.singleton(HoodieTableConfig.DELETION_VECTORS_ENABLE.key())));
+    assertEquals(updated.getMessage(), deleted.getMessage());
+    assertTrue(new HoodieTableConfig(storage, metaPath).isDeletionVectorsEnabled());
+    assertFalse(storage.exists(backupCfgPath));
+  }
+
+  @Test
+  void testDeletionVectorsRefuseBaseFilesOtherThanParquet() {
+    HoodieTableConfig config = new HoodieTableConfig();
+    config.setValue(HoodieTableConfig.VERSION, "10");
+    config.setValue(HoodieTableConfig.TYPE, HoodieTableType.MERGE_ON_READ.name());
+    config.setValue(HoodieTableConfig.BASE_FILE_FORMAT, HoodieFileFormat.ORC.name());
+    config.setValue(HoodieTableConfig.DELETION_VECTORS_ENABLE, "true");
+    HoodieException exception = assertThrows(HoodieException.class,
+        () -> config.getTableFormat(TimelineLayoutVersion.CURR_LAYOUT_VERSION));
+    assertEquals(HoodieTableConfig.DELETION_VECTORS_ENABLE.key() + " requires Parquet base files, the table has ORC", exception.getMessage());
+  }
+
+  @Test
+  void testDeletionVectorsRefuseTheLsmStorageLayout() {
+    HoodieTableConfig config = new HoodieTableConfig();
+    config.setValue(HoodieTableConfig.VERSION, "10");
+    config.setValue(HoodieTableConfig.TYPE, HoodieTableType.MERGE_ON_READ.name());
+    config.setValue(HoodieTableConfig.TABLE_STORAGE_LAYOUT, HoodieTableConfig.TableStorageLayout.LSM_TREE.configValue());
+    config.setValue(HoodieTableConfig.DELETION_VECTORS_ENABLE, "true");
+    HoodieException exception = assertThrows(HoodieException.class,
+        () -> config.getTableFormat(TimelineLayoutVersion.CURR_LAYOUT_VERSION));
+    assertEquals(HoodieTableConfig.DELETION_VECTORS_ENABLE.key() + " requires the default storage layout, the table has lsm_tree",
+        exception.getMessage());
+  }
+
+  @Test
+  void testDeletionVectorsPropertyIsKeptOnOlderTableVersions() {
+    assertTrue(HoodieTableConfig.validateConfigVersion(HoodieTableConfig.DELETION_VECTORS_ENABLE, HoodieTableVersion.SIX));
   }
 
   @Test
@@ -639,7 +726,7 @@ class TestHoodieTableConfig extends HoodieCommonTestHarness {
   @Test
   void testDefinedTableConfigs() {
     List<ConfigProperty<?>> configProperties = HoodieTableConfig.definedTableConfigs();
-    assertEquals(48, configProperties.size());
+    assertEquals(49, configProperties.size());
     configProperties.forEach(c -> {
       assertNotNull(c);
       assertFalse(c.doc().isEmpty());

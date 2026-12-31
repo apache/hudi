@@ -21,6 +21,7 @@ package org.apache.hudi.sink.compact;
 import org.apache.hudi.async.HoodieAsyncTableService;
 import org.apache.hudi.avro.model.HoodieCompactionPlan;
 import org.apache.hudi.client.HoodieFlinkWriteClient;
+import org.apache.hudi.common.engine.EngineType;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
@@ -35,6 +36,7 @@ import org.apache.hudi.configuration.FlinkOptions;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.sink.compact.strategy.CompactionPlanStrategies;
 import org.apache.hudi.table.HoodieFlinkTable;
+import org.apache.hudi.table.action.TableServiceDeletionVectors;
 import org.apache.hudi.util.CompactionUtil;
 import org.apache.hudi.util.FlinkWriteClients;
 import org.apache.hudi.util.StreamerUtil;
@@ -204,6 +206,8 @@ public class HoodieFlinkCompactor {
 
       // create metaClient
       this.metaClient = StreamerUtil.createMetaClient(conf);
+      // a plan of another engine would become inflight before the job fails to read the base files
+      TableServiceDeletionVectors.checkSchedulable(metaClient, EngineType.FLINK, "Compaction");
 
       // get the table name
       conf.set(FlinkOptions.TABLE_NAME, metaClient.getTableConfig().getTableName());

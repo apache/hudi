@@ -16,3 +16,4 @@
 # limitations under the License.
 ##########################################################################
 org.apache.hudi.tableformat.TestTableFormat
+org.apache.hudi.tableformat.DeletionVectorTestTableFormat

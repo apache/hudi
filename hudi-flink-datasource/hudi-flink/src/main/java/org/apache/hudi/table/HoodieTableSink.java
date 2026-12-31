@@ -79,6 +79,7 @@ public class HoodieTableSink implements
   @Override
   public SinkRuntimeProvider getSinkRuntimeProvider(Context context) {
     return (DataStreamSinkProviderAdapter) dataStream -> {
+      StreamerUtil.checkWriteSupported(conf);
 
       // setup configuration
       long ckpTimeout = dataStream.getExecutionEnvironment()

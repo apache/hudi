@@ -62,6 +62,7 @@ class TestPipelinesV2 {
   @BeforeEach
   void setUp() {
     conf = new Configuration();
+    conf.set(FlinkOptions.PATH, "sink-v2");
     StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
     env.setParallelism(7);
     input = env.fromCollection(

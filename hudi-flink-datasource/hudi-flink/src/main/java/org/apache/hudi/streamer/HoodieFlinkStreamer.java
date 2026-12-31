@@ -71,6 +71,7 @@ public class HoodieFlinkStreamer {
     kafkaProps.putAll(StreamerUtil.appendKafkaProps(cfg));
 
     Configuration conf = FlinkStreamerConfig.toFlinkConfig(cfg);
+    StreamerUtil.checkWriteSupported(conf);
     // Read from kafka source
     RowType rowType =
         (RowType) HoodieSchemaConverter.convertToDataType(StreamerUtil.getSourceSchema(conf))

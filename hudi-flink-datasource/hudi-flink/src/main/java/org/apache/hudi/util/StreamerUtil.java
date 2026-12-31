@@ -64,6 +64,7 @@ import org.apache.hudi.configuration.HadoopConfigurations;
 import org.apache.hudi.configuration.OptionsResolver;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieIOException;
+import org.apache.hudi.exception.HoodieNotSupportedException;
 import org.apache.hudi.exception.HoodieValidationException;
 import org.apache.hudi.hadoop.fs.HadoopFSUtils;
 import org.apache.hudi.keygen.ComplexAvroKeyGenerator;
@@ -300,6 +301,36 @@ public class StreamerUtil {
       hoodieConfig.setValue(HoodieStorageConfig.LANCE_READ_METADATA_ALLOCATOR_SIZE_BYTES, metadataAllocatorSize);
     }
     return hoodieConfig;
+  }
+
+  /**
+   * Refuses to write to a table that keeps its deletes in deletion vectors, see {@link #checkWriteSupported(HoodieTableConfig, String)}.
+   * Called while the job graph is built: a job that fails when its write coordinator starts can bring down the job
+   * manager with the other jobs of the cluster. A client without access to the storage of the table leaves the check to
+   * the coordinator.
+   */
+  public static void checkWriteSupported(Configuration conf) {
+    String basePath = conf.get(FlinkOptions.PATH);
+    Option<HoodieTableConfig> tableConfig;
+    try {
+      tableConfig = getTableConfig(basePath, HadoopConfigurations.getHadoopConf(conf));
+    } catch (HoodieException e) {
+      log.warn("Failed to read the config of table {}, the write coordinator checks whether the table supports the write", basePath, e);
+      return;
+    }
+    tableConfig.ifPresent(config -> checkWriteSupported(config, basePath));
+  }
+
+  /**
+   * Refuses to write to a table that keeps its deletes in deletion vectors, as Flink writes deletes to log files.
+   *
+   * @throws HoodieNotSupportedException if the table has {@link HoodieTableConfig#DELETION_VECTORS_ENABLE} enabled
+   */
+  public static void checkWriteSupported(HoodieTableConfig tableConfig, String basePath) {
+    if (tableConfig.isDeletionVectorsEnabled()) {
+      throw new HoodieNotSupportedException("Flink does not support writing to table " + basePath + ", which has "
+          + HoodieTableConfig.DELETION_VECTORS_ENABLE.key() + " enabled");
+    }
   }
 
   public static void initTableFromClientIfNecessary(Configuration conf) {

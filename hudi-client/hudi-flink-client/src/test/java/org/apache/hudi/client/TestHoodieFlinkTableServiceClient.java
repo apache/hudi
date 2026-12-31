@@ -207,6 +207,7 @@ public class TestHoodieFlinkTableServiceClient extends HoodieFlinkClientTestHarn
         .withMetadataConfig(HoodieMetadataConfig.newBuilder().enable(false).build())
         .build();
     HoodieTable table = mock(HoodieTable.class);
+    when(table.getMetaClient()).thenReturn(metaClient);
     when(table.getInstantGenerator()).thenReturn(metaClient.getInstantGenerator());
     HoodieCommitMetadata metadata = new HoodieCommitMetadata();
     TestableHoodieFlinkTableServiceClient client =
@@ -240,6 +241,7 @@ public class TestHoodieFlinkTableServiceClient extends HoodieFlinkClientTestHarn
         .build();
     HoodieFlinkTable table = mock(HoodieFlinkTable.class);
     HoodieActiveTimeline activeTimeline = mock(HoodieActiveTimeline.class);
+    when(table.getMetaClient()).thenReturn(metaClient);
     when(table.getActiveTimeline()).thenReturn(activeTimeline);
     when(table.getInstantGenerator()).thenReturn(metaClient.getInstantGenerator());
     HoodieInstant clusteringInstant = mock(HoodieInstant.class);

@@ -21,6 +21,7 @@ package org.apache.hudi.metadata;
 import org.apache.hudi.common.data.HoodieListData;
 import org.apache.hudi.common.engine.HoodieLocalEngineContext;
 import org.apache.hudi.common.model.HoodiePartitionMetadata;
+import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.testutils.HoodieCommonTestHarness;
 import org.apache.hudi.common.testutils.HoodieTestTable;
 import org.apache.hudi.common.util.HoodieStorageUtils;
@@ -30,6 +31,7 @@ import org.apache.hudi.exception.HoodieMetadataException;
 import org.apache.hudi.hadoop.fs.HadoopFSUtils;
 import org.apache.hudi.hadoop.fs.RecordingLocalFileSystem;
 import org.apache.hudi.hadoop.fs.RecordingLocalFileSystem.Call;
+import org.apache.hudi.metadata.model.DirectoryInfo;
 import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StorageConfiguration;
 import org.apache.hudi.storage.StoragePath;
@@ -242,8 +244,8 @@ public class TestFileSystemBackedTableMetadata extends HoodieCommonTestHarness {
   }
 
   /**
-   * The meta folder is never a partition, so listing must neither probe it for partition metadata
-   * nor list it as a partition, even when it holds a stray partition metafile.
+   * The meta folder and the folder of the deletion vector files are never partitions, so listing must neither probe the meta folder for partition metadata
+   * nor list either as a partition, even when they hold a stray partition metafile.
    */
   @Test
   void testMetaFolderIsNotProbedForPartitionMetadata() throws Exception {
@@ -256,6 +258,11 @@ public class TestFileSystemBackedTableMetadata extends HoodieCommonTestHarness {
         new StoragePath(metaClient.getMetaPath(), HoodiePartitionMetadata.HOODIE_PARTITION_METAFILE_PREFIX))) {
       out.write("stray".getBytes());
     }
+    StoragePath deletionVectors = new StoragePath(basePath, HoodieTableMetaClient.DELETION_VECTORS_FOLDER_NAME);
+    metaClient.getStorage().create(new StoragePath(deletionVectors, HoodiePartitionMetadata.HOODIE_PARTITION_METAFILE_PREFIX)).close();
+    // The listing that initializes the metadata table skips both folders too
+    assertEquals(ONE_LEVEL_PARTITIONS, new DirectoryInfo("", metaClient.getStorage().listDirectEntries(new StoragePath(basePath)), "100",
+        Collections.emptySet(), true).getSubDirectories().stream().map(StoragePath::getName).sorted().collect(Collectors.toList()));
 
     StorageConfiguration<Configuration> conf = HadoopFSUtils.getStorageConfWithCopy(
         metaClient.getStorageConf().unwrapAs(Configuration.class));

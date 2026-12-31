@@ -19,6 +19,7 @@ import org.apache.hudi.common.model.HoodieIndexDefinition;
 import org.apache.hudi.common.model.HoodieIndexMetadata;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.model.HoodieRecordMerger;
+import org.apache.hudi.common.model.HoodieWriteStat;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
@@ -62,6 +63,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.mockStatic;
@@ -200,6 +202,13 @@ class TestExpressionIndexer {
     when(indexDefinition.getIndexType()).thenReturn(PARTITION_NAME_BLOOM_FILTERS);
     when(generator.generateExpressionIndexRecords(any(), any(), any(), anyInt(), any(), any(), any(), any(), any())).thenReturn(records);
 
+    // Added no file, so it has no path
+    HoodieWriteStat noFileAdded = new HoodieWriteStat();
+    noFileAdded.setPartitionPath("p1");
+    noFileAdded.setFileId("f1");
+    HoodieCommitMetadata commitMetadata = new HoodieCommitMetadata();
+    commitMetadata.addWriteStat("p1", noFileAdded);
+
     List<IndexPartitionAndRecords> result;
     try (MockedStatic<HoodieTableMetadataUtil> mockedUtil = mockStatic(HoodieTableMetadataUtil.class);
          MockedConstruction<TableSchemaResolver> mockedResolver =
@@ -213,12 +222,14 @@ class TestExpressionIndexer {
           "007",
           mock(HoodieBackedTableMetadata.class),
           Lazy.lazily(() -> null),
-          new HoodieCommitMetadata()));
+          commitMetadata));
     }
 
     assertEquals(1, result.size());
     assertEquals("expr_index_idx", result.get(0).indexPartitionName());
     assertSame(records, result.get(0).indexRecords());
+    // Spark needs at least one partition, also for no files
+    verify(generator).generateExpressionIndexRecords(eq(Collections.emptyList()), any(), any(), eq(1), any(), any(), any(), any(), any());
   }
 
   @Test

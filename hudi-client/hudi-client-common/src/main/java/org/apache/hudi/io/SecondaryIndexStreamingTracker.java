@@ -89,6 +89,19 @@ public class SecondaryIndexStreamingTracker {
   static void trackSecondaryIndexStats(String partitionPath, String fileId, Option<FileSlice> fileSliceOpt, List<String> newLogFiles, WriteStatus status,
                                        HoodieTable hoodieTable, List<HoodieIndexDefinition> secondaryIndexDefns,
                                        HoodieWriteConfig config, String instantTime, HoodieSchema writeSchemaWithMetaFields) {
+    // a copy, the previous file slice is read again without the new log files for the next index
+    FileSlice latestIncludingInflight = fileSliceOpt.map(FileSlice::new).orElseGet(() -> new FileSlice(new HoodieFileGroupId(partitionPath, fileId), instantTime));
+    // Add all the new log files to the file slice
+    newLogFiles.forEach(logFile -> latestIncludingInflight.addLogFile(new HoodieLogFile(new StoragePath(config.getBasePath(), logFile))));
+    trackSecondaryIndexStats(fileSliceOpt, latestIncludingInflight, status, hoodieTable, secondaryIndexDefns, config, instantTime, writeSchemaWithMetaFields);
+  }
+
+  /**
+   * Generates secondary index stats by comparing the file slice before the write, if any, with the one after it.
+   */
+  static void trackSecondaryIndexStats(Option<FileSlice> fileSliceOpt, FileSlice latestIncludingInflight, WriteStatus status,
+                                       HoodieTable hoodieTable, List<HoodieIndexDefinition> secondaryIndexDefns,
+                                       HoodieWriteConfig config, String instantTime, HoodieSchema writeSchemaWithMetaFields) {
     // TODO: @see <a href="https://issues.apache.org/jira/browse/HUDI-9533">HUDI-9533</a> Optimise the computation for multiple secondary indexes
     HoodieReaderContext readerContext = hoodieTable.getContext().getReaderContextFactory(hoodieTable.getMetaClient()).getContext();
 
@@ -107,10 +120,6 @@ public class SecondaryIndexStreamingTracker {
       }).orElse(Collections.emptyMap());
 
       // fetch primary key -> secondary index for latest file slice including inflight.
-      // a copy, the previous file slice is read again without the new log files for the next index
-      FileSlice latestIncludingInflight = fileSliceOpt.map(FileSlice::new).orElse(new FileSlice(new HoodieFileGroupId(partitionPath, fileId), instantTime));
-      // Add all the new log files to the file slice
-      newLogFiles.stream().forEach(logFile -> latestIncludingInflight.addLogFile(new HoodieLogFile(new StoragePath(config.getBasePath(), logFile))));
       Map<String, String> recordKeyToSecondaryKeyForCurrentFileSlice;
       try {
         recordKeyToSecondaryKeyForCurrentFileSlice = SecondaryIndexRecordGenerationUtils.getRecordKeyToSecondaryKey(hoodieTable.getMetaClient(), readerContext,

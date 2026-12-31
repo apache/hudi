@@ -113,6 +113,10 @@ public abstract class HoodieReaderContext<T> {
   @Setter
   // should we do position based merging for mor
   private Boolean shouldMergeUseRecordPosition = null;
+  // Whether the base file read skips the rows a deletion vector deletes, by their Parquet row index
+  @Getter
+  @Setter
+  private boolean filtersDeletedRowsByRowIndex = false;
   protected Option<InstantRange> instantRangeOpt;
   @Getter
   private RecordMergeMode mergeMode;
@@ -304,6 +308,15 @@ public abstract class HoodieReaderContext<T> {
     this.recordMerger = getRecordMerger(recordMergeMode, mergeStrategyId,
         properties.getString(RECORD_MERGE_IMPL_CLASSES_WRITE_CONFIG_KEY,
             properties.getString(RECORD_MERGE_IMPL_CLASSES_DEPRECATED_WRITE_CONFIG_KEY, "")));
+  }
+
+  /**
+   * Returns whether {@link #getFileRecordIterator} returns every row of a Parquet base file read from its start, in the
+   * order of the file, so that the ordinal of a row is its position. False for a reader that can skip rows, as by
+   * pushing a filter down to the file.
+   */
+  public boolean returnsAllRowsInFileOrder() {
+    return false;
   }
 
   /**
