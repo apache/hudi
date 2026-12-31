@@ -116,6 +116,7 @@ public class ZeroCopyBootstrapPartitionRegistrar {
     HoodieTableMetaClient metaClient = HoodieTableMetaClient.builder()
         .setConf(writeClient.getEngineContext().getStorageConf().newInstance()).setBasePath(writeClient.getConfig().getBasePath()).build();
     String resolvedSourceBasePath = resolveSourceBasePath(metaClient, sourceBasePath);
+    validateSourceOutsideTable(metaClient, resolvedSourceBasePath);
     validateTable(metaClient);
     validatePartitioning(writeClient.getConfig(), metaClient);
     validateWriteConfig(writeClient.getConfig(), metaClient);
@@ -294,6 +295,41 @@ public class ZeroCopyBootstrapPartitionRegistrar {
       throw new HoodieNotSupportedException("Zero copy bootstrap supports only tables with " + HoodieFileFormat.PARQUET + " base files");
     }
     validateNoSchemaOnReadEvolution(metaClient);
+  }
+
+  /**
+   * Source files are never deleted, but operations such as truncating the table delete its whole base path.
+   */
+  private static void validateSourceOutsideTable(HoodieTableMetaClient metaClient, String sourceBasePath) {
+    if (overlaps(metaClient.getBasePath(), new StoragePath(sourceBasePath))) {
+      throw new HoodieException("The source base path " + sourceBasePath + " overlaps the table base path " + metaClient.getBasePath()
+          + "; partitions can only be registered from outside the table");
+    }
+  }
+
+  /**
+   * Whether one path is the other or is under it. A path without a scheme or authority may be on any file system.
+   */
+  @VisibleForTesting
+  static boolean overlaps(StoragePath first, StoragePath second) {
+    String firstScheme = normalizedScheme(first);
+    String secondScheme = normalizedScheme(second);
+    if (firstScheme != null && secondScheme != null) {
+      String firstAuthority = first.toUri().getAuthority();
+      String secondAuthority = second.toUri().getAuthority();
+      if (!firstScheme.equals(secondScheme)
+          || (firstAuthority != null && secondAuthority != null && !firstAuthority.equals(secondAuthority))) {
+        return false;
+      }
+    }
+    String firstPath = StringUtils.stripEnd(first.toUri().getPath(), StoragePath.SEPARATOR) + StoragePath.SEPARATOR;
+    String secondPath = StringUtils.stripEnd(second.toUri().getPath(), StoragePath.SEPARATOR) + StoragePath.SEPARATOR;
+    return firstPath.startsWith(secondPath) || secondPath.startsWith(firstPath);
+  }
+
+  private static String normalizedScheme(StoragePath path) {
+    String scheme = path.toUri().getScheme();
+    return "s3a".equalsIgnoreCase(scheme) || "s3n".equalsIgnoreCase(scheme) ? "s3" : scheme;
   }
 
   /**

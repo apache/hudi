@@ -256,6 +256,29 @@ public class TestZeroCopyBootstrapRead extends HoodieClientTestBase {
   }
 
   /**
+   * Truncating a table deletes its base path, and with it a source under it.
+   */
+  @Test
+  public void testSourceOverlappingTheTableIsRejected() throws Exception {
+    String tablePath = tablePath();
+    createTable(tablePath);
+
+    for (String sourcePath : Arrays.asList(tablePath, tablePath + "/source", "file:" + tablePath + "/source", basePath)) {
+      writeHivePartition(sourcePath, REGISTERED_PARTITION, 101);
+      Exception e = assertThrows(Exception.class, () -> register(tablePath, AVRO_SCHEMA, true, false, sourcePath, REGISTERED_PARTITION));
+      assertTrue(rootCauseMessage(e).contains("overlaps the table base path"), sourcePath + ": " + rootCauseMessage(e));
+      assertFalse(reloadMetaClient(tablePath).getTableConfig().isRegisterOnlyBootstrapEnabled());
+      assertFalse(reloadMetaClient(tablePath).getTableConfig().getBootstrapBasePath().isPresent());
+      assertTrue(storage.deleteDirectory(new StoragePath(sourcePath, REGISTERED_PARTITION)));
+    }
+
+    String siblingPath = tablePath + "_source";
+    writeHivePartition(siblingPath, REGISTERED_PARTITION, 101);
+    register(tablePath, AVRO_SCHEMA, true, false, siblingPath, REGISTERED_PARTITION);
+    assertIds(readTable(tablePath, true), 101);
+  }
+
+  /**
    * Only string partition columns whose values are the path values as is can be registered.
    */
   @ParameterizedTest
