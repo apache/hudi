@@ -27,11 +27,14 @@ import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.model.HoodieRecordLocation;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.collection.Pair;
+import org.apache.hudi.exception.HoodieClusteringUpdateException;
 import org.apache.hudi.index.bucket.ConsistentBucketIdentifier;
 import org.apache.hudi.keygen.KeyGenUtils;
 import org.apache.hudi.table.HoodieTable;
 import org.apache.hudi.table.action.cluster.strategy.UpdateStrategy;
 import org.apache.hudi.table.action.cluster.util.ConsistentHashingUpdateStrategyUtils;
+
+import lombok.extern.slf4j.Slf4j;
 
 import java.util.Collections;
 import java.util.HashSet;
@@ -43,10 +46,12 @@ import static org.apache.hudi.common.util.ValidationUtils.checkState;
 import static org.apache.hudi.index.HoodieIndexUtils.tagAsNewRecordIfNeeded;
 
 /**
- * Update strategy for (consistent hashing) bucket index
- * If updates to file groups that are under clustering are identified, then generate
- * two same records for each update, routing to both old and new file groups
+ * Update strategy for (consistent hashing) bucket index.
+ * Rejects operations that replace file groups in pending clustering, and for record updates
+ * targeting file groups under clustering generates duplicate records routed to both old and new
+ * file groups.
  */
+@Slf4j
 public class SparkConsistentBucketDuplicateUpdateStrategy<T> extends UpdateStrategy<T, HoodieData<HoodieRecord<T>>> {
 
   public SparkConsistentBucketDuplicateUpdateStrategy(HoodieEngineContext engineContext, HoodieTable table,
@@ -57,10 +62,18 @@ public class SparkConsistentBucketDuplicateUpdateStrategy<T> extends UpdateStrat
 
   @Override
   public Pair<HoodieData<HoodieRecord<T>>, Set<HoodieFileGroupId>> handleUpdate(HoodieData<HoodieRecord<T>> taggedRecordsRDD) {
-    // TODO: also consider fileGroupsToBeReplaced so INSERT_OVERWRITE overlapping with pending
-    // clustering is handled here for the consistent-bucket duplicate-update strategy.
     if (fileGroupsInPendingClustering.isEmpty()) {
       return Pair.of(taggedRecordsRDD, Collections.emptySet());
+    }
+
+    for (HoodieFileGroupId fileGroupToBeReplaced : fileGroupsToBeReplaced) {
+      if (fileGroupsInPendingClustering.contains(fileGroupToBeReplaced)) {
+        String msg = String.format("Not allowed to replace the clustering file group %s. "
+                + "For pending clustering operations, replacing file groups is not supported.",
+            fileGroupToBeReplaced);
+        log.error(msg);
+        throw new HoodieClusteringUpdateException(msg);
+      }
     }
 
     HoodieData<HoodieRecord<T>> filteredRecordsRDD = taggedRecordsRDD.filter(r -> {

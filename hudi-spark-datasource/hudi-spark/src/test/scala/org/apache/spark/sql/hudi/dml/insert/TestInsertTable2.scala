@@ -23,7 +23,7 @@ import org.apache.hudi.DataSourceWriteOptions.{COW_TABLE_TYPE_OPT_VAL, ENABLE_RO
 import org.apache.hudi.DataSourceWriteOptions
 import org.apache.hudi.HoodieSparkUtils
 import org.apache.hudi.client.WriteClientTestUtils
-import org.apache.hudi.client.clustering.update.strategy.SparkAllowUpdateStrategy
+import org.apache.hudi.client.clustering.update.strategy.{SparkAllowUpdateStrategy, SparkConsistentBucketDuplicateUpdateStrategy}
 import org.apache.hudi.common.model.WriteOperationType
 import org.apache.hudi.common.table.HoodieTableConfig
 import org.apache.hudi.common.table.TableSchemaResolver
@@ -847,6 +847,69 @@ class TestInsertTable2 extends HoodieSparkSqlTestBase {
           )
           assertResult(1)(createMetaClient(spark, tablePath).getActiveTimeline.filterPendingClusteringTimeline().countInstants())
         }
+      }
+    }
+  }
+
+  test("Test consistent hashing insert overwrite against pending clustering with duplicate update strategy") {
+    withTempDir { tmp =>
+      withTable(generateTableName) { tableName =>
+        val tablePath = s"${tmp.getCanonicalPath}/$tableName"
+        spark.sql(
+          s"""
+             |create table $tableName (
+             |  id int,
+             |  v string,
+             |  p string
+             |) using hudi
+             | partitioned by (p)
+             | location '$tablePath'
+             | tblproperties (
+             |  type = 'mor',
+             |  primaryKey = 'id',
+             |  'hoodie.index.type' = 'BUCKET',
+             |  'hoodie.index.bucket.engine' = 'CONSISTENT_HASHING',
+             |  'hoodie.bucket.index.num.buckets' = '4',
+             |  '${HoodieClusteringConfig.UPDATES_STRATEGY.key}' = '${classOf[SparkConsistentBucketDuplicateUpdateStrategy[_]].getName}'
+             | )
+       """.stripMargin)
+
+        spark.sql(s"insert into $tableName values (1, 'old-a', 'p1'), (2, 'old-b', 'p1')")
+        spark.sql(s"call run_clustering(table => '$tableName', op => 'schedule', selected_partitions => 'p=p1')")
+        val metaClient = createMetaClient(spark, tablePath)
+        assertResult(1)(metaClient.getActiveTimeline.filterPendingClusteringTimeline().countInstants())
+
+        val overwriteP1 = s"insert overwrite table $tableName partition (p = 'p1') values (3, 'new')"
+        checkExceptionContain(overwriteP1)("Not allowed to replace the clustering file group")
+        checkAnswer(s"select id, v, p from $tableName order by id")(
+          Seq(1, "old-a", "p1"),
+          Seq(2, "old-b", "p1")
+        )
+        assertResult(1)(metaClient.reloadActiveTimeline().filterPendingClusteringTimeline().countInstants())
+
+        withSQLConf(SPARK_SQL_INSERT_INTO_OPERATION.key -> WriteOperationType.BULK_INSERT.value(),
+          ENABLE_ROW_WRITER.key -> "true") {
+          checkExceptionContain(overwriteP1)("Not allowed to replace the clustering file group")
+        }
+        checkAnswer(s"select id, v, p from $tableName order by id")(
+          Seq(1, "old-a", "p1"),
+          Seq(2, "old-b", "p1")
+        )
+        assertResult(1)(metaClient.reloadActiveTimeline().filterPendingClusteringTimeline().countInstants())
+
+        spark.sql(s"insert into $tableName values (4, 'x', 'p1')")
+        spark.sql(s"call run_clustering(table => '$tableName', op => 'execute')")
+        assertResult(0)(metaClient.reloadActiveTimeline().filterPendingClusteringTimeline().countInstants())
+        checkAnswer(s"select id, v, p from $tableName order by id")(
+          Seq(1, "old-a", "p1"),
+          Seq(2, "old-b", "p1"),
+          Seq(4, "x", "p1")
+        )
+
+        spark.sql(overwriteP1)
+        checkAnswer(s"select id, v, p from $tableName order by id")(
+          Seq(3, "new", "p1")
+        )
       }
     }
   }
