@@ -391,6 +391,31 @@ class TestTimelineViewRefresh extends HoodieCommonTestHarness {
   }
 
   @Test
+  void testPendingLogCompactionDoesNotSyncOnEveryRequest() throws Exception {
+    FileCreateUtils.createCommit(metaClient, "001");
+    FileCreateUtils.createBaseFile(metaClient, "partition", "001", "file");
+    HoodieLocalEngineContext context = new HoodieLocalEngineContext(metaClient.getStorageConf());
+    HoodieTableFileSystemView localView = HoodieTableFileSystemView.fileListingBasedFileSystemView(
+        context, metaClient, metaClient.reloadActiveTimeline());
+    metaClient.getActiveTimeline().saveToLogCompactionRequested(instant(REQUESTED, LOG_COMPACTION_ACTION, "002"),
+        CompactionUtils.buildFromFileSlices(Arrays.asList(Pair.of("partition", localView.getLatestFileSlice("partition", "file").get())),
+            Option.empty(), Option.empty()));
+    localView.close();
+    // The server view has already synced and therefore includes the pending log compaction.
+    view = spy(HoodieTableFileSystemView.fileListingBasedFileSystemView(context, metaClient, metaClient.reloadActiveTimeline()));
+    RemoteHoodieTableFileSystemView remoteView = new RemoteHoodieTableFileSystemView("localhost", server.getServerPort(), metaClient);
+    try {
+      for (int i = 0; i < 2; i++) {
+        assertEquals(Arrays.asList("001"), remoteView.getLatestBaseFiles("partition")
+            .map(HoodieBaseFile::getCommitTime).collect(Collectors.toList()));
+      }
+    } finally {
+      remoteView.close();
+    }
+    verify(view, never()).sync();
+  }
+
+  @Test
   void testRealViewAvoidsRedundantReloadsAndListings() throws Exception {
     FileCreateUtils.createCommit(metaClient, "001");
     for (int i = 0; i < 8; i++) {
