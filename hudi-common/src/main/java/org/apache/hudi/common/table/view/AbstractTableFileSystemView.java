@@ -108,6 +108,14 @@ public abstract class AbstractTableFileSystemView implements SyncableFileSystemV
   @Getter
   private HoodieTimeline visibleCommitsAndCompactionTimeline;
 
+  // The meta client's full active timeline (including pending clustering instants, which the visible write timeline
+  // above may not contain), captured with the rest of the timeline-derived state in refreshTimeline. Per-base-file
+  // predicates such as isBaseFileDueToPendingClustering consult this reference instead of
+  // HoodieTableMetaClient#getActiveTimeline, which is synchronized and would otherwise be entered once per base file
+  // for every lookup served by this view. It is written under the write lock (or in the constructor) and volatile
+  // because the lazy streams returned by the view can be consumed after the read lock is released.
+  private volatile HoodieTimeline activeTimeline;
+
   // Used to concurrently load and populate partition views
   private final ConcurrentHashMap<String, Boolean> addedPartitions = new ConcurrentHashMap<>(4096);
 
@@ -149,12 +157,14 @@ public abstract class AbstractTableFileSystemView implements SyncableFileSystemV
   }
 
   /**
-   * Refresh commits timeline.
+   * Refresh commits timeline, and re-capture the meta client's active timeline consulted by the per-base-file
+   * predicates. Runs from {@link #init} and at the end of every sync, after the meta client's timeline is reloaded.
    *
    * @param visibleActiveTimeline Visible Active Timeline
    */
   protected void refreshTimeline(HoodieTimeline visibleActiveTimeline) {
     this.visibleCommitsAndCompactionTimeline = visibleActiveTimeline.getWriteTimeline();
+    this.activeTimeline = metaClient.getActiveTimeline();
   }
 
   /**
@@ -331,6 +341,7 @@ public abstract class AbstractTableFileSystemView implements SyncableFileSystemV
     }
     this.metaClient = null;
     this.visibleCommitsAndCompactionTimeline = null;
+    this.activeTimeline = null;
     tableMetadata.close();
   }
 
@@ -559,7 +570,7 @@ public abstract class AbstractTableFileSystemView implements SyncableFileSystemV
    * @param baseFile base File
    */
   protected boolean isBaseFileDueToPendingClustering(HoodieBaseFile baseFile) {
-    return metaClient.getActiveTimeline().isPendingClusteringInstant(baseFile.getCommitTime());
+    return activeTimeline.isPendingClusteringInstant(baseFile.getCommitTime());
   }
 
   /**
