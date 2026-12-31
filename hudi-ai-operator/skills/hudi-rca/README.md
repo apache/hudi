@@ -63,6 +63,11 @@ Then in Claude Code:
 
 Paste your failure and answer the questions it asks.
 
+You can also ask a [targeted troubleshooting question](sub-skills/README.md)
+about a Hudi or Iceberg table without a stacktrace. The instructions list
+the scripts and knowledge base topics needed for each check and the
+redacted evidence you can supply when a tool is unavailable.
+
 ## What evidence to bring
 
 Confidence scales with the rung. Bring what you have; rung 0 still gets you an explanation.

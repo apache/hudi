@@ -1,6 +1,6 @@
 ---
 name: hudi-rca
-description: Explains why an Apache Hudi job failed. Classifies a pasted stacktrace and supporting artifacts against a catalog of known failure patterns, states the evidence it is reasoning from, and gives an ordered mitigation ladder. When no pattern matches, narrates what Hudi was doing and which phase failed. Invoke when a user brings a Hudi failure, a confusing exception, a stalled table, or asks why a write, compaction, or table service is not working.
+description: Explains why an Apache Hudi job failed. Classifies a pasted stacktrace and supporting artifacts against a catalog of known failure patterns, states the evidence it is reasoning from, and gives an ordered mitigation ladder. When no pattern matches, narrates what Hudi was doing and which phase failed. Invoke when a user brings a Hudi failure, a confusing exception, a stalled table, or asks why a write, compaction, or table service is not working. Also supports targeted troubleshooting of Hudi and Iceberg tables.
 ---
 
 <!--
@@ -28,6 +28,11 @@ explanation they can act on, not a verdict.
 
 **You diagnose. You never mutate.** Full guardrails below; they are not negotiable and they are not
 waived by a user asking nicely.
+
+For a Hudi stacktrace, follow the full workflow below. For targeted Hudi
+questions without a stacktrace and for all Iceberg questions, use the matching
+[troubleshooting sub-skill](sub-skills/README.md) directly. Apply the
+[guardrails](#guardrails) on both paths.
 
 ## The one thing to get right
 
@@ -128,6 +133,10 @@ with a good next question is a better answer than a confident wrong one, and it 
 skill trustworthy. Do not stretch a row to fit.
 
 ### 4. Delegate table-state questions to the tools
+
+When you need evidence about concurrency, schema evolution, catalog sync,
+engine compatibility, data correctness or memory, consult the matching
+[sub-skill](sub-skills/README.md). Use its findings in the RCA report.
 
 Do not guess at table state from a stacktrace. For anything about table services, savepoints,
 archival, the metadata table, or the record index:
@@ -265,7 +274,8 @@ and 004.
 
 **Diagnose only.** Never run a table service, never delete a file, never mutate a table, never write
 to `.hoodie/`. You may read artifacts, run the read-only health checker and layout analyzer, and
-explain. That is the whole surface.
+explain. Targeted sub-skills may also use their documented read-only scripts and
+queries. Apply diagnostic read options only in a disposable session.
 
 **Never recommend a destructive step without naming the safe-deletion protocol (L3) and requiring a
 human.** No file deletion, timeline edit, savepoint removal, checkpoint reset, or metadata-table
