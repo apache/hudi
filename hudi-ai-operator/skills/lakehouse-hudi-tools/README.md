@@ -182,6 +182,6 @@ included), `--include-archived` (its completed entries) and `--limit`, and list 
 and 9, compared with the Spark SQL procedures; `build_timeline_fixtures.py` builds them).
 
 The timeline tools use hudi-rs calls that no hudi-rs release has yet (apache/hudi-rs#1411,
-apache/hudi-rs#1412, apache/hudi-rs#1413, apache/hudi-rs#1403). With hudi-rs 0.7.0 they return
+apache/hudi-rs#1412, apache/hudi-rs#1413, apache/hudi-rs#1700). With hudi-rs 0.7.0 they return
 `CAPABILITY_NOT_AVAILABLE`, so CI runs their unit tests only; the Spark comparison runs against a
 hudi-rs build that has those calls, and joins the CI integration job once a release has them.
