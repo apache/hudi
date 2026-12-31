@@ -18,6 +18,7 @@
 
 package org.apache.hudi.hadoop;
 
+import org.apache.hudi.common.bootstrap.ZeroCopyBootstrapRegistry;
 import org.apache.hudi.common.config.TypedProperties;
 import org.apache.hudi.common.engine.HoodieLocalEngineContext;
 import org.apache.hudi.common.model.FileSlice;
@@ -113,6 +114,7 @@ public class HoodieCopyOnWriteTableInputFormat extends HoodieTableInputFormat {
     List<FileStatus> returns = new ArrayList<>();
 
     Map<String, HoodieTableMetaClient> tableMetaClientMap = inputPathHandler.getTableMetaClientMap();
+    tableMetaClientMap.values().forEach(metaClient -> ZeroCopyBootstrapRegistry.validateReadable(metaClient.getTableConfig(), "the Hive input format"));
     // process incremental pulls first
     for (String table : incrementalTables) {
       HoodieTableMetaClient metaClient = tableMetaClientMap.get(table);

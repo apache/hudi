@@ -20,6 +20,7 @@ package org.apache.hudi.table;
 
 import org.apache.hudi.adapter.DataStreamScanProviderAdapter;
 import org.apache.hudi.adapter.InputFormatSourceFunctionAdapter;
+import org.apache.hudi.common.bootstrap.ZeroCopyBootstrapRegistry;
 import org.apache.hudi.common.config.HoodieCommonConfig;
 import org.apache.hudi.common.function.SerializableSupplier;
 import org.apache.hudi.common.model.FileSlice;
@@ -218,8 +219,18 @@ public class HoodieTableSource extends FileIndexReader implements
     });
   }
 
+  /**
+   * Flink cannot read partitions registered by zero copy bootstrap yet; fails at planning time.
+   */
+  private void validateReadable() {
+    if (metaClient != null) {
+      ZeroCopyBootstrapRegistry.validateReadable(metaClient.getTableConfig(), "Flink");
+    }
+  }
+
   @Override
   public ScanRuntimeProvider getScanRuntimeProvider(ScanContext scanContext) {
+    validateReadable();
     return new DataStreamScanProviderAdapter() {
 
       @Override
@@ -421,6 +432,7 @@ public class HoodieTableSource extends FileIndexReader implements
 
   @Override
   public LookupRuntimeProvider getLookupRuntimeProvider(LookupContext context) {
+    validateReadable();
     Duration duration = conf.get(LOOKUP_JOIN_CACHE_TTL);
     boolean asyncEnabled = conf.get(LOOKUP_ASYNC);
     return LookupRuntimeProviderFactory.create(
@@ -459,6 +471,7 @@ public class HoodieTableSource extends FileIndexReader implements
   }
 
   HoodieVectorSearchFunction createVectorSearchFunction(int searchColumnIndex) {
+    validateReadable();
     // Resolve CoW file paths or MoR splits once so all subtasks and retries search the same snapshot.
     InputFormat<RowData, ?> snapshot = getInputFormat();
     return HoodieVectorSearchFunction.create(new HoodieLookupTableReader(() -> snapshot, conf),

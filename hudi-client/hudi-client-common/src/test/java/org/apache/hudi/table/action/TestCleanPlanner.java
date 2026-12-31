@@ -120,6 +120,7 @@ public class TestCleanPlanner {
     SyncableFileSystemView mockFsView = mock(SyncableFileSystemView.class);
     HoodieTableMetaClient mockMetaClient = mock(HoodieTableMetaClient.class);
     when(mockHoodieTable.getMetaClient()).thenReturn(mockMetaClient);
+    when(mockMetaClient.getTableConfig()).thenReturn(new HoodieTableConfig());
     when(mockHoodieTable.getHoodieView()).thenReturn(mockFsView);
     when(mockHoodieTable.getInstantGenerator()).thenReturn(INSTANT_GENERATOR);
     when(mockHoodieTable.getInstantFileNameGenerator()).thenReturn(INSTANT_FILE_NAME_GENERATOR);

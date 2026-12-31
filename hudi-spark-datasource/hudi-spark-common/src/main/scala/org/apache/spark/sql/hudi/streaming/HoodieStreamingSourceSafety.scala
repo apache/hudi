@@ -18,11 +18,12 @@
 package org.apache.spark.sql.hudi.streaming
 
 import org.apache.hudi.{DataSourceReadOptions, DefaultSource, SparkAdapterSupport}
+import org.apache.hudi.common.bootstrap.ZeroCopyBootstrapRegistry
 import org.apache.hudi.common.model.WriteOperationType
 import org.apache.hudi.common.table.HoodieTableMetaClient
 import org.apache.hudi.common.table.timeline.{HoodieInstant, HoodieTimeline, TimelineUtils}
 import org.apache.hudi.common.util.CleanerUtils
-import org.apache.hudi.exception.{HoodieException, HoodieTimeTravelException}
+import org.apache.hudi.exception.{HoodieException, HoodieNotSupportedException, HoodieTimeTravelException}
 
 import org.apache.spark.{Partition, TaskContext}
 import org.apache.spark.rdd.RDD
@@ -113,7 +114,11 @@ private[streaming] object HoodieStreamingSourceSafety extends SparkAdapterSuppor
           }
           try {
             TimelineUtils.validateTimestampAsOf(metaClient, bound.get)
+            ZeroCopyBootstrapRegistry.validateTimeTravel(metaClient, bound.get)
           } catch {
+            case cause: HoodieNotSupportedException =>
+              throw new RebuildRequired("Cannot reconstruct the recovery snapshot: partitions were unregistered after the recorded batch end. "
+                + "Use READ_LATEST to skip the gap or rebuild downstream tables and checkpoints together.", cause)
             case cause: IllegalArgumentException =>
               throw new RebuildRequired("Cannot reconstruct the recovery snapshot: recorded batch end is outside cleaner retention. "
                 + "Use READ_LATEST to skip the gap or rebuild downstream tables and checkpoints together.", cause)
@@ -203,8 +208,10 @@ private[streaming] object HoodieStreamingSourceSafety extends SparkAdapterSuppor
 
     completed.filter(i => i.getAction == HoodieTimeline.REPLACE_COMMIT_ACTION &&
       offset(i) > start).foreach { instant =>
-      val operation = timeline.readReplaceCommitMetadata(instant).getOperationType
-      if (operation != WriteOperationType.CLUSTER) {
+      val metadata = timeline.readReplaceCommitMetadata(instant)
+      val operation = metadata.getOperationType
+      // a registration of zero copy bootstrap replaces nothing, and incremental reads skip it
+      if (operation != WriteOperationType.CLUSTER && !ZeroCopyBootstrapRegistry.isRegistrationCommit(metadata)) {
         fail(s"logical reset $operation at ${instant.requestedTime()} follows offset $start")
       }
     }

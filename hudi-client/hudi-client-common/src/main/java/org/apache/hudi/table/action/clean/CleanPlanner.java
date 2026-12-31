@@ -20,6 +20,7 @@ package org.apache.hudi.table.action.clean;
 
 import org.apache.hudi.avro.model.HoodieCleanMetadata;
 import org.apache.hudi.avro.model.HoodieSavepointMetadata;
+import org.apache.hudi.common.bootstrap.ZeroCopyBootstrapRegistry;
 import org.apache.hudi.common.engine.HoodieEngineContext;
 import org.apache.hudi.common.fs.FSUtils;
 import org.apache.hudi.common.model.CleanFileInfo;
@@ -42,6 +43,7 @@ import org.apache.hudi.common.table.timeline.versioning.clean.CleanPlanV2Migrati
 import org.apache.hudi.common.table.view.HoodieTableFileSystemView;
 import org.apache.hudi.common.table.view.SyncableFileSystemView;
 import org.apache.hudi.common.util.CleanerUtils;
+import org.apache.hudi.common.util.ExternalFilePathUtil;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.StringUtils;
 import org.apache.hudi.common.util.collection.Pair;
@@ -64,6 +66,7 @@ import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -90,6 +93,9 @@ public class CleanPlanner<T, I, K, O> implements Serializable {
   private final Map<HoodieFileGroupId, CompactionOperation> fgIdToPendingCompactionOperations;
   private final Map<HoodieFileGroupId, CompactionOperation> fgIdToPendingLogCompactionOperations;
   private final HoodieTable<T, I, K, O> hoodieTable;
+  private final ZeroCopyBootstrapRegistry zeroCopyBootstrapRegistry;
+  // loaded once needed
+  private transient volatile Set<String> unregisteredPartitions;
   private final HoodieWriteConfig config;
   private final transient HoodieEngineContext context;
   @Getter(AccessLevel.PACKAGE)
@@ -102,6 +108,7 @@ public class CleanPlanner<T, I, K, O> implements Serializable {
     this.context = context;
     this.hoodieTable = hoodieTable;
     this.config = config;
+    this.zeroCopyBootstrapRegistry = ZeroCopyBootstrapRegistry.load(hoodieTable.getMetaClient());
     SyncableFileSystemView fileSystemView = (SyncableFileSystemView) hoodieTable.getSliceView();
     this.fgIdToPendingCompactionOperations = fileSystemView
         .getPendingCompactionOperations()
@@ -484,7 +491,7 @@ public class CleanPlanner<T, I, K, O> implements Serializable {
               && compareTimestamps(earliestInstant.requestedTime(), GREATER_THAN, fileCommitTime)) {
             // this is a commit, that should be cleaned.
             aFile.ifPresent(hoodieDataFile -> {
-              deletePaths.add(new CleanFileInfo(hoodieDataFile.getPath(), false));
+              deletePaths.add(cleanFileInfo(partitionPath, hoodieDataFile));
               if (hoodieDataFile.getBootstrapBaseFile().isPresent() && config.shouldCleanBootstrapBaseFile()) {
                 deletePaths.add(new CleanFileInfo(hoodieDataFile.getBootstrapBaseFile().get().getPath(), true));
               }
@@ -579,7 +586,7 @@ public class CleanPlanner<T, I, K, O> implements Serializable {
     List<CleanFileInfo> cleanPaths = new ArrayList<>();
     if (nextSlice.getBaseFile().isPresent()) {
       HoodieBaseFile baseFile = nextSlice.getBaseFile().get();
-      cleanPaths.add(new CleanFileInfo(baseFile.getPath(), false));
+      cleanPaths.add(cleanFileInfo(nextSlice.getPartitionPath(), baseFile));
       if (baseFile.getBootstrapBaseFile().isPresent() && config.shouldCleanBootstrapBaseFile()) {
         cleanPaths.add(new CleanFileInfo(baseFile.getBootstrapBaseFile().get().getPath(), true));
       }
@@ -591,6 +598,37 @@ public class CleanPlanner<T, I, K, O> implements Serializable {
         nextSlice.getLogFiles().map(lf -> new CleanFileInfo(lf.getPath().toString(), false))
             .collect(Collectors.toList()));
     return cleanPaths;
+  }
+
+  /**
+   * A file registered by zero copy bootstrap lives outside the table and is never deleted. It is cleaned by the name
+   * the table records for it, under the table: that removes it from the metadata table and deletes nothing.
+   */
+  private CleanFileInfo cleanFileInfo(String partitionPath, HoodieBaseFile baseFile) {
+    if (isExternallyCreated(baseFile) && isRegisteredOrWas(partitionPath)) {
+      String recordedFileName = ExternalFilePathUtil.appendCommitTimeAndExternalFileMarker(baseFile.getFileName(), baseFile.getCommitTime());
+      StoragePath partitionPathUnderTable = FSUtils.constructAbsolutePath(hoodieTable.getMetaClient().getBasePath(), partitionPath);
+      return new CleanFileInfo(new StoragePath(partitionPathUnderTable, recordedFileName).toString(), false);
+    }
+    return new CleanFileInfo(baseFile.getPath(), false);
+  }
+
+  /**
+   * The registry is gone once every partition is unregistered. The unregistering commit then tells: it stays in the
+   * active timeline until the file groups it replaced are cleaned.
+   */
+  private boolean isRegisteredOrWas(String partitionPath) {
+    if (zeroCopyBootstrapRegistry.hasExternalFiles(partitionPath)) {
+      return true;
+    }
+    if (unregisteredPartitions == null) {
+      unregisteredPartitions = ZeroCopyBootstrapRegistry.unregisteredInActiveTimeline(hoodieTable.getMetaClient(), Option.empty()).keySet();
+    }
+    return unregisteredPartitions.contains(partitionPath);
+  }
+
+  private static boolean isExternallyCreated(HoodieBaseFile baseFile) {
+    return baseFile.getFileName().equals(baseFile.getFileId());
   }
 
   /**

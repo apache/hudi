@@ -25,6 +25,7 @@ import org.apache.hudi.avro.model.HoodieRestoreMetadata;
 import org.apache.hudi.avro.model.HoodieRestorePlan;
 import org.apache.hudi.avro.model.HoodieRollbackMetadata;
 import org.apache.hudi.callback.common.WriteStatusValidator;
+import org.apache.hudi.client.bootstrap.ZeroCopyBootstrapPartitionRegistrar;
 import org.apache.hudi.client.embedded.EmbeddedTimelineService;
 import org.apache.hudi.client.heartbeat.WriterHeartbeatUtils;
 import org.apache.hudi.client.transaction.TransactionManager;
@@ -97,6 +98,7 @@ import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.table.BulkInsertPartitioner;
 import org.apache.hudi.table.HoodieTable;
 import org.apache.hudi.table.action.HoodieWriteMetadata;
+import org.apache.hudi.table.action.bootstrap.HoodieBootstrapWriteMetadata;
 import org.apache.hudi.table.action.commit.BaseWriteHelper;
 import org.apache.hudi.table.action.commit.CommitMetadataResolverFactory;
 import org.apache.hudi.table.action.restore.RestoreUtils;
@@ -446,11 +448,13 @@ public abstract class BaseHoodieWriteClient<T, I, K, O> extends BaseHoodieClient
   protected void preCommit(HoodieTable commitTable, HoodieCommitMetadata metadata) {
     // Create a Hoodie table after startTxn which encapsulated the commits and files visible.
     // Important to create this after the lock to ensure the latest commits show up in the timeline without need for reload.
-    // Only conflict resolution and rolling metadata read the timeline of this table.
+    // Only conflict resolution, rolling metadata and the check of registered partitions read the timeline of this table.
     boolean readsTimeline = config.needResolveWriteConflict(metadata.getOperationType(), commitTable.isMetadataTable(), config,
-        commitTable.getMetaClient().getTableConfig()) || (!commitTable.isMetadataTable() && !config.getRollingMetadataKeys().isEmpty());
+        commitTable.getMetaClient().getTableConfig()) || (!commitTable.isMetadataTable() && !config.getRollingMetadataKeys().isEmpty())
+        || commitTable.getMetaClient().getTableConfig().isRegisterOnlyBootstrapEnabled();
     HoodieTable table = readsTimeline ? createTable(config) : commitTable;
     resolveWriteConflict(table, metadata, this.pendingInflightAndRequestedInstants);
+    ZeroCopyBootstrapPartitionRegistrar.validateWrite(table.getMetaClient(), config, metadata);
 
     // Merge rolling metadata after conflict resolution, still within the lock
     mergeRollingMetadata(table, metadata);
@@ -471,9 +475,43 @@ public abstract class BaseHoodieWriteClient<T, I, K, O> extends BaseHoodieClient
     if (config.getWriteConcurrencyMode().supportsMultiWriter()) {
       throw new HoodieException("Cannot bootstrap the table in multi-writer mode");
     }
+    validateRegisterOnlyBootstrapConfig();
     HoodieTable<T, I, K, O> table = initTable(WriteOperationType.UPSERT, Option.ofNullable(HoodieTimeline.METADATA_BOOTSTRAP_INSTANT_TS));
-    tableServiceClient.rollbackFailedBootstrap();
-    table.bootstrap(context, extraMetadata);
+    if (!(ZeroCopyBootstrapPartitionRegistrar.isRegisterOnlySelector(config)
+        && !table.getMetaClient().getCommitsTimeline().filterCompletedInstants().findInstantsAfter(HoodieTimeline.FULL_BOOTSTRAP_INSTANT_TS).empty())) {
+      // Registering more partitions into a table with data keeps its metadata table.
+      tableServiceClient.rollbackFailedBootstrap();
+    }
+    registerOnlyBootstrapPartitions(table.bootstrap(context, extraMetadata), extraMetadata);
+  }
+
+  /**
+   * Checks the write config of a register-only bootstrap. Call before {@link #initTable}, which initializes the metadata
+   * table with the configured indexes: an unsupported one would then stay in the table, and fail every retry.
+   */
+  protected void validateRegisterOnlyBootstrapConfig() {
+    if (ZeroCopyBootstrapPartitionRegistrar.isRegisterOnlySelector(config)) {
+      HoodieTableMetaClient metaClient = createMetaClient(false);
+      ZeroCopyBootstrapPartitionRegistrar.validateOnlyFilesMetadataPartition(metaClient);
+      ZeroCopyBootstrapPartitionRegistrar.validateWriteConfig(config, metaClient);
+    }
+  }
+
+  /**
+   * Checks that the write schema can be committed to the table as an insert would.
+   */
+  public void validateInsertSchema(HoodieTableMetaClient metaClient) {
+    createTable(config, metaClient).validateInsertSchema();
+  }
+
+  /**
+   * Registers in place the partitions bootstrap selected for {@link org.apache.hudi.client.bootstrap.BootstrapMode#REGISTER_ONLY}.
+   */
+  protected void registerOnlyBootstrapPartitions(HoodieBootstrapWriteMetadata<?> bootstrapResult, Option<Map<String, String>> extraMetadata) {
+    if (bootstrapResult != null && bootstrapResult.getRegisterOnlyPartitions() != null && !bootstrapResult.getRegisterOnlyPartitions().isEmpty()) {
+      ZeroCopyBootstrapPartitionRegistrar.register(this, Option.ofNullable(config.getBootstrapSourceBasePath()),
+          bootstrapResult.getRegisterOnlyPartitions(), extraMetadata);
+    }
   }
 
   /**
@@ -932,6 +970,7 @@ public abstract class BaseHoodieWriteClient<T, I, K, O> extends BaseHoodieClient
    * @param savepointTime Savepoint time to rollback to
    */
   public void restoreToSavepoint(String savepointTime) {
+    validateConfigForRestore(savepointTime);
     boolean initializeMetadataTableIfNecessary = config.isMetadataTableEnabled();
     if (initializeMetadataTableIfNecessary && shouldDeleteMdtBeforeRestore(savepointTime)) {
       HoodieTableMetadataUtil.deleteMetadataTable(config.getBasePath(), context);
@@ -946,6 +985,18 @@ public abstract class BaseHoodieWriteClient<T, I, K, O> extends BaseHoodieClient
         + " is enabled");
     restoreToInstant(savepointTime, initializeMetadataTableIfNecessary);
     SavepointHelpers.validateSavepointRestore(table, savepointTime);
+  }
+
+  /**
+   * Rejects a config that partitions registered by zero copy bootstrap do not support if the restore brings some back.
+   * Call before anything is rolled back. Metadata indexes that the table has and the config disables are dropped when the
+   * restore updates the metadata table.
+   */
+  private void validateConfigForRestore(String targetInstant) {
+    HoodieTableMetaClient metaClient = createMetaClient(true);
+    if (ZeroCopyBootstrapPartitionRegistrar.restoresRegisteredPartitions(metaClient, targetInstant)) {
+      ZeroCopyBootstrapPartitionRegistrar.validateWriteConfig(config, metaClient);
+    }
   }
 
   /**
@@ -1047,6 +1098,7 @@ public abstract class BaseHoodieWriteClient<T, I, K, O> extends BaseHoodieClient
   public HoodieRestoreMetadata restoreToInstant(final String savepointToRestoreTimestamp, boolean initialMetadataTableIfNecessary) throws HoodieRestoreException {
     log.info("Begin restore to instant {}", savepointToRestoreTimestamp);
     Timer.Context timerContext = metrics.getRollbackCtx();
+    validateConfigForRestore(savepointToRestoreTimestamp);
     try {
       HoodieTable<T, I, K, O> table = initTable(WriteOperationType.UNKNOWN, Option.empty(), initialMetadataTableIfNecessary);
       Pair<String, Option<HoodieRestorePlan>> timestampAndRestorePlan = scheduleAndGetRestorePlan(savepointToRestoreTimestamp, table);
@@ -1187,6 +1239,8 @@ public abstract class BaseHoodieWriteClient<T, I, K, O> extends BaseHoodieClient
    * @return the instant generated for the delete partition commit
    */
   public String startDeletePartitionCommit(HoodieTableMetaClient metaClient) {
+    ZeroCopyBootstrapPartitionRegistrar.removeIfEverythingUnregistered(txnManager, metaClient);
+    ZeroCopyBootstrapPartitionRegistrar.validateBeforeCommitStarts(metaClient, config);
     String instantTime = tableServiceClient.startDeletePartitionCommit(metaClient).requestedTime();
     if (config.getFailedWritesCleanPolicy().isLazy()) {
       this.heartbeatClient.start(instantTime);
@@ -1205,6 +1259,8 @@ public abstract class BaseHoodieWriteClient<T, I, K, O> extends BaseHoodieClient
    */
   @VisibleForTesting
   String startCommit(Option<String> providedInstantTime, String actionType, HoodieTableMetaClient metaClient) {
+    ZeroCopyBootstrapPartitionRegistrar.removeIfEverythingUnregistered(txnManager, metaClient);
+    ZeroCopyBootstrapPartitionRegistrar.validateBeforeCommitStarts(metaClient, config);
     if (needsUpgradeOrBackfill(metaClient)) {
       // unclear what instant to use, since upgrade does have a given instant.
       executeUsingTxnManager(Option.empty(), () -> tryUpgrade(metaClient, Option.empty()));
@@ -1945,6 +2001,7 @@ public abstract class BaseHoodieWriteClient<T, I, K, O> extends BaseHoodieClient
   }
 
   public void commitTableChange(InternalSchema newSchema, HoodieTableMetaClient metaClient) {
+    ZeroCopyBootstrapPartitionRegistrar.validateSchemaOnReadChange(metaClient);
     TableSchemaResolver schemaUtil = new TableSchemaResolver(metaClient);
     String historySchemaStr = schemaUtil.getTableHistorySchemaStrFromCommitMetadata().orElseGet(
         () -> SerDeHelper.inheritSchemas(getInternalSchema(schemaUtil), ""));

@@ -26,6 +26,8 @@ import org.apache.hudi.common.model.EmptyHoodieRecordPayload;
 import org.apache.hudi.common.model.HoodieKey;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.model.HoodieRecordLocation;
+import org.apache.hudi.common.table.HoodieTableConfig;
+import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.exception.HoodieUpsertException;
 import org.apache.hudi.index.HoodieIndex;
@@ -90,7 +92,7 @@ class TestJavaDeleteHelper {
 
   @Test
   void testExecuteTagsExistingRecordsAndDelegatesDelete() {
-    HoodieTable table = mock(HoodieTable.class);
+    HoodieTable table = mockTable();
     HoodieIndex index = mock(HoodieIndex.class);
     HoodieEngineContext context = mock(HoodieEngineContext.class);
     BaseCommitActionExecutor executor = mock(BaseCommitActionExecutor.class);
@@ -126,7 +128,7 @@ class TestJavaDeleteHelper {
 
   @Test
   void testExecuteWithNoExistingRecordsCreatesEmptyMetadata() {
-    HoodieTable table = mock(HoodieTable.class);
+    HoodieTable table = mockTable();
     HoodieIndex index = mock(HoodieIndex.class);
     HoodieEngineContext context = mock(HoodieEngineContext.class);
     BaseCommitActionExecutor executor = mock(BaseCommitActionExecutor.class);
@@ -169,5 +171,13 @@ class TestJavaDeleteHelper {
     HoodieUpsertException wrapped = assertThrows(HoodieUpsertException.class,
         () -> JavaDeleteHelper.newInstance().execute("005", keys, context, config, table, executor));
     assertTrue(wrapped.getCause() instanceof IllegalStateException);
+  }
+
+  private static HoodieTable mockTable() {
+    HoodieTable table = mock(HoodieTable.class);
+    HoodieTableMetaClient metaClient = mock(HoodieTableMetaClient.class);
+    when(metaClient.getTableConfig()).thenReturn(new HoodieTableConfig());
+    when(table.getMetaClient()).thenReturn(metaClient);
+    return table;
   }
 }

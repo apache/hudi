@@ -33,6 +33,7 @@ import io.trino.spi.connector.ConnectorTransactionHandle;
 import io.trino.spi.connector.Constraint;
 import io.trino.spi.connector.TableNotFoundException;
 import io.trino.spi.security.ConnectorIdentity;
+import org.apache.hudi.common.bootstrap.ZeroCopyBootstrapRegistry;
 import org.apache.hudi.common.util.HoodieTimer;
 import org.apache.hudi.common.util.Lazy;
 
@@ -88,6 +89,7 @@ public class HudiSplitManager
         if (hudiTableHandle.getPartitionPredicates().isNone() || hudiTableHandle.getRegularPredicates().isNone()) {
             return emptySplitSource();
         }
+        ZeroCopyBootstrapRegistry.validateReadable(hudiTableHandle.getMetaClient().getTableConfig(), "Trino");
 
         HiveMetastore metastore = metastoreProvider.apply(session.getIdentity(), (HiveTransactionHandle) transaction);
         Lazy<Map<String, Partition>> lazyAllPartitions = Lazy.lazily(() -> {

@@ -19,6 +19,7 @@
 package org.apache.hudi.table.action.bootstrap;
 
 import org.apache.hudi.avro.model.HoodieFileStatus;
+import org.apache.hudi.common.bootstrap.ZeroCopyBootstrapRegistry;
 import org.apache.hudi.common.engine.HoodieEngineContext;
 import org.apache.hudi.common.fs.FSUtils;
 import org.apache.hudi.common.model.HoodieFileFormat;
@@ -33,6 +34,7 @@ import org.apache.hudi.storage.StoragePathInfo;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -54,11 +56,34 @@ public class BootstrapUtils {
       HoodieStorage storage,
       String basePathStr,
       HoodieEngineContext context) throws IOException {
+    return getAllLeafFoldersWithFiles(getFilePathFilter(baseFileFormat.getFileExtension()), storage, basePathStr, context);
+  }
+
+  /**
+   * Returns leaf folders with data files under a path, by the same rule as registering a partition, see
+   * {@link ZeroCopyBootstrapRegistry#isDataFile}. Folders with a {@code _} or {@code .} prefix are left out.
+   */
+  public static List<Pair<String, List<HoodieFileStatus>>> getAllLeafFoldersWithDataFiles(
+      HoodieStorage storage,
+      String basePathStr,
+      HoodieEngineContext context) throws IOException {
+    StoragePath basePath = new StoragePath(basePathStr);
+    // listed paths may have a scheme and authority that the base path does not
+    StoragePathFilter dataFileFilter = path -> ZeroCopyBootstrapRegistry.isDataFile(path.getName())
+        && Arrays.stream(FSUtils.getRelativePartitionPath(basePath, path.getParent()).split(StoragePath.SEPARATOR))
+        .noneMatch(BootstrapUtils::isHiddenFolder);
+    return getAllLeafFoldersWithFiles(dataFileFilter, storage, basePathStr, context);
+  }
+
+  private static List<Pair<String, List<HoodieFileStatus>>> getAllLeafFoldersWithFiles(
+      StoragePathFilter fileFilter,
+      HoodieStorage storage,
+      String basePathStr,
+      HoodieEngineContext context) throws IOException {
     final StoragePath basePath = new StoragePath(basePathStr);
-    final String baseFileExtension = baseFileFormat.getFileExtension();
     final Map<Integer, List<String>> levelToPartitions = new HashMap<>();
     final Map<String, List<HoodieFileStatus>> partitionToFiles = new HashMap<>();
-    StoragePathFilter filePathFilter = getFilePathFilter(baseFileExtension);
+    StoragePathFilter filePathFilter = fileFilter;
     StoragePathFilter metaPathFilter = getExcludeMetaPathFilter();
 
     List<StoragePathInfo> topLevelPathInfos = storage.listDirectEntries(basePath);
@@ -79,7 +104,7 @@ public class BootstrapUtils {
 
     if (!subDirectories.isEmpty()) {
       result.addAll(context.flatMap(subDirectories, directory -> {
-        StoragePathFilter pathFilter = getFilePathFilter(baseFileExtension);
+        StoragePathFilter pathFilter = fileFilter;
         StoragePath path = new StoragePath(directory);
         HoodieStorage tmpStorage = HoodieStorageUtils.getStorage(path, HadoopFSUtils.getStorageConf());
         return tmpStorage.listFiles(path).stream()
@@ -114,6 +139,13 @@ public class BootstrapUtils {
     int maxLevel = maxLevelOpt.orElse(-1);
     return maxLevel >= 0 ? levelToPartitions.get(maxLevel).stream()
             .map(d -> Pair.of(d, partitionToFiles.get(d))).collect(Collectors.toList()) : new ArrayList<>();
+  }
+
+  /**
+   * As in Spark, a folder such as {@code _dt=2022-01-01} is a partition whose column starts with an underscore.
+   */
+  private static boolean isHiddenFolder(String name) {
+    return name.startsWith(".") || (name.startsWith("_") && !name.contains("="));
   }
 
   private static StoragePathFilter getFilePathFilter(String baseFileExtension) {
