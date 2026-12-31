@@ -18,6 +18,7 @@
 
 package org.apache.hudi.metadata;
 
+import org.apache.hudi.avro.model.HoodieMetadataColumnStats;
 import org.apache.hudi.avro.model.HoodieMetadataRecord;
 import org.apache.hudi.client.FailOnFirstErrorWriteStatus;
 import org.apache.hudi.common.config.HoodieMetadataConfig;
@@ -31,6 +32,11 @@ import org.apache.hudi.common.config.metrics.HoodieMetricsGraphiteConfig;
 import org.apache.hudi.common.config.metrics.HoodieMetricsJmxConfig;
 import org.apache.hudi.common.config.metrics.HoodieMetricsM3Config;
 import org.apache.hudi.common.config.metrics.HoodieMetricsPrometheusConfig;
+import org.apache.hudi.common.data.HoodieBroadcast;
+import org.apache.hudi.common.data.HoodieBroadcastScope;
+import org.apache.hudi.common.data.HoodieListData;
+import org.apache.hudi.common.data.HoodiePairData;
+import org.apache.hudi.common.engine.HoodieEngineContext;
 import org.apache.hudi.common.engine.HoodieLocalEngineContext;
 import org.apache.hudi.common.engine.TaskContextSupplier;
 import org.apache.hudi.common.fs.ConsistencyGuardConfig;
@@ -62,12 +68,14 @@ import org.apache.hudi.common.table.log.block.HoodieLogBlock.HeaderMetadataType;
 import org.apache.hudi.common.table.marker.MarkerType;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.view.FileSystemViewManager;
+import org.apache.hudi.common.table.view.FileSystemViewStorageType;
 import org.apache.hudi.common.table.view.SpillableMapBasedFileSystemView;
 import org.apache.hudi.common.table.view.SyncableFileSystemView;
 import org.apache.hudi.common.util.Functions;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.ValidationUtils;
 import org.apache.hudi.common.util.VisibleForTesting;
+import org.apache.hudi.common.util.collection.Pair;
 import org.apache.hudi.config.HoodieArchivalConfig;
 import org.apache.hudi.config.HoodieCleanConfig;
 import org.apache.hudi.config.HoodieCompactionConfig;
@@ -79,6 +87,7 @@ import org.apache.hudi.core.io.storage.HoodieFileWriterFactory;
 import org.apache.hudi.core.transaction.lock.InProcessLockProvider;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieMetadataException;
+import org.apache.hudi.metadata.stats.HoodieColumnRangeMetadata;
 import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.storage.StoragePathInfo;
@@ -115,6 +124,12 @@ import static org.apache.hudi.metadata.HoodieTableMetadataUtil.PARTITION_NAME_CO
  */
 @Slf4j
 public class HoodieMetadataWriteUtils {
+
+  /**
+   * Number of written partitions whose files to read column stats of are computed together.
+   */
+  private static final int FILES_TO_FETCH_COLUMN_STATS_PARTITION_BATCH_SIZE = 1000;
+
   // Virtual keys support for metadata table. This Field is
   // from the metadata payload schema.
   public static final String RECORD_KEY_FIELD_NAME = HoodieMetadataPayload.KEY_FIELD_NAME;
@@ -485,38 +500,162 @@ public class HoodieMetadataWriteUtils {
                                                        Map<String, Set<String>> fileGroupIdsToReplaceMap,
                                                        List<String> colsToIndex,
                                                        HoodieIndexVersion partitionStatsIndexVersion) {
+    return getFilesToFetchColumnStats(Collections.singletonMap(partitionName, partitionedWriteStat), dataMetaClient, tableMetadata,
+        dataWriteConfig, maxInstantTime, instantTime, fileGroupIdsToReplaceMap).get(partitionName);
+  }
+
+  /**
+   * Returns, for each partition written by a commit, the names of the files in the latest merged file slices, including
+   * the files of the commit, whose column stats the write stats of the commit do not provide. The partitions are
+   * processed in batches of {@link #FILES_TO_FETCH_COLUMN_STATS_PARTITION_BATCH_SIZE}: the committed file slices of a
+   * batch are loaded at once, and the file system views of a batch are released before the next one.
+   *
+   * @param writeStatsByPartition    write stats of the commit by partition
+   * @param maxInstantTime           latest instant to include committed file slices of
+   * @param instantTime              instant of the commit
+   * @param fileGroupIdsToReplaceMap file group ids the commit replaces, by partition
+   */
+  public static Map<String, Set<String>> getFilesToFetchColumnStats(Map<String, List<HoodieWriteStat>> writeStatsByPartition,
+                                                                    HoodieTableMetaClient dataMetaClient,
+                                                                    HoodieTableMetadata tableMetadata,
+                                                                    HoodieWriteConfig dataWriteConfig,
+                                                                    String maxInstantTime,
+                                                                    String instantTime,
+                                                                    Map<String, Set<String>> fileGroupIdsToReplaceMap) {
+    return getFilesToFetchColumnStats(writeStatsByPartition, dataMetaClient, tableMetadata, dataWriteConfig, maxInstantTime, instantTime,
+        fileGroupIdsToReplaceMap, FILES_TO_FETCH_COLUMN_STATS_PARTITION_BATCH_SIZE);
+  }
+
+  @VisibleForTesting
+  static Map<String, Set<String>> getFilesToFetchColumnStats(Map<String, List<HoodieWriteStat>> writeStatsByPartition,
+                                                             HoodieTableMetaClient dataMetaClient,
+                                                             HoodieTableMetadata tableMetadata,
+                                                             HoodieWriteConfig dataWriteConfig,
+                                                             String maxInstantTime,
+                                                             String instantTime,
+                                                             Map<String, Set<String>> fileGroupIdsToReplaceMap,
+                                                             int partitionBatchSize) {
+    Map<String, Set<String>> filesToFetchColumnStats = new HashMap<>();
+    List<String> partitions = new ArrayList<>(writeStatsByPartition.keySet());
+    for (int start = 0; start < partitions.size(); start += partitionBatchSize) {
+      List<String> batch = partitions.subList(start, Math.min(start + partitionBatchSize, partitions.size()));
+      filesToFetchColumnStats.putAll(getFilesToFetchColumnStatsOfBatch(batch, writeStatsByPartition, dataMetaClient, tableMetadata, dataWriteConfig,
+          maxInstantTime, instantTime, fileGroupIdsToReplaceMap));
+    }
+    return filesToFetchColumnStats;
+  }
+
+  private static Map<String, Set<String>> getFilesToFetchColumnStatsOfBatch(List<String> partitions,
+                                                                            Map<String, List<HoodieWriteStat>> writeStatsByPartition,
+                                                                            HoodieTableMetaClient dataMetaClient,
+                                                                            HoodieTableMetadata tableMetadata,
+                                                                            HoodieWriteConfig dataWriteConfig,
+                                                                            String maxInstantTime,
+                                                                            String instantTime,
+                                                                            Map<String, Set<String>> fileGroupIdsToReplaceMap) {
     // Get the latest merged file slices based on the committed files part of the latest snapshot and the new files of the current commit metadata
     List<StoragePathInfo> consolidatedPathInfos = new ArrayList<>();
-    partitionedWriteStat.forEach(
+    partitions.forEach(partitionName -> writeStatsByPartition.get(partitionName).forEach(
         stat -> consolidatedPathInfos.add(
-            new StoragePathInfo(new StoragePath(dataMetaClient.getBasePath(), stat.getPath()), stat.getFileSizeInBytes(), false, (short) 0, 0, 0)));
+            new StoragePathInfo(new StoragePath(dataMetaClient.getBasePath(), stat.getPath()), stat.getFileSizeInBytes(), false, (short) 0, 0, 0))));
+    // the view is not closed, because closing it closes the table metadata it shares with the metadata writer
     SyncableFileSystemView fileSystemViewForCommittedFiles =
         FileSystemViewManager.createViewManager(new HoodieLocalEngineContext(dataMetaClient.getStorageConf()),
             dataWriteConfig.getMetadataConfig(), dataWriteConfig.getViewStorageConfig(), dataWriteConfig.getCommonConfig(),
             unused -> tableMetadata).getFileSystemView(dataMetaClient);
-    fileSystemViewForCommittedFiles.getLatestMergedFileSlicesBeforeOrOn(partitionName, maxInstantTime)
+    FileSystemViewStorageType storageType = dataWriteConfig.getViewStorageConfig().getStorageType();
+    // the timeline server serves each partition on its own; a request for the whole batch would carry every partition path
+    if (storageType != FileSystemViewStorageType.REMOTE_FIRST && storageType != FileSystemViewStorageType.REMOTE_ONLY) {
+      fileSystemViewForCommittedFiles.loadPartitions(partitions);
+    }
+    partitions.forEach(partitionName -> fileSystemViewForCommittedFiles.getLatestMergedFileSlicesBeforeOrOn(partitionName, maxInstantTime)
         .forEach(fileSlice -> {
           if (fileSlice.getBaseFile().isPresent()) {
             consolidatedPathInfos.add(getBaseFileStoragePathInfo(fileSlice.getBaseFile().get()));
           }
           fileSlice.getLogFiles().forEach(logFile -> consolidatedPathInfos.add(getLogFileStoragePathInfo(logFile)));
-        });
+        }));
     SpillableMapBasedFileSystemView consolidatedFileSystemView = new SpillableMapBasedFileSystemView(
-        tableMetadata, dataMetaClient, dataMetaClient.getActiveTimeline(),
-        consolidatedPathInfos, dataWriteConfig.getViewStorageConfig(), dataWriteConfig.getCommonConfig());
+        dataMetaClient, dataMetaClient.getActiveTimeline(), consolidatedPathInfos, dataWriteConfig.getViewStorageConfig(), dataWriteConfig.getCommonConfig());
+    try {
+      Map<String, Set<String>> filesToFetchColumnStats = new HashMap<>();
+      partitions.forEach(partitionName -> {
+        Set<String> fileGroupIdsToReplace = fileGroupIdsToReplaceMap.getOrDefault(partitionName, Collections.emptySet());
+        Set<String> filesWithColumnStats = writeStatsByPartition.get(partitionName).stream()
+            .map(stat -> new StoragePath(stat.getPath()).getName()).collect(Collectors.toSet());
+        // Collect column metadata of each file that does not have column stats provided by the write stat in the commit metadata
+        filesToFetchColumnStats.put(partitionName, consolidatedFileSystemView.getLatestMergedFileSlicesBeforeOrOnIncludingInflight(partitionName, maxInstantTime, instantTime)
+            // Inflight replacement commits can still expose the old groups in the view.
+            .filter(fileSlice -> !fileGroupIdsToReplace.contains(fileSlice.getFileId()))
+            .flatMap(fileSlice -> Stream.concat(
+                Stream.of(fileSlice.getBaseFile().map(HoodieBaseFile::getFileName).orElse(null)),
+                fileSlice.getLogFiles().map(HoodieLogFile::getFileName)))
+            .filter(e -> Objects.nonNull(e) && !filesWithColumnStats.contains(e))
+            .collect(Collectors.toSet()));
+      });
+      return filesToFetchColumnStats;
+    } finally {
+      consolidatedFileSystemView.close();
+    }
+  }
 
-    Set<String> fileGroupIdsToReplace = fileGroupIdsToReplaceMap.getOrDefault(partitionName, Collections.emptySet());
-    Set<String> filesWithColumnStats = partitionedWriteStat.stream()
-        .map(stat -> new StoragePath(stat.getPath()).getName()).collect(Collectors.toSet());
-    // Collect column metadata of each file that does not have column stats provided by the write stat in the commit metadata
-    return consolidatedFileSystemView.getLatestMergedFileSlicesBeforeOrOnIncludingInflight(partitionName, maxInstantTime, instantTime)
-        // Inflight replacement commits can still expose the old groups in the view.
-        .filter(fileSlice -> !fileGroupIdsToReplace.contains(fileSlice.getFileId()))
-        .flatMap(fileSlice -> Stream.concat(
-            Stream.of(fileSlice.getBaseFile().map(HoodieBaseFile::getFileName).orElse(null)),
-            fileSlice.getLogFiles().map(HoodieLogFile::getFileName)))
-        .filter(e -> Objects.nonNull(e) && !filesWithColumnStats.contains(e))
-        .collect(Collectors.toSet());
+  /**
+   * Reads the column stats of the given files from a column stats partition of the metadata table, with one lookup
+   * for all partitions.
+   *
+   * @param broadcastScope  scope to broadcast the file names in
+   * @param indexPartition  metadata table partition holding the column stats
+   * @param filesByPartition names of the files to read the column stats of, by data table partition
+   * @param columnsToIndex  columns to read the stats of
+   * @return pairs of the data table partition and the column stats of one column of one file
+   */
+  public static HoodiePairData<String, HoodieColumnRangeMetadata<Comparable>> readColumnStatsOfFiles(HoodieEngineContext engineContext,
+                                                                                                      HoodieBroadcastScope broadcastScope,
+                                                                                                      HoodieTableMetadata tableMetadata,
+                                                                                                      String indexPartition,
+                                                                                                      Map<String, Set<String>> filesByPartition,
+                                                                                                      List<String> columnsToIndex) {
+    List<ColumnStatsIndexPrefixRawKey> keyPrefixes = new ArrayList<>();
+    Map<String, String> partitionByKeyPrefix = new HashMap<>();
+    filesByPartition.forEach((partition, files) -> {
+      if (!files.isEmpty()) {
+        HoodieTableMetadataUtil.generateColumnStatsKeys(columnsToIndex, partition).forEach(keyPrefix -> {
+          keyPrefixes.add(keyPrefix);
+          partitionByKeyPrefix.put(keyPrefix.encode(), partition);
+        });
+      }
+    });
+    if (keyPrefixes.isEmpty()) {
+      return engineContext.<Pair<String, HoodieColumnRangeMetadata<Comparable>>>emptyHoodieData().mapToPair(pair -> pair);
+    }
+    Set<Integer> keyPrefixLengths = partitionByKeyPrefix.keySet().stream().map(String::length).collect(Collectors.toSet());
+    HoodieBroadcast<Map<String, Set<String>>> filesByPartitionBroadcast = broadcastScope.broadcast(filesByPartition);
+    HoodieBroadcast<Map<String, String>> partitionByKeyPrefixBroadcast = broadcastScope.broadcast(partitionByKeyPrefix);
+    return tableMetadata.getRecordsByKeyPrefixes(HoodieListData.lazy(keyPrefixes), indexPartition, false)
+        .flatMap(record -> {
+          Option<HoodieMetadataColumnStats> columnStats = record.getData().getColumnStatMetadata();
+          if (!columnStats.isPresent()) {
+            return Collections.<Pair<String, HoodieColumnRangeMetadata<Comparable>>>emptyIterator();
+          }
+          String partition = getPartitionOfKey(record.getRecordKey(), keyPrefixLengths, partitionByKeyPrefixBroadcast.value());
+          if (partition == null || !filesByPartitionBroadcast.value().get(partition).contains(columnStats.get().getFileName())) {
+            return Collections.<Pair<String, HoodieColumnRangeMetadata<Comparable>>>emptyIterator();
+          }
+          return Collections.singletonList(Pair.of(partition, HoodieColumnRangeMetadata.fromColumnStats(columnStats.get()))).iterator();
+        })
+        .mapToPair(pair -> pair);
+  }
+
+  private static String getPartitionOfKey(String key, Set<Integer> keyPrefixLengths, Map<String, String> partitionByKeyPrefix) {
+    for (int keyPrefixLength : keyPrefixLengths) {
+      if (key.length() >= keyPrefixLength) {
+        String partition = partitionByKeyPrefix.get(key.substring(0, keyPrefixLength));
+        if (partition != null) {
+          return partition;
+        }
+      }
+    }
+    return null;
   }
 
   /**

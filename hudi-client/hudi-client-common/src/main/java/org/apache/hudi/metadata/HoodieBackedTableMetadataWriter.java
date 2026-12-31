@@ -27,6 +27,7 @@ import org.apache.hudi.avro.model.HoodieRollbackMetadata;
 import org.apache.hudi.client.BaseHoodieWriteClient;
 import org.apache.hudi.client.RunsTableService;
 import org.apache.hudi.client.WriteStatus;
+import org.apache.hudi.common.data.HoodieBroadcastScope;
 import org.apache.hudi.common.data.HoodieData;
 import org.apache.hudi.common.data.HoodieListData;
 import org.apache.hudi.common.engine.EngineType;
@@ -1004,12 +1005,15 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
 
     List<HoodieWriteStat> allWriteStats = new ArrayList<>(partialWriteStats);
     // update metadata for left over partitions which does not have streaming writes support.
-    allWriteStats.addAll(prepareAndWriteToNonStreamingPartitions(metadata, instantTime).map(WriteStatus::getStat).collectAsList());
+    try (HoodieBroadcastScope broadcastScope = new HoodieBroadcastScope(engineContext)) {
+      allWriteStats.addAll(prepareAndWriteToNonStreamingPartitions(metadata, instantTime, broadcastScope).map(WriteStatus::getStat).collectAsList());
+    }
     getWriteClient().commitStats(instantTime, allWriteStats, Option.empty(), HoodieTimeline.DELTA_COMMIT_ACTION,
         Collections.emptyMap(), Option.empty());
   }
 
-  private HoodieData<WriteStatus> prepareAndWriteToNonStreamingPartitions(HoodieCommitMetadata commitMetadata, String instantTime) {
+  private HoodieData<WriteStatus> prepareAndWriteToNonStreamingPartitions(HoodieCommitMetadata commitMetadata, String instantTime,
+                                                                          HoodieBroadcastScope broadcastScope) {
     // The partitions the streaming write covered are those of the table config it was set up with
     Set<MetadataPartitionType> streamedPartitionTypes = new HashSet<>(getStreamingMetadataPartitionsToUpdate().getLeft());
     // This writer was created before the data write ran, and the async indexer can have started to build an index since.
@@ -1020,9 +1024,9 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
     dataMetaClient.reloadIndexMetadata();
     initMetadataReader();
     Set<String> partitionsToUpdate = getNonStreamingMetadataPartitionsToUpdate(streamedPartitionTypes);
-    List<IndexPartitionAndRecords> mdtPartitionsAndUnTaggedRecords = new ArrayList<>(new BatchMetadataConversionFunction(instantTime, commitMetadata, partitionsToUpdate)
-        .convertMetadata());
-    mdtPartitionsAndUnTaggedRecords.addAll(buildUpdatesOfIndexesCreatedDuringWrite(commitMetadata, instantTime, mdtPartitionsAndUnTaggedRecords));
+    List<IndexPartitionAndRecords> mdtPartitionsAndUnTaggedRecords = new ArrayList<>(new BatchMetadataConversionFunction(instantTime, commitMetadata, partitionsToUpdate,
+        broadcastScope).convertMetadata());
+    mdtPartitionsAndUnTaggedRecords.addAll(buildUpdatesOfIndexesCreatedDuringWrite(commitMetadata, instantTime, mdtPartitionsAndUnTaggedRecords, broadcastScope));
 
     // write to mdt table for non-streaming mdt partitions
     Pair<HoodieData<HoodieRecord>, List<HoodieFileGroupId>> taggedRecords = tagRecordsWithLocation(mdtPartitionsAndUnTaggedRecords, false);
@@ -1045,10 +1049,12 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
    * @param commitMetadata      metadata of the commit
    * @param instantTime         instant time of the commit
    * @param nonStreamingUpdates updates of the partitions without streaming writes, whose partitions are not built again
+   * @param broadcastScope      scope of the broadcasts of the updates, released once the updates are written
    * @return the updates of the secondary and expression index partitions of the table that the commit did not update yet
    */
   private List<IndexPartitionAndRecords> buildUpdatesOfIndexesCreatedDuringWrite(HoodieCommitMetadata commitMetadata, String instantTime,
-                                                                                 List<IndexPartitionAndRecords> nonStreamingUpdates) {
+                                                                                 List<IndexPartitionAndRecords> nonStreamingUpdates,
+                                                                                 HoodieBroadcastScope broadcastScope) {
     if (!streamedSecondaryIndexPartitions.isPresent()) {
       return Collections.emptyList();
     }
@@ -1070,7 +1076,8 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
       metadata.reset();
     }
     HoodieTableMetaClient reloadedDataMetaClient = HoodieTableMetaClient.reload(dataMetaClient);
-    IndexUpdateContext updateContext = IndexUpdateContext.of(instantTime, getTableMetadata(), Lazy.lazily(() -> getMetadataView()), commitMetadata);
+    IndexUpdateContext updateContext = IndexUpdateContext.of(instantTime, getTableMetadata(), Lazy.lazily(() -> getMetadataView()), commitMetadata,
+        Option.of(broadcastScope));
     Set<String> secondaryIndexPartitions = partitionsNotUpdated.stream()
         .filter(partition -> partition.startsWith(PARTITION_NAME_SECONDARY_INDEX_PREFIX)).collect(Collectors.toSet());
     Set<String> expressionIndexPartitions = partitionsNotUpdated.stream()
@@ -1156,7 +1163,10 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
     checkClusteringKeepsRecordKeys(commitMetadata);
     mayBeReinitMetadataReader();
     maybeInitializeNewFileGroupsForPartitionedRLI(commitMetadata, instantTime);
-    processAndCommit(instantTime, new BatchMetadataConversionFunction(instantTime, commitMetadata, getMetadataPartitionsToUpdate()));
+    // the broadcasts of the index updates are released once the updates are written
+    try (HoodieBroadcastScope broadcastScope = new HoodieBroadcastScope(engineContext)) {
+      processAndCommit(instantTime, new BatchMetadataConversionFunction(instantTime, commitMetadata, getMetadataPartitionsToUpdate(), broadcastScope));
+    }
     closeInternal();
   }
 
@@ -1241,10 +1251,14 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
     private final HoodieCommitMetadata commitMetadata;
     private final String instantTime;
     private final Set<String> partitionsToUpdate;
-    public BatchMetadataConversionFunction(String instantTime, HoodieCommitMetadata commitMetadata, Set<String> partitionsToUpdate) {
+    private final HoodieBroadcastScope broadcastScope;
+
+    public BatchMetadataConversionFunction(String instantTime, HoodieCommitMetadata commitMetadata, Set<String> partitionsToUpdate,
+                                           HoodieBroadcastScope broadcastScope) {
       this.instantTime = instantTime;
       this.commitMetadata = commitMetadata;
       this.partitionsToUpdate = partitionsToUpdate;
+      this.broadcastScope = broadcastScope;
     }
 
     @Override
@@ -1258,7 +1272,7 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
                 String.format("Index partition type %s should be included in the enabled index partitions: %s",
                     partitionType, enabledIndexerMap.keySet()));
             return indexer.buildUpdate(IndexUpdateContext.of(instantTime, getTableMetadata(),
-                Lazy.lazily(() -> getMetadataView()), commitMetadata)).stream();
+                Lazy.lazily(() -> getMetadataView()), commitMetadata, Option.of(broadcastScope))).stream();
           }).collect(Collectors.toList());
     }
   }
@@ -1644,10 +1658,13 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
     }
     final int fileGroupCount = fileSlices.size();
     ValidationUtils.checkArgument(fileGroupCount > 0, String.format("FileGroup count for MDT partition %s should be > 0", partitionPath));
+    final List<HoodieRecordLocation> fileGroupLocations = fileSlices.stream()
+        .map(slice -> new HoodieRecordLocation(slice.getBaseInstantTime(), slice.getFileId()))
+        .collect(Collectors.toList());
     return r -> {
-      FileSlice slice = fileSlices.get(mappingFunction.apply(r.getRecordKey(), fileGroupCount));
+      HoodieRecordLocation location = fileGroupLocations.get(mappingFunction.apply(r.getRecordKey(), fileGroupCount));
       r.unseal();
-      r.setCurrentLocation(new HoodieRecordLocation(slice.getBaseInstantTime(), slice.getFileId()));
+      r.setCurrentLocation(new HoodieRecordLocation(location.getInstantTime(), location.getFileId()));
       r.seal();
       return r;
     };
