@@ -226,11 +226,24 @@ class TestDiagnostics(unittest.TestCase):
         self.assertIn("type", row[3])
         self.assertIn("schemas", row[4][0])
 
+    def test_lock_failure_during_rollback(self):
+        trace = (
+            "HoodieRollbackException: Failed to rollback table commits 123\n"
+            " at org.apache.hudi.client.BaseHoodieTableServiceClient.rollback(Client.java:1320)\n"
+            "Caused by: java.lang.IllegalArgumentException: ALREADY_ACQUIRED\n"
+            " at org.apache.hudi.common.util.ValidationUtils.checkArgument(ValidationUtils.java:40)\n"
+            " at org.apache.hudi.hive.HiveMetastoreBasedLockProvider.acquireLock(HiveMetastoreBasedLockProvider.java:136)"
+        )
+        result = self.invoke("failure_classify", stdin=trace)
+        self.assertEqual(result["columns"][0], "pattern")
+        self.assertEqual(result["rows"][0][0], "HUDI-RCA-006")
+        self.assertIn("Unverified", result["notes"][0])
+
     def test_stack_trace_corpus(self):
         corpus = (SCRIPTS.parent / "references/test-corpus.md").read_text(encoding="utf-8")
         # The script covers a subset of the full skill. Unimplemented variants
         # may abstain, but any positive match must agree with the catalog.
-        manual_cases = {3, 8, 9, 13, 15, 18, 19, 22, 23}
+        manual_cases = {3, 8, 9, 13, 18, 19, 22, 23}
         tested = set()
         for line in corpus.splitlines():
             if not re.match(r"^\| \d+ \|", line):

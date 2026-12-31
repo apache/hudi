@@ -42,17 +42,15 @@ would settle it.
 
 ## Install
 
-Copy this directory into your Claude Code skills location:
+The classifier uses the shared list in `knowledge-base/lists`.
+Run from the root of a Hudi checkout. Set `DEST=.claude` for a project install.
 
 ```bash
-# From the root of a Hudi checkout.
+DEST="$HOME/.claude"
 SKILL=hudi-ai-operator/skills/hudi-rca
-
-# User-level (available in every project)
-mkdir -p ~/.claude/skills && cp -r "$SKILL" ~/.claude/skills/
-
-# Or project-level, in the repo where your pipelines live
-mkdir -p .claude/skills && cp -r "$SKILL" .claude/skills/
+mkdir -p "$DEST/skills"
+cp -R "$SKILL" "$DEST/skills/"
+cp -R hudi-ai-operator/knowledge-base "$DEST/"
 ```
 
 Then in Claude Code:

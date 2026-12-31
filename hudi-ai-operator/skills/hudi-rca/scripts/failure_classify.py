@@ -26,13 +26,20 @@ import re
 import sys
 from pathlib import Path
 
-from diagnostic_cli import Parser, result, run
+from diagnostic_cli import DiagnosticError, Parser, result, run
 
-CATALOG = Path(__file__).with_name("failure-patterns.json")
+CATALOG = Path(__file__).resolve().parents[3] / "knowledge-base/lists/failure-patterns.json"
 
 
 def classify(text):
-    entries = json.loads(CATALOG.read_text(encoding="utf-8"))
+    try:
+        entries = json.loads(CATALOG.read_text(encoding="utf-8"))["entries"]
+    except FileNotFoundError:
+        raise DiagnosticError(
+            "CATALOG_MISSING",
+            "Missing knowledge-base/lists/failure-patterns.json.",
+            "Install the knowledge-base directory alongside skills.",
+        ) from None
     for depth, cause in enumerate(reversed(text.split("Caused by:"))):
         # A bare wrapper class adds no context to an unmatched cause.
         if depth and re.fullmatch(r"[\w.$]+", cause.strip()):
@@ -56,7 +63,9 @@ def main():
     columns = ["pattern", "phase", "debugger", "cause", "mitigations"]
     if not match:
         return result(columns, [], notes=["Unclassified. Check the innermost cause and first Hudi frame."])
-    return result(columns, [[match[key] for key in columns]])
+    notes = ["Unverified pattern. Confirm it against the failure catalog."] if match.get("verified") is False else []
+    row = [match["id"], *(match[key] for key in columns[1:])]
+    return result(columns, [row], notes=notes)
 
 
 if __name__ == "__main__":
