@@ -726,8 +726,7 @@ object HoodieProcedureFilterUtils {
    *
    * Decimal pairs go through Spark's own precision rules, which likewise only moved between the
    * majors: 3.5.5 analysis/DecimalPrecision.scala, 4.1.1 analysis/DecimalPrecisionTypeCoercion
-   * .scala. Parity for a comparison whose common precision would exceed 38 is not settled here;
-   * see HUDI #19860.
+   * .scala.
    */
   private def findWiderNumericType(types: Seq[DataType]): Option[DataType] = {
     if (SQLConf.get.ansiEnabled) {
