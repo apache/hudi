@@ -160,6 +160,14 @@ public class TestRowDataKeyGens {
     assertThat(RowDataKeyGen.instance(conf, TestConfigurations.ROW_TYPE).getRecordKey(rowData), is("id1"));
   }
 
+  @ParameterizedTest
+  @ValueSource(strings = {"missing", "partition,missing"})
+  void testMissingPartitionFieldFailsDuringInitialization(String partitionFields) {
+    Configuration conf = TestConfigurations.getDefaultConf("path1");
+    conf.set(FlinkOptions.PARTITION_PATH_FIELD, partitionFields);
+    assertThrows(IndexOutOfBoundsException.class, () -> RowDataKeyGens.instance(conf, TestConfigurations.ROW_TYPE));
+  }
+
   @Test
   void testComplexKeyAndPartition() {
     Configuration conf = TestConfigurations.getDefaultConf("path1");

@@ -45,6 +45,7 @@ import org.junit.jupiter.params.provider.CsvSource;
 
 import java.io.IOException;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -201,6 +202,13 @@ public class TestKeyGenUtils {
     // tough case with a lot of ',' and ':'
     String[] s4 = KeyGenUtils.extractRecordKeysByFields("id1:1,,,id2:2024-10-22 14:11:53.023,id3:,,3,id4:::1:2::4::", fields);
     Assertions.assertArrayEquals(new String[] {"1,,", "2024-10-22 14:11:53.023", ",,3", "::1:2::4::"}, s4);
+  }
+
+  @Test
+  void testSkipTrailingKeyFieldContainingColon() {
+    String[] keys = Assertions.assertTimeoutPreemptively(Duration.ofSeconds(5),
+        () -> KeyGenUtils.extractRecordKeysByFields("uuid:id1,name:x:y", Collections.singletonList("uuid")));
+    Assertions.assertArrayEquals(new String[] {"id1"}, keys);
   }
 
   @Test

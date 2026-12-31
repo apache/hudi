@@ -26,6 +26,8 @@ import org.apache.hudi.common.util.collection.Pair;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieNotSupportedException;
 
+import org.apache.flink.configuration.CheckpointingOptions;
+import org.apache.flink.configuration.ConfigOption;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.configuration.ReadableConfig;
 import org.apache.flink.core.memory.ManagedMemoryUseCase;
@@ -64,6 +66,8 @@ import static org.apache.hudi.common.schema.internal.action.TableChange.ColumnPo
  * Adapter utils.
  */
 public class Utils {
+  public static final ConfigOption<Boolean> ENABLE_UNALIGNED = CheckpointingOptions.ENABLE_UNALIGNED;
+
   /**
    * Position of the comparator among the constructor parameters of {@code BinaryExternalSorter}.
    */

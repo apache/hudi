@@ -26,8 +26,12 @@ import org.apache.flink.table.connector.source.lookup.LookupFunctionProvider;
 public class LookupRuntimeProviderFactory {
 
   public static LookupRuntimeProvider create(HoodieLookupFunction function, boolean enableAsync) {
+    return create(LookupFunctionProvider.of(function), enableAsync);
+  }
+
+  public static LookupRuntimeProvider create(LookupFunctionProvider provider, boolean enableAsync) {
     return enableAsync
-        ? AsyncLookupFunctionProvider.of(new AsyncLookupFunctionWrapper(function))
-        : LookupFunctionProvider.of(function);
+        ? (AsyncLookupFunctionProvider) () -> new AsyncLookupFunctionWrapper(provider.createLookupFunction())
+        : provider;
   }
 }
