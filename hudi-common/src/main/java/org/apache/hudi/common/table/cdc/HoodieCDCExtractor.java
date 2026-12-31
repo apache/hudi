@@ -311,7 +311,7 @@ public class HoodieCDCExtractor {
         }
       } else {
         // this is a log file
-        Option<FileSlice> beforeFileSliceOpt = getDependentFileSliceForLogFile(fileGroupId, instant, path);
+        Option<FileSlice> beforeFileSliceOpt = getDependentFileSliceForLogFile(fileGroupId, instant, path, writeStat.getPrevCommit());
         cdcFileSplit = new HoodieCDCFileSplit(instantTs, LOG_FILE, path, beforeFileSliceOpt, Option.empty());
       }
     } else {
@@ -350,7 +350,8 @@ public class HoodieCDCExtractor {
   private Option<FileSlice> getDependentFileSliceForLogFile(
       HoodieFileGroupId fgId,
       HoodieInstant instant,
-      String currentLogFile) {
+      String currentLogFile,
+      String prevCommit) {
     StoragePath partitionPath = FSUtils.constructAbsolutePath(basePath, fgId.getPartitionPath());
     if (instant.getAction().equals(DELTA_COMMIT_ACTION)) {
       String currentLogFileName = new StoragePath(currentLogFile).getName();
@@ -385,6 +386,11 @@ public class HoodieCDCExtractor {
               });
           if (baseFile == null && lastBaseFile.get() != null) {
             baseFile = new HoodieBaseFile(storage.getPathInfo(new StoragePath(partitionPath, lastBaseFile.get())));
+          } else if (baseFile == null && filesToCompact.isEmpty()
+              && !metaClient.getActiveTimeline().getDeltaCommitTimeline().containsInstant(prevCommit)) {
+            // the file slice starts from a compaction that was pending at the time of the write and has completed since,
+            // use the base file it wrote
+            baseFile = getOrCreateFsView().getBaseFileOn(fgId.getPartitionPath(), prevCommit, fgId.getFileId()).orElse(null);
           }
           logFilePaths.addAll(filesToCompact);
           List<HoodieLogFile> logFiles = storage.listDirectEntries(logFilePaths).stream()
