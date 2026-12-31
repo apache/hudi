@@ -43,9 +43,10 @@ python3 -B -m unittest discover -s hudi-ai-operator/tests/skills/hudi-optimizer 
 | layout-tuning | 50 GB of products, updates anywhere, daily batch | Copy-on-write. Default file sizes |
 | index-selection | Append-only table | Leaves the index out |
 | index-selection | 1 billion orders, partitioned by a status that changes | Global record-level index, 89 file groups for minimum and maximum. Asks what happens to the old copy |
+| index-selection | 20 billion orders with a unique id, 50 million new ones per day, daily partitions on an order date that never changes, too large for `BLOOM` | Partitioned record-level index. 4 file groups per partition for minimum and maximum, sized from one busy day |
 | index-selection | 20 million records, stable date partitions | `SIMPLE`. Says a record-level index can be added later |
-| index-selection | Future size unknown. 200 million records today, 1 million new ones per day | Plans for about 1.2 billion records, marks it as an estimate and recommends a regular `index-check` |
-| index-selection | 4 TB expected in three years, about 1 KB stored per record | Plans for about 4 billion records and shows the calculation |
+| index-selection | No partitions, future size unknown. 200 million records today, 1 million new ones per day | Plans for about 1.2 billion records, marks it as an estimate and recommends a regular `index-check` |
+| index-selection | No partitions, 4 TB expected in three years, about 1 KB stored per record | Plans for about 4 billion records and shows the calculation |
 | index-selection | Large table, and no size, count or growth is known | Loads the first data without the index, then sizes it from the real count |
 | index-selection | The user asks for `BUCKET`, orders grow every day | Advises against it, because the bucket count is fixed |
 | table-service-tuning | 2 TB merge-on-read, Hudi Streamer, commits every 10 minutes, 3-day lookback | Compaction stays in the job, `hoodie.compaction.target.io` raised, about 80 hours retained, about 480 commits |
