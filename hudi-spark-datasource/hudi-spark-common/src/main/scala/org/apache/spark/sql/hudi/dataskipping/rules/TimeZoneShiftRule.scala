@@ -17,16 +17,18 @@
 
 package org.apache.spark.sql.hudi.dataskipping.rules
 
-import org.apache.spark.sql.catalyst.expressions.{Expression, FromUTCTimestamp, Literal, ToUTCTimestamp}
+import org.apache.spark.sql.catalyst.expressions.{And, Expression, FromUTCTimestamp, GreaterThanOrEqual, LessThanOrEqual, Literal, ToUTCTimestamp}
 import org.apache.spark.sql.hudi.dataskipping.{Increasing, RangeRule, Step, TimeZones}
+import org.apache.spark.sql.types.TimestampType
 
 /**
  * Time zone shifts: `FromUTCTimestamp`, `ToUTCTimestamp`.
  *
- * Shared guard: [[isFixedOffsetTimeZone]], a literal time zone whose offset never changes.
+ * Fixed-offset zones are safe across all files. For a historically variable zone without
+ * recurring transitions, FromUTCTimestamp is also increasing over a file entirely in its
+ * final offset period. ToUTCTimestamp still requires a fixed-offset zone.
  *
- * NOTE: Both shift by the zone's offset at that time, so they only keep the ordering for a zone whose offset never
- *       changes, DST or historical. Local time runs backwards when the offset drops (for ex, 05:30Z is 01:30 EDT but
+ * NOTE: Local time runs backwards when the offset drops (for ex, 05:30Z is 01:30 EDT but
  *       the later 06:10Z is 01:10 EST), and a local time in the gap of a rising offset shifts past later ones (for ex,
  *       02:30 maps to 07:30Z but the later 03:00 to 07:00Z)
  */
@@ -35,6 +37,13 @@ object TimeZoneShiftRule extends RangeRule {
   override def steps(term: Expression): Seq[Step] = term match {
     case FromUTCTimestamp(timestamp, timeZone) if isFixedOffsetTimeZone(timeZone) =>
       Seq(Step(term, timestamp, Increasing, fileGuard = None, partial = false))
+    case FromUTCTimestamp(timestamp, Literal(timeZone, _)) if timeZone != null =>
+      TimeZones.finalOffsetUtcBounds(timeZone.toString).toSeq.map { case (start, end) =>
+        val guard: Step.Guard = range => And(
+          GreaterThanOrEqual(range.lo, Literal(start, TimestampType)),
+          LessThanOrEqual(range.hi, Literal(end, TimestampType)))
+        Step(term, timestamp, Increasing, fileGuard = Some(guard), partial = false)
+      }
     case ToUTCTimestamp(timestamp, timeZone) if isFixedOffsetTimeZone(timeZone) =>
       Seq(Step(term, timestamp, Increasing, fileGuard = None, partial = false))
 
