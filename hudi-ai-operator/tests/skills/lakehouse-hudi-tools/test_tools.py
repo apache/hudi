@@ -297,8 +297,10 @@ class WriterPropsSecretsTest(unittest.TestCase):
         entries, _ = importlib.import_module("writer_props_read").parse_flink_with(text)
         self.assertLess(time.monotonic() - start, 3)
         self.assertEqual((entries[0], entries[-1]), (("k0", "v", 2, 1), ("k59999", "v", 60001, 1)))
-        for text in ("'", "/*", "''a", "'a'=", "--", "' --", "WITH (", "'k'=''a", "#", "('"):
-            for clause in ("", "WITH ("):
+        for text in ("'", "/*", "''a", "'a'=", "--", "' --", "WITH (", "'k'=''a", "#", "('", "/* ",
+                     "-- ", " ", "\t\n", "WITH ('", "with ( /* ", "a.", "; SET a.",
+                     "-- a ", "' /* ", "'a' /* ", "'a' -- ", "'a' /**/ "):
+            for clause in ("", "WITH (", "don't ", "WITH ('a'='b', "):
                 start = time.monotonic()
                 importlib.import_module("writer_props_read").parse_flink_with(
                     clause + text * (200000 // len(text)))
@@ -326,11 +328,55 @@ class WriterPropsSecretsTest(unittest.TestCase):
                 self.assertEqual([(r["key"], r["value"], r["effective"]) for r in rows], expected)
                 self.assertEqual("warnings" in out, len(expected) > 2)
 
+    def test_text_around_flink_sql_hides_no_option(self):
+        table = "CREATE TABLE t (id INT) WITH (\n 'connector' = 'hudi',\n 'path' = 'p'\n);\n"
+        line = table.replace("\n", " ")
+        options = [("connector", "hudi"), ("path", "p")]
+        hint = "INSERT INTO t /*+ OPTIONS('write.tasks'='4') */ SELECT 1;"
+        for text, expected in (
+                ("It reads s3://landing/events/* and writes:\n" + table, options),
+                ("hdfs dfs -ls /data/t/*\n" + table + hint, options + [("write.tasks", "4")]),
+                ("// input: s3://raw/2025/*/\nt.executeSql(\"\"\"\n" + table, options),
+                ("This is our DDL -- please check: " + line, options),
+                ("t.executeSql(\"%s\"); i--; t.executeSql(\"%s\");" % (line, line), options * 2),
+                ("conf.set(\"pipeline.name\", \"Bob's job\")\nt.execute_sql(\n" + table, options),
+                ("We run it with (I think it's fine) Flink:\n" + table, options),
+                ("Options (see 'a b' = 'c') below:\n" + table, options),
+                ("a comment that never ends /* here\n" + table, options),
+                ("# 'index.type' = 'OLD'\n// 'write.tasks' = '9'\n" + table, options),
+                ("Here's it, -- 'index.type' = 'X'\n" + table, options),
+                ("SET 'a.b' = 'c'; -- SET 'a.b' = 'old'\n" + table, [("a.b", "c")] + options),
+                ("-- CREATE TABLE u WITH (\n--  'path' = 'old'\n-- );\n" + table, options)):
+            with self.subTest(text):
+                _, rows = self.rows(text)
+                self.assertEqual([(r["key"], r["value"]) for r in rows], expected)
+                self.assertEqual({r["source_format"] for r in rows}, {"flink-with"})
+
+    def test_a_flink_option_with_a_comment_inside(self):
+        _, rows = self.rows("CREATE TABLE t (id INT) WITH (\n 'index.type' = -- it's a bucket\n"
+                            " 'BUCKET', 'connector' /* c */ = 'hudi', 'path' = 'p')")
+        self.assertEqual([(r["key"], r["value"], r["line"]) for r in rows], [
+            ("index.type", "BUCKET", 2), ("connector", "hudi", 3), ("path", "p", 3)])
+
+    def test_quoted_options_do_not_hide_other_settings(self):
+        hint = "SELECT * FROM a /*+ OPTIONS('x' = 'y') */"
+        out, rows = self.rows("SET hoodie.a.b=1;\nSET hoodie.c=2;\n"
+                              "CREATE TABLE t (id INT) USING hudi OPTIONS ('type' = 'mor');\n")
+        self.assertEqual([(r["key"], r["value"]) for r in rows],
+                         [("hoodie.a.b", "1"), ("hoodie.c", "2")])
+        self.assertIn("1 line(s) not understood", out["warnings"][0])
+        _, rows = self.rows("SET hoodie.a.b=1;\nALTER TABLE t SET ('x.y' = 'z');\n")
+        self.assertEqual([r["key"] for r in rows], ["hoodie.a.b"])
+        _, rows = self.rows("hoodie.table.name=t\nhoodie.sql=%s\nhoodie.b=1\n" % hint)
+        self.assertEqual([(r["key"], r["value"]) for r in rows],
+                         [("hoodie.table.name", "t"), ("hoodie.sql", hint), ("hoodie.b", "1")])
+
     def test_a_large_paste_is_detected_and_read_in_linear_time(self):
-        for text in ("''a", "'k'=''a", "'", "'k' = "):
+        for text in ("''a", "'k'=''a", "'", "'k' = ", "/* ", "--", "a.", "a.b "):
             with self.subTest(text):
                 start = time.monotonic()
                 self.rows("WITH (" + text * (400000 // len(text)))
+                self.rows("don't " + text * (400000 // len(text)) + "\nWITH ('a'='b')")
                 self.assertLess(time.monotonic() - start, 10)
 
     def test_flink_session_settings_are_apart_from_table_options(self):
@@ -440,6 +486,11 @@ class EnvironmentCheckTest(unittest.TestCase):
             for component in ("spark_master", "hudi_spark_extension"):
                 self.assertEqual(rows[component], (
                     "error", "cannot read %s/spark-defaults.conf: Permission denied" % conf))
+            # nor files in a folder that cannot be opened
+            Path(conf).chmod(0)
+            folder, _ = call("environment_check", "--no-cache")
+            Path(conf).chmod(0o700)
+            self.assertEqual({r[0]: (r[1], r[3]) for r in folder["rows"]}, rows)
             os.environ["MASTER"] = "yarn"
             out, _ = call("environment_check", "--no-cache")
             self.assertIn(["spark_master", "available", None, "yarn"], out["rows"])

@@ -40,18 +40,23 @@ import lakehouse_tool as lt
 COLUMNS = ["key", "value", "scope", "source_format", "line", "effective", "redacted"]
 MAX_BYTES = 1 << 20
 FORMATS = ("auto", "properties", "spark-submit", "sql-set", "flink-with", "json")
-FLINK_PAIR = re.compile(r"'((?:[^']|'')+)'\s*=\s*'((?:[^']|'')*)'")
-# WITH of a table, OPTIONS of a hint, or SET of ALTER TABLE.
+_GAP = r"\s*(?:(?:--[^\n]*\n|/\*[^*]*\*/)\s*)?"      # a comment can stand beside the =
+FLINK_PAIR = re.compile(r"'((?:[^']|'')+)'" + _GAP + "=" + _GAP + r"'((?:[^']|'')*)'")
+# What can open the options of a table: WITH, OPTIONS of a hint, or SET of ALTER TABLE. The text
+# around the SQL can be prose or code with the same words, so a clause counts only when the first
+# quoted text in it is an option.
 _CLAUSE = r"(?P<clause>\b(?i:WITH|OPTIONS|SET)\s*\()"
-_COMMENT = r"--[^\n]*|/\*(?!\+)(?s:.*?)(?:\*/|\Z)"     # /*+ starts a hint
-# Outside a clause the text can be prose or code, whose apostrophes open no string. A pair there
-# is a session setting: SET 'key' = 'value'.
+_BLOCK = r"(?P<block>(?<![^\s;,()])/\*(?!\+))"      # not the hint /*+, nor the path a/*
 _PLAIN_PAIR = r"'(?P<key>[\w.\-]{1,200})'\s*=\s*'"
-FLINK_OUTSIDE = re.compile(r"(?P<comment>" + _COMMENT + r")|`[^`\n(]*`|" + _PLAIN_PAIR +
-                           r"(?P<value>(?:[^']|'')*)'|" + _CLAUSE + r"|(?P<quote>')|\n")
+# Outside a clause: a commented-out line, a comment after something else on its line, a setting
+# such as SET 'key' = 'value'.
+FLINK_OUTSIDE = re.compile(r"(?m)^[ \t]*(?:--|//|#)[^\n]*|(?P<dashes>(?<![^\s;,)])--)|" + _BLOCK +
+                           "|" + _PLAIN_PAIR + r"(?P<value>(?:[^']|'')*)'|" + _CLAUSE + r"|\n")
 # In a clause: an option, other quoted text, a comment of SQL or of the code around it, the end.
-FLINK_INSIDE = re.compile(FLINK_PAIR.pattern + r"|'(?:[^']|'')*'|(?P<comment>" + _COMMENT +
-                          r"|//[^\n]*|#[^\n]*)|(?P<end>[);])|" + _CLAUSE)
+FLINK_INSIDE = re.compile(FLINK_PAIR.pattern + r"|(?P<quote>')(?:(?:[^']|'')*')?|--[^\n]*|" +
+                          r"//[^\n]*|#[^\n]*|" + _BLOCK + r"|(?P<end>[);])|" + _CLAUSE)
+# A setting that is not a Flink table option: SET a.b=c, or a.b=c on its own line.
+UNQUOTED_SETTING = re.compile(r"(?im)(?:^|;)[ \t]*(?:SET[ \t]+)?[\w\-]+(?:\.[\w\-]+)+[ \t]*[=:]")
 SQL_SET = re.compile(r"^\s*SET\s+([^=\s]+)\s*=\s*(.*?)\s*$", re.IGNORECASE | re.DOTALL)
 # Keys that hold a credential without naming it a secret, beside the helper's secret keys.
 CREDENTIAL_KEY = re.compile(r"(?i)user[_.\-]?info|basic[_.\-]?auth|jaas[_.\-]?config")
@@ -89,7 +94,9 @@ def detect(text):
     if re.search(r"(^|\s)(--conf|--hoodie-conf|--props-override)(\s|=)", text) or \
             re.search(r"(?m)^\s*(spark-submit|spark-sql|pyspark)\b", text):
         return "spark-submit"
-    if re.search(_PLAIN_PAIR, text) and re.search(_CLAUSE, text):
+    if re.search(_PLAIN_PAIR, text) and (
+            re.search(r"\bWITH\s*\(", text, re.IGNORECASE) or
+            (re.search(_CLAUSE, text) and not UNQUOTED_SETTING.search(text))):
         return "flink-with"
     if any(SQL_SET.match(s) for line in text.splitlines() for s in statements(line)):
         return "sql-set"
@@ -300,9 +307,11 @@ def parse_sql_set(text):
 def parse_flink_with(text):
     """The options of every clause, as (key, value, line, clause), and the session settings, whose
     clause is 0. An option of one table does not replace the same option of another. Quotes count
-    only inside a clause, so an apostrophe in the text around the SQL hides no option, and
-    commented-out options are not read."""
-    entries, line, counted, clause, clauses, open_quote, pos = [], 1, 0, 0, 0, False, 0
+    only inside a clause, so an apostrophe in the text around the SQL hides no option. An option
+    that is commented out is not read."""
+    entries, line, counted, clause, clauses, pos = [], 1, 0, 0, 0, 0
+    empty = dashes = False                      # no option in the clause yet; -- on this line
+    last_close = text.rfind("*/")
 
     def add(offset, key, value):
         nonlocal line, counted
@@ -312,21 +321,24 @@ def parse_flink_with(text):
 
     while m := (FLINK_INSIDE if clause else FLINK_OUTSIDE).search(text, pos):
         pos = m.end()
-        if m.group("clause"):
+        if m.group("block"):
+            if pos <= last_close:               # without an end it is no comment
+                pos = text.index("*/", pos) + 2
+        elif m.group("clause"):
             clauses += 1
-            clause = clauses
-        elif clause:
-            if m.group("end"):
-                clause, open_quote = 0, False
-            elif m.group(1) is not None:
+            clause, empty = clauses, True
+        elif not clause:
+            if m.group("key") and not dashes:
+                add(m.start(), m.group("key"), m.group("value"))
+            dashes = m.group("dashes") is not None or (dashes and m.group() != "\n")
+        elif m.group("end"):
+            clause, dashes = 0, False
+        elif m.group("quote") or m.group(1) is not None:
+            if m.group(1) and (not empty or PLAIN_KEY.fullmatch(m.group(1))):
                 add(m.start(), m.group(1), m.group(2))
-        elif m.group("comment"):
-            if open_quote:
-                pos = m.start() + 2             # quoted text that holds -- or /*
-        elif m.group("key"):
-            add(m.start(), m.group("key"), m.group("value"))
-        else:                                   # a quote is followed within its line only
-            open_quote = m.group("quote") is not None and not open_quote
+                empty = False
+            elif empty:                         # prose or code: read on after its quote
+                clause, dashes, pos = 0, False, m.start() + 1
     return entries, []
 
 
