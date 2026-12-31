@@ -200,7 +200,7 @@ if name == 'kubectl' and 'exec' in args:
         self.assertIn(["minikube", "start", "--cpus", "4", "--memory", "10g"], calls)
         builds = [call for call in calls if call[:2] == ["docker", "build"]]
         self.assertEqual(len(builds), 1)
-        self.assertEqual(builds[0][2:4], ["-t", "hudi-lakehouse-spark-connect:4.1.3-hudi1.2.0"])
+        self.assertEqual(builds[0][2:4], ["-t", "hudi-lakehouse-spark-connect:4.1.3-hudi1.3.0-SNAPSHOT"])
         self.assert_connect_deployment(calls)
         self.assertNotIn("run-example.sh", result.stdout)
         self.assertFalse(any("exec" in call for call in calls))
@@ -216,7 +216,7 @@ if name == 'kubectl' and 'exec' in args:
         self.assertEqual(result.returncode, 0, result.stderr)
         builds = [call for call in calls if call[:2] == ["docker", "build"]]
         self.assertEqual(len(builds), 1)
-        self.assertIn("hudi-lakehouse-spark-connect:4.1.3-hudi1.2.0", builds[0])
+        self.assertIn("hudi-lakehouse-spark-connect:4.1.3-hudi1.3.0-SNAPSHOT", builds[0])
         self.assert_connect_deployment(calls)
 
     def test_build_failure_does_not_start_deployment(self):
@@ -257,7 +257,7 @@ if name == 'kubectl' and 'exec' in args:
         result, calls = self.run_fixture("--spark-connect", "--run-example", "--rebuild-jars")
         self.assertEqual(result.returncode, 0, result.stderr)
         images = [call[call.index("-t") + 1] for call in calls if call[:2] == ["docker", "build"]]
-        self.assertEqual(images, ["hudi-lakehouse-spark:3.5", "hudi-lakehouse-spark-connect:4.1.3-hudi1.2.0"])
+        self.assertEqual(images, ["hudi-lakehouse-spark:3.5", "hudi-lakehouse-spark-connect:4.1.3-hudi1.3.0-SNAPSHOT"])
         self.assertTrue(any(call[0] == "mvn" and "packaging/hudi-spark-bundle" in call for call in calls))
         self.assertFalse(any(call[0] == "mvn" and "packaging/hudi-spark-bundle" not in call for call in calls))
 

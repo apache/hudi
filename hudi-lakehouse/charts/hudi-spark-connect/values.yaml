@@ -19,9 +19,15 @@ fullnameOverride: ""
 
 image:
   repository: hudi-lakehouse-spark-connect
-  tag: "4.1.3-hudi1.2.0"
+  tag: "4.1.3-hudi1.3.0-SNAPSHOT"
+  # Prebuilt local native image. Override when using a registry.
+  nativeTag: "4.1.3-hudi1.3.0-SNAPSHOT-native"
   pullPolicy: IfNotPresent
 imagePullSecrets: []
+
+bundle: standard
+native:
+  offHeapSize: 1g
 
 # One shared driver. Empty master preserves local[cores]; cluster mode is opt-in.
 # This is not a multi-tenant service.
