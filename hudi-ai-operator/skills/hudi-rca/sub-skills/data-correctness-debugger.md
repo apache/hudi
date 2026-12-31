@@ -47,7 +47,6 @@ to run elsewhere. Record the engine used. Never silently switch engines.
 
 ## Hudi
 
-<!-- TODO(#21227): Document the record_index_lookup.py call and how to read key locations. -->
 <!-- TODO(#21228): Document the partition filter and scan estimates for record_scan.py. -->
 <!-- TODO(#21228): Add the duplicates_find.py, fsview_show.py and logfile_records.py calls and correlate their locations. -->
 
@@ -77,9 +76,34 @@ current-only index for a historical question.
 | Symptom | Check |
 | --- | --- |
 | Duplicate | Count visible rows for the key. Reuse the locations in that result. Run `duplicates_find.py` only if copies remain unlocated. |
-| Missing | Check deletes and incremental bounds. Use `record_index_lookup.py` if indexed. Treat locations as hints. Verify with an independent snapshot count or a partition-limited `record_scan.py` that bypasses the suspect index. |
+| Missing | Check deletes and incremental bounds. If indexed, [check the record index](#check-the-record-index). Verify with an independent snapshot count or a partition-limited `record_scan.py` that bypasses the suspect index. |
 | Stale or wrong value | Compare the actual fields, ordering and merge mode. A MOR read-optimized query may omit log updates. Check that explanation before inspecting files. |
 | Unexplained merge result | Load `concepts/file-layout`. Use `fsview_show.py` for the affected file group. For MOR inspect only that slice's logs with `logfile_records.py` and compare with the merged snapshot. Log versions can resolve to one row. |
+
+### Check the record index
+
+Have the user connect a compatible `hudi-cli` to the same table and run
+`metadata lookup-record-index --record_key <key>` with the stored key
+(`$key`). For a partitioned index, add `--partition_path <partition>`.
+
+Check the table version before importing. Even with `--from-cli`, the script
+opens the table. `hudi==0.7.0` supports only versions 6, 8 and 9. For v10
+or an `UNSUPPORTED_TABLE_VERSION` error, skip the import. Use the redacted
+CLI output as a hint and verify visibility with an independent snapshot
+read at the same boundary. A version error cannot establish an index miss.
+
+On supported versions, direct lookup returns `CAPABILITY_NOT_AVAILABLE`.
+Save the complete UTF-8 CLI output, including borders and explicit misses,
+in `$lookup`. For a partitioned index, add `--partition "$partition"`.
+
+```sh
+python3 "$mdt_dir/scripts/record_index_lookup.py" --path "$table" --key "$key" --from-cli "$lookup"
+```
+
+Confirm the export matches the requested table, key and read boundary.
+For each `record_key`, treat `partition_path`, `file_id` and `instant_time`
+as location hints. A null `file_id` means an explicit index miss. An error
+or incomplete export leaves the lookup unresolved. Verify visibility separately.
 
 ### Verify visible rows independently
 

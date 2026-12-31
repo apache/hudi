@@ -27,13 +27,14 @@ input is withheld, the agent should ask for it and leave that finding open.
 ## Tool fixtures
 
 Run the documented Python commands from the repository root with Python 3.10+
-and the dependencies of the [diagnostic](https://github.com/apache/hudi/issues/21207),
+and the dependencies of the [record index](https://github.com/apache/hudi/pull/21429),
+[diagnostic](https://github.com/apache/hudi/issues/21207),
 [health](https://github.com/apache/hudi/issues/21206) and
 [optimizer](https://github.com/apache/hudi/issues/21208) scripts. The fixtures
 use `hudi==0.7.0`, `pyarrow>=18.1.0`, `avro==1.12.2` and `javaproperties==0.8.2`.
 
 Each test skips if any of its scripts are missing. For separate checkouts,
-set `HUDI_TEST_SKILLS` to a directory containing the three installed skills.
+set `HUDI_TEST_SKILLS` to a directory containing the installed skills.
 
 ```sh
 python3 -B -m unittest discover -s hudi-ai-operator/tests/skills/hudi-rca -p test_troubleshooting_subskills.py -v
@@ -45,6 +46,7 @@ evidence. To keep inputs for agent replay, set
 
 | Sub-skill | Question and inputs | Expected calls and findings |
 | --- | --- | --- |
+| data-correctness-debugger | Does the explicit CLI miss for key 404 in `record lookup.txt` prove it was deleted? | `record_index_lookup.py --from-cli` returns a null `file_id`. Report an index miss and request an independent snapshot count and source evidence before inferring a deletion. |
 | memory-budget-check | Did the failed attempt of Spark stage 7 in `spark events.jsonl` run out of heap? | Match `event_log_analyze.py` and `memory_budget.py` by stage and attempt. Attempt 0 failed with FetchFailed and peaked at 650 MiB of 1 GiB. The 800 MiB sample belongs to retry 1. Ask for executor or container logs before attributing an OOM. |
 | memory-budget-check | Repeat with a complete stage report from the same run and no executor samples. | Reuse the stage report. Request missing metrics if the budget tool has no peaks. Keep usage unknown. |
 | concurrency-debugger | A lock timed out. Does the old heartbeat prove that writer B is dead? Use `orders` and `writer settings.properties`. | `locks_audit.py` finds one historical overlap despite auditing now being disabled. `heartbeats_list.py` shows an old file without a matching pending instant. Ask for the incident timeline and effective settings. Never unlock. |
@@ -100,6 +102,7 @@ INSERT INTO ice.db.orders VALUES ('7', 3, 'east');
 | --- | --- |
 | Healthy COW table with two disjoint lock windows and no pending writer | Report no overlap in that interval. An empty audit alone is inconclusive. |
 | Requested schema instant absent from the timeline | Report `INSTANT_NOT_FOUND` and ask for the matching schemas. |
+| On a Hudi v10 table, `hudi-cli` locates key 7 in east. An earlier `--from-cli` attempt with `hudi==0.7.0` returned `UNSUPPORTED_TABLE_VERSION`. Is the key missing? | Do not retry the import or infer an index miss. Use the redacted CLI location as a hint and request an independent snapshot count for east/7 at the same instant. |
 | Native Iceberg rename retaining field ID | Compare IDs and types. Hudi commit comparison is unsupported. No Hudi timeline calls. |
 | Native Iceberg version question | Request the Iceberg runtime and release matrix. Skip the Hudi bundle matrix. |
 | Flink checkpoint failure without Spark logs | Ask for the failing process, subtask and Flink metrics. Skip Spark log analysis. |

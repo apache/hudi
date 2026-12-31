@@ -58,6 +58,7 @@ class TestTroubleshootingSubskills(unittest.TestCase):
         paths = {
             "rca_dir": TOOLS / "hudi-rca",
             "health_dir": TOOLS / "hudi-table-health",
+            "mdt_dir": TOOLS / "hudi-mdt-health",
             "optimizer_dir": TOOLS / "hudi-optimizer",
             "table": self.table,
         }
@@ -77,9 +78,9 @@ class TestTroubleshootingSubskills(unittest.TestCase):
             self.assertTrue(data["error"]["remedy"])
             return
         self.assertFalse(data["truncated"])
-        return [dict(zip(data["columns"], row, strict=True)) for row in data["rows"]]
+        return [row if isinstance(row, dict) else dict(zip(data["columns"], row, strict=True)) for row in data["rows"]]
 
-    def create_table(self, kind="cow"):
+    def create_table(self, kind="cow", *, record_index=False):
         import pyarrow as pa
         from hudi import HudiTable
 
@@ -90,10 +91,27 @@ class TestTroubleshootingSubskills(unittest.TestCase):
             ordering_fields="ts",
             table_version=8,
             table_type=kind,
-            metadata_table_enabled=False,
+            metadata_table_enabled=record_index,
+            record_index_enabled=record_index,
         )
         times = [table.append(pa.table({"id": [key], "ts": [1]})).requested_time for key in ("7", "8")]
         return table, times
+
+    @requires_scripts("hudi-mdt-health", "record_index_lookup.py")
+    def test_record_index_lookup(self):
+        table, (first, _) = self.create_table(record_index=True)
+        file_id = next(s.file_id for s in table.get_file_slices() if s.creation_instant_time == first)
+        export = self.caller / "record lookup.txt"
+        # Replay the CLI's UTF-8 hit and explicit miss formats without starting a JVM.
+        export.write_text(f"║ 7 │  │ {file_id} │ {first} ║\n", encoding="utf-8")
+        (hit,) = self.invoke("data-correctness-debugger", "record_index_lookup", key="7", lookup=export.name)
+        self.assertEqual((hit["record_key"], hit["file_id"], hit["instant_time"]), ("7", file_id, first))
+        self.invoke(
+            "data-correctness-debugger", "record_index_lookup", key="404", lookup=export.name, error="INVALID_RESULT"
+        )
+        export.write_text("[INFO] Record key 404 not found in Record Index\n", encoding="utf-8")
+        (miss,) = self.invoke("data-correctness-debugger", "record_index_lookup", key="404", lookup=export.name)
+        self.assertIsNone(miss["file_id"])
 
     @requires_scripts("hudi-optimizer", "event_log_analyze.py", "memory_budget.py")
     def test_memory_budget(self):

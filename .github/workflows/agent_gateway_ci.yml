@@ -84,6 +84,8 @@ jobs:
         run: >-
           git fetch --no-tags --depth=1 origin
           refs/tags/release-1.2.0:refs/tags/release-1.2.0
+      - name: Validate Hudi RCA config keys
+        run: python ../hudi-ai-operator/skills/hudi-rca/validate_config_keys.py
       - name: Validate Hudi Architect references
         run: |
           python ../hudi-ai-operator/skills/hudi-architect/validate_config_keys.py
