@@ -118,6 +118,35 @@ class TestCOWDataSource extends HoodieSparkClientTestBase with ScalaAssertionSup
     assertTrue(HoodieDataSourceHelpers.hasNewCommits(storage, basePath, "000"))
   }
 
+  /**
+   * Compaction options set on a write to a copy-on-write table are skipped instead of failing the write after its commit.
+   */
+  @ParameterizedTest
+  @ValueSource(strings = Array("hoodie.compact.inline", "hoodie.compact.schedule.inline", "hoodie.log.compaction.inline"))
+  def testCompactionConfigIgnoredOnCopyOnWriteTable(compactionConfig: String): Unit = {
+    val (writeOpts, _) = getWriterReaderOpts()
+    val opts = writeOpts + (compactionConfig -> "true")
+
+    val inserts = recordsToStrings(dataGen.generateInserts("001", 100)).asScala.toList
+    spark.read.json(spark.sparkContext.parallelize(inserts, 2)).write.format("hudi")
+      .options(opts)
+      .option(DataSourceWriteOptions.OPERATION.key, DataSourceWriteOptions.INSERT_OPERATION_OPT_VAL)
+      .mode(SaveMode.Overwrite)
+      .save(basePath)
+    val updates = recordsToStrings(dataGen.generateUniqueUpdates("002", 50)).asScala.toList
+    spark.read.json(spark.sparkContext.parallelize(updates, 2)).write.format("hudi")
+      .options(opts)
+      .option(DataSourceWriteOptions.OPERATION.key, DataSourceWriteOptions.UPSERT_OPERATION_OPT_VAL)
+      .mode(SaveMode.Append)
+      .save(basePath)
+
+    val timeline = createMetaClient(spark, basePath).getActiveTimeline
+    assertEquals(2, timeline.getCommitsTimeline.filterCompletedInstants.countInstants)
+    assertTrue(timeline.filterPendingCompactionTimeline.empty)
+    assertTrue(timeline.filterPendingLogCompactionTimeline.empty)
+    assertEquals(100, spark.read.format("hudi").load(basePath).count())
+  }
+
   @ParameterizedTest
   @MethodSource(Array("tableVersionCreationTestCases"))
   def testTableVersionDuringTableCreation(autoUpgrade: String, targetTableVersion: String): Unit = {
