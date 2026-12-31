@@ -109,7 +109,8 @@ public class TestByteBufferBackedInputStream {
   static Stream<ByteBuffer> bufferViews() {
     byte[] bytes = {0, 1, 2, 3, 4, 5, 6};
     ByteBuffer slice = ByteBuffer.wrap(bytes, 1, 5).slice();
-    ByteBuffer direct = ByteBuffer.allocateDirect(5).put(bytes, 1, 5).flip();
+    ByteBuffer direct = ByteBuffer.allocateDirect(5).put(bytes, 1, 5);
+    direct.flip();
     return Stream.of(slice, slice.asReadOnlyBuffer(), direct);
   }
 

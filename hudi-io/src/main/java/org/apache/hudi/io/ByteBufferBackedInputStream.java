@@ -132,7 +132,9 @@ public class ByteBufferBackedInputStream extends InputStream {
     int bufferPos = bufferOffset + (int) pos;
     int available = Math.min(length, buffer.limit() - bufferPos);
     // Read within the buffer view without moving the stream's cursor.
-    buffer.duplicate().position(bufferPos).get(targetBuffer, offset, available);
+    ByteBuffer view = buffer.duplicate();
+    view.position(bufferPos);
+    view.get(targetBuffer, offset, available);
     return available;
   }
 }
