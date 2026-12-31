@@ -217,6 +217,19 @@ class TestMetadata(unittest.TestCase):
         self.assertEqual(invoke("index_defs_read", self.path)["rows"][0]["source_columns"], ["key"])
         invoke("record_index_lookup", self.path, "--key", "k", error="INVALID_ARGUMENT")
 
+    def test_s3a_index_definition(self):
+        from pyarrow.fs import LocalFileSystem
+
+        self.data.base_url = "s3a://bucket/path/to/trips/"
+        self.options["hoodie.table.index.defs.path"] = self.result.name
+        index = {"indexName": "files", "indexType": "files", "sourceFields": []}
+        self.save({"indexDefinitions": {"files": index}})
+        with patch("pyarrow.fs.FileSystem") as filesystem:
+            filesystem.from_uri.return_value = LocalFileSystem(), str(self.path)
+            result = invoke("index_defs_read", self.data.base_url)
+        filesystem.from_uri.assert_called_once_with("s3://bucket/path/to/trips/")
+        self.assertEqual(result["rows"][0]["index_name"], "files")
+
     def test_validation_guard_and_differences(self):
         for size in (None, (1, 100_000_000_001)):
             self.data.compute_table_stats.return_value = size
