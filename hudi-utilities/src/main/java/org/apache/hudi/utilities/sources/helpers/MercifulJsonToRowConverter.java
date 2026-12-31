@@ -71,14 +71,25 @@ public class MercifulJsonToRowConverter extends MercifulJsonConverter {
    * Allows enabling sanitization and allows choice of invalidCharMask for sanitization
    */
   public MercifulJsonToRowConverter(boolean shouldSanitize, String invalidCharMask, boolean useJava8api) {
-    this(new ObjectMapper().enable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS), shouldSanitize, invalidCharMask, useJava8api);
+    this(shouldSanitize, invalidCharMask, useJava8api, false);
+  }
+
+  /**
+   * Allows reading decimals in JSON strings as numbers only, instead of decoding them as Base64 first.
+   */
+  public MercifulJsonToRowConverter(boolean shouldSanitize, String invalidCharMask, boolean useJava8api, boolean decimalStringsAsNumbers) {
+    this(new ObjectMapper().enable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS), shouldSanitize, invalidCharMask, useJava8api, decimalStringsAsNumbers);
   }
 
   /**
    * Allows a configured ObjectMapper to be passed for converting json records to row.
    */
   public MercifulJsonToRowConverter(ObjectMapper mapper, boolean shouldSanitize, String invalidCharMask, boolean useJava8api) {
-    super(mapper, shouldSanitize, invalidCharMask);
+    this(mapper, shouldSanitize, invalidCharMask, useJava8api, false);
+  }
+
+  private MercifulJsonToRowConverter(ObjectMapper mapper, boolean shouldSanitize, String invalidCharMask, boolean useJava8api, boolean decimalStringsAsNumbers) {
+    super(mapper, shouldSanitize, invalidCharMask, decimalStringsAsNumbers);
     this.useJava8api = useJava8api;
   }
 
@@ -142,7 +153,7 @@ public class MercifulJsonToRowConverter extends MercifulJsonConverter {
       }
 
       // Case 2: Input is a number or String number or base64 encoded string number
-      Pair<Boolean, BigDecimal> parseResult = parseObjectToBigDecimal(value, decimalSchema);
+      Pair<Boolean, BigDecimal> parseResult = parseObjectToBigDecimal(value, decimalSchema, decimalStringsAsNumbers);
       return Pair.of(parseResult.getLeft(), parseResult.getRight());
     }
   }

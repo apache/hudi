@@ -29,6 +29,8 @@ import scala.util.Either;
 import scala.util.Left;
 import scala.util.Right;
 
+import static org.apache.hudi.utilities.config.HoodieStreamerConfig.JSON_DECIMAL_STRINGS_AS_NUMBERS;
+
 /**
  * Convert a variety of datum into Row. Has a bunch of lazy fields to circumvent issues around
  * serializing these objects from driver to executors
@@ -49,6 +51,7 @@ public class RowConverter implements Serializable {
   private final String invalidCharMask;
   private final boolean shouldSanitize;
   private final boolean useJava8api;
+  private final boolean decimalStringsAsNumbers;
 
   /**
    * To be lazily initialized on executors.
@@ -56,10 +59,15 @@ public class RowConverter implements Serializable {
   private transient MercifulJsonToRowConverter jsonConverter;
 
   public RowConverter(HoodieSchema hoodieSchema, boolean shouldSanitize, String invalidCharMask, boolean useJava8api) {
+    this(hoodieSchema, shouldSanitize, invalidCharMask, useJava8api, JSON_DECIMAL_STRINGS_AS_NUMBERS.defaultValue());
+  }
+
+  public RowConverter(HoodieSchema hoodieSchema, boolean shouldSanitize, String invalidCharMask, boolean useJava8api, boolean decimalStringsAsNumbers) {
     this.schemaStr = hoodieSchema.toString();
     this.shouldSanitize = shouldSanitize;
     this.invalidCharMask = invalidCharMask;
     this.useJava8api = useJava8api;
+    this.decimalStringsAsNumbers = decimalStringsAsNumbers;
   }
 
   private void initSchema() {
@@ -70,7 +78,7 @@ public class RowConverter implements Serializable {
 
   private void initJsonConvertor() {
     if (jsonConverter == null) {
-      jsonConverter = new MercifulJsonToRowConverter(this.shouldSanitize, this.invalidCharMask, this.useJava8api);
+      jsonConverter = new MercifulJsonToRowConverter(this.shouldSanitize, this.invalidCharMask, this.useJava8api, this.decimalStringsAsNumbers);
     }
   }
 

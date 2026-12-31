@@ -37,6 +37,7 @@ import scala.util.Either;
 import scala.util.Left;
 import scala.util.Right;
 
+import static org.apache.hudi.utilities.config.HoodieStreamerConfig.JSON_DECIMAL_STRINGS_AS_NUMBERS;
 import static org.apache.hudi.utilities.config.HoodieStreamerConfig.SANITIZE_SCHEMA_FIELD_NAMES;
 import static org.apache.hudi.utilities.config.HoodieStreamerConfig.SCHEMA_FIELD_NAME_INVALID_CHAR_MASK;
 import static org.apache.hudi.utilities.schema.KafkaOffsetPostProcessor.KAFKA_SOURCE_KEY_COLUMN;
@@ -64,6 +65,7 @@ public class AvroConvertor implements Serializable {
 
   private final String invalidCharMask;
   private final boolean shouldSanitize;
+  private final boolean decimalStringsAsNumbers;
 
   /**
    * To be lazily initialized on executors.
@@ -80,9 +82,14 @@ public class AvroConvertor implements Serializable {
   }
 
   public AvroConvertor(String schemaStr, boolean shouldSanitize, String invalidCharMask) {
+    this(schemaStr, shouldSanitize, invalidCharMask, JSON_DECIMAL_STRINGS_AS_NUMBERS.defaultValue());
+  }
+
+  public AvroConvertor(String schemaStr, boolean shouldSanitize, String invalidCharMask, boolean decimalStringsAsNumbers) {
     this.schemaStr = schemaStr;
     this.shouldSanitize = shouldSanitize;
     this.invalidCharMask = invalidCharMask;
+    this.decimalStringsAsNumbers = decimalStringsAsNumbers;
   }
 
   public AvroConvertor(HoodieSchema hoodieSchema) {
@@ -90,9 +97,7 @@ public class AvroConvertor implements Serializable {
   }
 
   public AvroConvertor(HoodieSchema hoodieSchema, boolean shouldSanitize, String invalidCharMask) {
-    this.schemaStr = hoodieSchema.toString();
-    this.shouldSanitize = shouldSanitize;
-    this.invalidCharMask = invalidCharMask;
+    this(hoodieSchema.toString(), shouldSanitize, invalidCharMask);
   }
 
   private void initSchema() {
@@ -109,7 +114,7 @@ public class AvroConvertor implements Serializable {
 
   private void initJsonConvertor() {
     if (jsonConverter == null) {
-      jsonConverter = new MercifulJsonConverter(this.shouldSanitize, this.invalidCharMask);
+      jsonConverter = new MercifulJsonConverter(this.shouldSanitize, this.invalidCharMask, this.decimalStringsAsNumbers);
     }
   }
 

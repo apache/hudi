@@ -49,17 +49,20 @@ public abstract class DecimalLogicalTypeProcessor extends JsonFieldProcessor {
   /**
    * Parse the object to BigDecimal.
    *
-   * @param obj Object to be parsed
+   * @param obj                     Object to be parsed
+   * @param schema                  Decimal schema of the field
+   * @param decimalStringsAsNumbers Whether a string is always a number. Otherwise, it is decoded as Base64
+   *                                and is a number only if it is not valid Base64.
    * @return Pair object, with left as boolean indicating if the parsing was successful and right as the
    * BigDecimal value.
    */
-  protected static Pair<Boolean, BigDecimal> parseObjectToBigDecimal(Object obj, HoodieSchema.Decimal schema) {
+  protected static Pair<Boolean, BigDecimal> parseObjectToBigDecimal(Object obj, HoodieSchema.Decimal schema, boolean decimalStringsAsNumbers) {
     BigDecimal bigDecimal = null;
     try {
       if (obj instanceof BigDecimal) {
         bigDecimal = ((BigDecimal) obj).setScale(schema.getScale(), RoundingMode.UNNECESSARY);
-      } else if (obj instanceof String && !isNumber((String) obj, schema)) {
-        // Digits are valid Base64 characters too, so a number in String format, e.g. "100", must not be decoded.
+      } else if (obj instanceof String && !decimalStringsAsNumbers) {
+        // Case 2: Object is a number in String format.
         try {
           //encoded big decimal
           bigDecimal = HoodieAvroUtils.convertBytesToBigDecimal(decodeStringToBigDecimalBytes(obj), schema);
@@ -91,18 +94,6 @@ public abstract class DecimalLogicalTypeProcessor extends JsonFieldProcessor {
       return Pair.of(false, null);
     }
     return Pair.of(true, bigDecimal);
-  }
-
-  /**
-   * Padded Base64 text can read as a number, e.g. "1120". It is taken as a number only if the number fits the schema.
-   */
-  private static boolean isNumber(String value, HoodieSchema.Decimal schema) {
-    try {
-      BigDecimal number = new BigDecimal(value);
-      return value.length() % 4 != 0 || number.precision() - number.scale() <= schema.getPrecision() - schema.getScale();
-    } catch (NumberFormatException e) {
-      return false;
-    }
   }
 
   protected static byte[] decodeStringToBigDecimalBytes(Object value) {

@@ -18,6 +18,8 @@
 
 package org.apache.hudi.common.avro;
 
+import org.apache.hudi.common.schema.HoodieSchema;
+
 import org.junit.jupiter.params.provider.Arguments;
 
 import java.util.Arrays;
@@ -76,10 +78,6 @@ public class MercifulJsonConverterTestBase {
         Arguments.of(DECIMAL_AVRO_FILE_PATH, "0", null, 0D, false),
         Arguments.of(DECIMAL_AVRO_FILE_PATH, "0", "0", null, false),
         Arguments.of(DECIMAL_AVRO_FILE_PATH, "0", "000.00", null, false),
-        // Test string numbers that are also valid Base64 text.
-        Arguments.of(DECIMAL_AVRO_FILE_PATH, "10", "10", null, false),
-        Arguments.of(DECIMAL_AVRO_FILE_PATH, "100", "100", null, false),
-        Arguments.of(DECIMAL_AVRO_FILE_PATH, "100", "1E+2", null, false),
         // Same set of coverage over schame using byte/fixed type.
         Arguments.of(DECIMAL_FIXED_AVRO_FILE_PATH, "123.45", "123.45", null, false),
         Arguments.of(DECIMAL_FIXED_AVRO_FILE_PATH, "123.45", null, 123.45, false),
@@ -93,7 +91,6 @@ public class MercifulJsonConverterTestBase {
         Arguments.of(DECIMAL_FIXED_AVRO_FILE_PATH, "0", null, 0, false),
         Arguments.of(DECIMAL_FIXED_AVRO_FILE_PATH, "0", "0", null, true),
         Arguments.of(DECIMAL_FIXED_AVRO_FILE_PATH, "0", "000.00", null, true),
-        Arguments.of(DECIMAL_FIXED_AVRO_FILE_PATH, "100", "100", null, false),
         Arguments.of(DECIMAL_FIXED_AVRO_FILE_PATH, "123.45", null, null, true),
         Arguments.of(DECIMAL_FIXED_AVRO_FILE_PATH, "123.45", null, 123.45, true),
         Arguments.of(DECIMAL_FIXED_AVRO_FILE_PATH, "-999.99", null, null, true),
@@ -104,9 +101,34 @@ public class MercifulJsonConverterTestBase {
         Arguments.of(DECIMAL_ZERO_SCALE_AVRO_FILE_PATH, "12345", null, 12345.0, false),
         Arguments.of(DECIMAL_ZERO_SCALE_AVRO_FILE_PATH, "12345", null, 12345, false),
         Arguments.of(DECIMAL_ZERO_SCALE_AVRO_FILE_PATH, "1230", null, 1.23e+3, false),
-        Arguments.of(DECIMAL_ZERO_SCALE_AVRO_FILE_PATH, "1230", "1230", null, false),
         Arguments.of(DECIMAL_ZERO_SCALE_AVRO_FILE_PATH, "1230", "1.23e+3", null, false)
     );
+  }
+
+  static Stream<Object> decimalStringCases() {
+    return Stream.of(
+        // Input string, whether strings are numbers, expected at decimal(9, 6), expected at decimal(10, 6).
+        // Null means that the string is rejected.
+        // By default, a string is decoded as Base64 and is a number only if it is not valid Base64.
+        Arguments.of("1120", false, "-2.662988", "-2.662988"),
+        Arguments.of("AQ==", false, "0.000001", "0.000001"),
+        Arguments.of("100", false, "-0.010419", "-0.010419"),
+        Arguments.of("1000", false, "-2.667212", "-2.667212"),
+        Arguments.of("42", false, "-0.000029", "-0.000029"),
+        Arguments.of("19.99", false, "19.990000", "19.990000"),
+        // With the option, a string is a number and is never decoded.
+        Arguments.of("1120", true, null, "1120.000000"),
+        Arguments.of("AQ==", true, null, null),
+        Arguments.of("100", true, "100.000000", "100.000000"),
+        Arguments.of("1000", true, null, "1000.000000"),
+        Arguments.of("42", true, "42.000000", "42.000000"),
+        Arguments.of("19.99", true, "19.990000", "19.990000")
+    );
+  }
+
+  protected static HoodieSchema decimalFieldSchema(int precision, int scale) {
+    return HoodieSchema.parse(String.format("{\"type\":\"record\",\"name\":\"decimalString\",\"fields\":[{\"name\":\"decimalField\","
+        + "\"type\":{\"type\":\"bytes\",\"logicalType\":\"decimal\",\"precision\":%d,\"scale\":%d}}]}", precision, scale));
   }
 
   static Stream<Object> zeroScaleDecimalCases() {

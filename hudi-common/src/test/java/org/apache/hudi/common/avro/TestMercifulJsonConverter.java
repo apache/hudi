@@ -31,7 +31,6 @@ import org.apache.avro.generic.GenericFixed;
 import org.apache.avro.generic.GenericRecord;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 
 import java.io.IOException;
@@ -172,19 +171,26 @@ public class TestMercifulJsonConverter extends MercifulJsonConverterTestBase {
     assertEquals(record, real);
   }
 
+  /**
+   * How a string is read must not depend on the precision of the column.
+   */
   @ParameterizedTest
-  @CsvSource({
-      // Reads as a number, but only the decoded Base64 value fits decimal(9, 6).
-      "1120, -2.662988",
-      "112, 112.000000"
-  })
-  void decimalStringThatIsAlsoBase64(String inputValue, String expected) {
-    HoodieSchema schema = HoodieSchema.parse("{\"type\":\"record\",\"name\":\"decimalAsString\",\"fields\":[{\"name\":\"decimalField\","
-        + "\"type\":{\"type\":\"bytes\",\"logicalType\":\"decimal\",\"precision\":9,\"scale\":6}}]}");
+  @MethodSource("decimalStringCases")
+  void decimalStringAtBothPrecisions(String input, boolean decimalStringsAsNumbers, String expected, String expectedWithWiderPrecision) {
+    MercifulJsonConverter converter = new MercifulJsonConverter(false, "__", decimalStringsAsNumbers);
+    String json = String.format("{\"decimalField\":\"%s\"}", input);
 
-    GenericRecord real = CONVERTER.convert(String.format("{\"decimalField\":\"%s\"}", inputValue), schema);
+    verifyDecimalString(converter, json, decimalFieldSchema(9, 6), expected);
+    verifyDecimalString(converter, json, decimalFieldSchema(10, 6), expectedWithWiderPrecision);
+  }
 
-    assertEquals(new BigDecimal(expected).unscaledValue(), new BigInteger(((ByteBuffer) real.get("decimalField")).array()));
+  private static void verifyDecimalString(MercifulJsonConverter converter, String json, HoodieSchema schema, String expected) {
+    if (expected == null) {
+      assertThrows(HoodieJsonToAvroConversionException.class, () -> converter.convert(json, schema));
+    } else {
+      ByteBuffer actual = (ByteBuffer) converter.convert(json, schema).get("decimalField");
+      assertEquals(new BigDecimal(expected), new BigDecimal(new BigInteger(actual.array()), 6));
+    }
   }
 
   // tests cases where decimals with fraction `.0` can be interpreted as having scale > 0

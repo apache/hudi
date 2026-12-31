@@ -80,6 +80,7 @@ public class MercifulJsonConverter {
 
   protected final String invalidCharMask;
   protected final boolean shouldSanitize;
+  protected final boolean decimalStringsAsNumbers;
 
   /**
    * Uses a default objectMapper to deserialize a json string.
@@ -92,16 +93,28 @@ public class MercifulJsonConverter {
    * Allows enabling sanitization and allows choice of invalidCharMask for sanitization
    */
   public MercifulJsonConverter(boolean shouldSanitize, String invalidCharMask) {
-    this(new ObjectMapper().enable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS), shouldSanitize, invalidCharMask);
+    this(shouldSanitize, invalidCharMask, false);
+  }
+
+  /**
+   * Allows reading decimals in JSON strings as numbers only, instead of decoding them as Base64 first.
+   */
+  public MercifulJsonConverter(boolean shouldSanitize, String invalidCharMask, boolean decimalStringsAsNumbers) {
+    this(new ObjectMapper().enable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS), shouldSanitize, invalidCharMask, decimalStringsAsNumbers);
   }
 
   /**
    * Allows a configured ObjectMapper to be passed for converting json records to avro record.
    */
   public MercifulJsonConverter(ObjectMapper mapper, boolean shouldSanitize, String invalidCharMask) {
+    this(mapper, shouldSanitize, invalidCharMask, false);
+  }
+
+  protected MercifulJsonConverter(ObjectMapper mapper, boolean shouldSanitize, String invalidCharMask, boolean decimalStringsAsNumbers) {
     this.mapper = mapper;
     this.shouldSanitize = shouldSanitize;
     this.invalidCharMask = invalidCharMask;
+    this.decimalStringsAsNumbers = decimalStringsAsNumbers;
     this.fieldTypeProcessorMap = getFieldTypeProcessors();
     this.fieldLogicalTypeProcessorMap = getLogicalFieldTypeProcessors();
   }
@@ -296,7 +309,7 @@ public class MercifulJsonConverter {
 
       // Case 2: Input is a number or String number.
       LogicalTypes.Decimal decimalType = (LogicalTypes.Decimal) schema.toAvroSchema().getLogicalType();
-      Pair<Boolean, BigDecimal> parseResult = parseObjectToBigDecimal(value, decimalSchema);
+      Pair<Boolean, BigDecimal> parseResult = parseObjectToBigDecimal(value, decimalSchema, decimalStringsAsNumbers);
       if (Boolean.FALSE.equals(parseResult.getLeft())) {
         return Pair.of(false, null);
       }

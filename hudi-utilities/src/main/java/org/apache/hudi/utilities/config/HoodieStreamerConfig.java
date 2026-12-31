@@ -92,6 +92,17 @@ public class HoodieStreamerConfig extends HoodieConfig {
       .withDocumentation("Defines the character sequence that replaces invalid characters in schema field names if "
           + "hoodie.streamer.source.sanitize.invalid.schema.field.names is enabled.");
 
+  public static final ConfigProperty<Boolean> JSON_DECIMAL_STRINGS_AS_NUMBERS = ConfigProperty
+      .key(STREAMER_CONFIG_PREFIX + "source.json.decimal.strings.as.numbers")
+      .defaultValue(false)
+      .markAdvanced()
+      .sinceVersion("1.3.0")
+      .withDocumentation("Set this to true if the producer of the JSON records writes decimals as numeric strings, e.g. \"100\". "
+          + "A string in a decimal field is then always parsed as a number, and a string that is not a number fails the record. "
+          + "When false, the string is decoded as Base64, as written by the Kafka Connect JsonConverter, and is parsed as a number "
+          + "only if it is not valid Base64. Digits are valid Base64, so a numeric string without a decimal point can then be stored "
+          + "as a different number.");
+
   public static final ConfigProperty<String> TABLES_TO_BE_INGESTED = ConfigProperty
       .key(INGESTION_PREFIX + "tablesToBeIngested")
       .noDefaultValue()

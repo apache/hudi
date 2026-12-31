@@ -223,6 +223,29 @@ public abstract class TestMercifulJsonToRowConverterBase extends MercifulJsonCon
 
   private static final String DURATION_AVRO_FILE_PATH = "/duration-logical-type.avsc";
 
+  /**
+   * How a string is read must not depend on the precision of the column.
+   */
+  @ParameterizedTest
+  @MethodSource("decimalStringCases")
+  void decimalStringAtBothPrecisions(String input, boolean decimalStringsAsNumbers, String expected, String expectedWithWiderPrecision) {
+    MercifulJsonToRowConverter converter = new MercifulJsonToRowConverter(false, "__", isJava8ApiEnabled(), decimalStringsAsNumbers);
+    String json = String.format("{\"decimalField\":\"%s\"}", input);
+
+    verifyDecimalString(converter, json, decimalFieldSchema(9, 6), expected);
+    verifyDecimalString(converter, json, decimalFieldSchema(10, 6), expectedWithWiderPrecision);
+  }
+
+  private void verifyDecimalString(MercifulJsonToRowConverter converter, String json, HoodieSchema schema, String expected) {
+    if (expected == null) {
+      assertThrows(HoodieJsonToRowConversionException.class, () -> converter.convertToRow(json, schema));
+    } else {
+      Row row = converter.convertToRow(json, schema);
+      validateSchemaCompatibility(Collections.singletonList(row), schema);
+      assertEquals(new BigDecimal(expected), row.getDecimal(0));
+    }
+  }
+
   @ParameterizedTest
   @MethodSource("zeroScaleDecimalCases")
   void zeroScaleDecimalConversion(String inputValue, String expected, boolean shouldConvert) {
