@@ -30,6 +30,7 @@ import org.apache.hudi.avro.model.HoodieRollbackMetadata;
 import org.apache.hudi.avro.model.HoodieRollbackPlan;
 import org.apache.hudi.avro.model.HoodieSavepointMetadata;
 import org.apache.hudi.client.transaction.TransactionManager;
+import org.apache.hudi.common.FormatMetaColumn;
 import org.apache.hudi.common.HoodiePendingRollbackInfo;
 import org.apache.hudi.common.config.HoodieMetadataConfig;
 import org.apache.hudi.common.config.RecordMergeMode;
@@ -73,6 +74,7 @@ import org.apache.hudi.common.table.view.TableFileSystemView;
 import org.apache.hudi.common.table.view.TableFileSystemView.BaseFileOnlyView;
 import org.apache.hudi.common.table.view.TableFileSystemView.SliceView;
 import org.apache.hudi.common.util.Functions;
+import org.apache.hudi.common.util.Lazy;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.StringUtils;
 import org.apache.hudi.common.util.TablePathUtils;
@@ -936,6 +938,7 @@ public abstract class HoodieTable<T, I, K, O> implements Serializable {
    * @param operationType the type of the write operation
    */
   public void validateSchema(WriteOperationType operationType) throws HoodieUpsertException, HoodieInsertException {
+    validateFormatMetaColumnNames();
     boolean checkCompatibility = config.shouldValidateAvroSchema() || !config.shouldAllowAutoEvolutionColumnDrop();
     List<String> orderingFields = operationType == WriteOperationType.INSERT_OVERWRITE_TABLE
         ? Collections.emptyList()
@@ -1029,6 +1032,11 @@ public abstract class HoodieTable<T, I, K, O> implements Serializable {
    * @param newSchemaSupplier supplies the schema of the table after the schema change
    */
   private void validateSchemaChange(Supplier<HoodieSchema> newSchemaSupplier) throws SchemaCompatibilityException {
+    Lazy<HoodieSchema> newSchema = Lazy.lazily(newSchemaSupplier);
+    List<FormatMetaColumn> columns = metaClient.getTableFormat().getFormatMetaColumns();
+    if (!columns.isEmpty()) {
+      FormatMetaColumn.validateSchema(newSchema.get(), columns);
+    }
     Option<HoodieIndexMetadata> indexMetadata = metaClient.getIndexMetadata();
     List<String> orderingFields = getOrderingFieldsWithImmutableType();
     if ((indexMetadata.isEmpty() && orderingFields.isEmpty())
@@ -1045,7 +1053,7 @@ public abstract class HoodieTable<T, I, K, O> implements Serializable {
         return;
       }
 
-      HoodieSchema writerSchema = HoodieSchemaUtils.addMetadataFields(newSchemaSupplier.get());
+      HoodieSchema writerSchema = HoodieSchemaUtils.addMetadataFields(newSchema.get());
       HoodieSchema tableSchema = HoodieSchemaUtils.addMetadataFields(existingTableSchemaOpt.get());
       if (indexMetadata.isPresent()) {
         validateSecondaryIndexSchemaEvolution(tableSchema, writerSchema, indexMetadata.get(), false);
@@ -1055,6 +1063,13 @@ public abstract class HoodieTable<T, I, K, O> implements Serializable {
       throw e;
     } catch (Exception e) {
       throw new SchemaCompatibilityException("Failed to read schema/check compatibility for base path " + metaClient.getBasePath(), e);
+    }
+  }
+
+  private void validateFormatMetaColumnNames() {
+    List<FormatMetaColumn> columns = metaClient.getTableFormat().getFormatMetaColumns();
+    if (!columns.isEmpty() && !StringUtils.isNullOrEmpty(config.getSchema())) {
+      FormatMetaColumn.validateSchema(HoodieSchema.parse(config.getSchema()), columns);
     }
   }
 

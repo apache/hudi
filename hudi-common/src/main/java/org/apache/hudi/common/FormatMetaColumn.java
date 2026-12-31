@@ -19,11 +19,17 @@
 package org.apache.hudi.common;
 
 import org.apache.hudi.common.model.HoodieBaseFile;
+import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.schema.HoodieSchemaField;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.exception.HoodieNotSupportedException;
+import org.apache.hudi.exception.SchemaCompatibilityException;
 
 import java.io.Serializable;
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 /**
  * A per-row metadata column that an external table format declares for base files, see
@@ -79,6 +85,24 @@ public interface FormatMetaColumn extends Serializable {
    * @param baseFile   the base file being rewritten.
    */
   BaseFileColumnResolver resolverFor(HoodieTableMetaClient metaClient, HoodieBaseFile baseFile);
+
+  /** Returns the declared names in lowercase for case-insensitive comparisons. */
+  static Set<String> reservedNames(List<FormatMetaColumn> columns) {
+    return columns.stream().map(column -> column.field().name().toLowerCase(Locale.ROOT)).collect(Collectors.toSet());
+  }
+
+  /** Fails if a top-level field of the table schema uses a reserved format meta column name. */
+  static void validateSchema(HoodieSchema schema, List<FormatMetaColumn> columns) {
+    if (columns.isEmpty()) {
+      return;
+    }
+    Set<String> names = reservedNames(columns);
+    for (HoodieSchemaField field : schema.getFields()) {
+      if (names.contains(field.name().toLowerCase(Locale.ROOT))) {
+        throw new SchemaCompatibilityException("Column '" + field.name() + "' is reserved for table format metadata");
+      }
+    }
+  }
 
   /**
    * Fails if the table format declares format meta columns, for a rewrite of base files that does not carry them over.
