@@ -495,6 +495,14 @@ public class OptionsResolver {
   }
 
   /**
+   * Returns the minimum number of distinct candidate paths per directory to trigger directory
+   * listing during file existence checks, or -1 if not specified.
+   */
+  public static int getFileExistenceCheckListThreshold(Configuration conf) {
+    return conf.getOptional(FlinkOptions.READ_FILE_EXISTENCE_CHECK_LIST_THRESHOLD).orElse(-1);
+  }
+
+  /**
    * Returns the supplemental logging mode.
    */
   public static HoodieCDCSupplementalLoggingMode getCDCSupplementalLoggingMode(Configuration conf) {
