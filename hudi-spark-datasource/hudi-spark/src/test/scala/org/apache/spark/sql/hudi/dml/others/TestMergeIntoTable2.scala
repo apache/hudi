@@ -2463,7 +2463,7 @@ class TestMergeIntoTable2 extends HoodieSparkSqlTestBase {
     }
   }
 
-  test("Test DataFrame MergeInto Of A Table Into Itself With A Nested Field Assignment") {
+  test("Test DataFrame MergeInto Of A Table Into Itself With Resolved Source Columns") {
     // Dataset.mergeInto is a Spark 4.0 API, so it is called by reflection: this suite also builds against Spark 3
     def merge(source: DataFrame, table: String, condition: Column, assignments: Map[String, Column]): Unit = {
       def call(target: AnyRef, method: String, args: AnyRef*): AnyRef =
@@ -2494,10 +2494,19 @@ class TestMergeIntoTable2 extends HoodieSparkSqlTestBase {
         // A source column resolved before the merge has an attribute of the target, which Spark 4.1 and later keep
         // through the deduplication of the source, so the nested assignment is refused rather than updating every row
         val refused = createTable()
-        val resolvedSource = spark.table(refused).filter("id = 2").as("src")
+        val filtered = spark.table(refused).filter("id = 2")
+        val resolvedSource = filtered.as("src")
         val e = intercept[Exception](merge(resolvedSource, refused, col(s"$refused.id") === resolvedSource("id"),
           Map(s"$refused.s.c1" -> (resolvedSource("v") + 100))))
         assert(e.getMessage.contains("Name the source columns through the source alias instead"), e.getMessage)
+        if (HoodieSparkUtils.gteqSpark4_1) {
+          val topLevel = intercept[Exception](merge(resolvedSource, refused, col(s"$refused.id") === resolvedSource("id"),
+            Map("v" -> (resolvedSource("v") + 100))))
+          assert(topLevel.getMessage.contains("Name the source columns through the source alias instead"), topLevel.getMessage)
+          val beforeAlias = intercept[Exception](merge(resolvedSource, refused, col(s"$refused.id") === filtered("id"),
+            Map("v" -> (filtered("v") + 100))))
+          assert(beforeAlias.getMessage.contains("Name the source columns through the source alias instead"), beforeAlias.getMessage)
+        }
         checkAnswer(s"select id, v, s from $refused")(
           Seq(1, 10, Row(1, 2)), Seq(2, 20, Row(2, 4)), Seq(3, 30, Row(3, 6)))
 
@@ -2507,6 +2516,9 @@ class TestMergeIntoTable2 extends HoodieSparkSqlTestBase {
           Map(s"$updated.s.c1" -> expr("src.v + 100")))
         checkAnswer(s"select id, v, s from $updated")(
           Seq(1, 10, Row(1, 2)), Seq(2, 20, Row(120, 4)), Seq(3, 30, Row(3, 6)))
+        merge(spark.table(updated).filter("id = 2").as("src"), updated, expr(s"$updated.id = src.id"),
+          Map("v" -> expr("src.v + 100")))
+        checkAnswer(s"select id, v from $updated")(Seq(1, 10), Seq(2, 120), Seq(3, 30))
       }
     }
   }
