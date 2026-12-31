@@ -92,22 +92,43 @@ def split_name(value):
 
 
 def hive_site_uri():
+    """``(uri, file, problem)``: hive.metastore.uris and the hive-site.xml that holds it, or
+    Nones, with the reason when a hive-site.xml could not be read."""
+    problem = None
     spark_home = os.environ.get("SPARK_HOME")
     for conf_dir in (os.environ.get("HIVE_CONF_DIR"),
                      spark_home and os.path.join(spark_home, "conf")):
         site = conf_dir and os.path.join(conf_dir, "hive-site.xml")
         if site and os.path.isfile(site):
-            text = Path(site).read_text(encoding="utf-8", errors="replace")
+            try:
+                text = Path(site).read_text(encoding="utf-8", errors="replace")
+            except OSError as exc:
+                problem = problem or "cannot read %s: %s" % (site, exc.strerror)
+                continue
             match = re.search(r"<name>\s*hive\.metastore\.uris\s*</name>\s*<value>\s*([^<]+?)\s*"
                               r"</value>", text)
             if match:
-                return match.group(1)
-    return None
+                return match.group(1), site, None
+    return None, None, problem
+
+
+def metastore_addresses(uri):
+    """``[(host, port)]`` of a metastore URI, which may list several, separated by commas."""
+    addresses = []
+    for item in filter(None, (part.strip() for part in uri.split(","))):
+        parsed = urlparse(item)                 # ValueError: a port or bracket that is not one
+        if parsed.scheme != "thrift" or not parsed.hostname:
+            raise ValueError("not thrift://host:port")
+        addresses.append((parsed.hostname, parsed.port or 9083))
+    if not addresses:
+        raise ValueError("no address")
+    return addresses
 
 
 def add_arguments(parser):
     parser.add_argument("--metastore-uri",
-                        help="Hive metastore URI, thrift://host:9083. Default: HIVE_METASTORE_URIS "
+                        help="Hive metastore URI, thrift://host:9083, or several separated by "
+                             "commas, tried in turn. Default: HIVE_METASTORE_URIS "
                              "or hive.metastore.uris in hive-site.xml.")
     parser.add_argument("--glue-region", help="AWS region of the Glue catalog. Default: the "
                                               "AWS configuration of the session.")
@@ -144,23 +165,22 @@ class Hms:
     name = "hms"
 
     def __init__(self, uri):
-        self.uri = uri
         try:
-            parsed = urlparse(uri.split(",")[0].strip())
-            valid = parsed.scheme == "thrift" and parsed.hostname
-            self.host, self.port = parsed.hostname, parsed.port or 9083
-        except ValueError:                      # a port or a bracket that is not one
-            valid = False
-        if not valid:
+            self.addresses = metastore_addresses(uri)
+        except ValueError:
             raise lt.ToolError("INVALID_ARGUMENT", "The metastore URI is not thrift://host:port.",
-                               "Pass --metastore-uri thrift://host:9083.")
+                               "Pass --metastore-uri thrift://host:9083.") from None
         self._client = None
 
     @property
     def where(self):
-        return "%s:%s" % (self.host, self.port)
+        """The address in use, or all of them before one has answered."""
+        used = self.addresses[:1] if self._client else self.addresses
+        return ", ".join("%s:%s" % address for address in used)
 
     def _connect(self):
+        """The open client. The addresses are tried in turn, as Hive clients do, and the one
+        that answers is tried first when a later call has to connect again."""
         if self._client is None:
             try:
                 from hive_metastore_client import HiveMetastoreClient
@@ -168,13 +188,21 @@ class Hms:
                 raise lt.ToolError("CAPABILITY_NOT_AVAILABLE",
                                    "The Hive metastore client is not installed.",
                                    "pip install 'hive-metastore-client==1.0.9'") from None
-            try:
-                client = HiveMetastoreClient(self.host, self.port)
-                set_timeout(client, TIMEOUT_SECONDS)
-                client.open()
-            except Exception as exc:  # noqa: BLE001
-                raise unreachable("the Hive metastore at %s" % self.where, exc) from None
-            self._client = client
+            failure = None
+            for address in list(self.addresses):
+                try:
+                    client = HiveMetastoreClient(*address)
+                    set_timeout(client, TIMEOUT_SECONDS)
+                    client.open()
+                except Exception as exc:  # noqa: BLE001
+                    failure = failure or exc
+                    continue
+                self.addresses.remove(address)
+                self.addresses.insert(0, address)
+                self._client = client
+                break
+            else:
+                raise unreachable("the Hive metastore at %s" % self.where, failure) from None
         return self._client
 
     def close(self):
@@ -183,14 +211,19 @@ class Hms:
                 self._client.close()
             except Exception:  # noqa: BLE001, S110 - closing a dead connection is not a finding
                 pass
+            self._client = None
 
     def _call(self, what, fn, *args):
+        """Call the metastore. After a failure the connection is dropped: the late reply of a
+        call that timed out would be read as the answer to the next one."""
         try:
             return fn(*args)
         except Exception as exc:  # noqa: BLE001
             if type(exc).__name__ == "NoSuchObjectException":
                 return None
-            raise unreachable("the Hive metastore at %s (%s)" % (self.where, what), exc) from None
+            error = unreachable("the Hive metastore at %s (%s)" % (self.where, what), exc)
+            self.close()
+            raise error from None
 
     def ping(self):
         client = self._connect()
@@ -343,9 +376,12 @@ def configured(args, wanted):
     ``wanted``. A catalog with no configuration is listed with ``None``."""
     out = []
     if "hms" in wanted:
-        uri = args.metastore_uri or os.environ.get("HIVE_METASTORE_URIS") or hive_site_uri()
+        uri, problem = args.metastore_uri or os.environ.get("HIVE_METASTORE_URIS"), None
+        if not uri:
+            uri, _, problem = hive_site_uri()
         out.append(("hms", Hms(uri), "configured") if uri else
-                   ("hms", None, "no --metastore-uri, HIVE_METASTORE_URIS or hive-site.xml"))
+                   ("hms", None,
+                    problem or "no --metastore-uri, HIVE_METASTORE_URIS or hive-site.xml"))
     if "glue" in wanted:
         region = args.glue_region or _session_region()
         if region:

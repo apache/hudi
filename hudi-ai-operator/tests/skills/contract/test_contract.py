@@ -341,6 +341,7 @@ class HelperTest(unittest.TestCase):
     def test_redact_keeps_ordinary_text(self):
         for text in (
                 '{"url":"https://x.com","email":"a@b.com"}', "https://x.com,a@b.com",
+                "https://x.com,Bob,a@b.com", 'https://x.com,"Bob",,42,a@b.com',
                 '{"url":"https://x.com:8443","email":"a@b.com"}',
                 '[{"u":"http://h:80"},{"e":"a@b"}]',
                 "{'u': 'thrift://h:9083','e':'a@b.com'}", "https://x.com?to=a@b.com",
@@ -420,7 +421,8 @@ class HelperTest(unittest.TestCase):
         # text is read again for every item.
         for unit, count in (("s3://u:p@h/x ", 40000), ("s3://u:p@h/x,", 40000),
                             ("https://tok@h/x ", 40000), ("s3://token=", 100000),
-                            (" s3://b/token=a", 140000)):
+                            (" s3://b/token=a", 140000),
+                            ("https://x.com,a,b,", 40000), ("https://x.com" + ",a" * 1000, 60)):
             for redact in (lt.redact, lt.redact_uri):
                 with self.subTest(unit=unit, redact=redact.__name__):
                     start = time.monotonic()
