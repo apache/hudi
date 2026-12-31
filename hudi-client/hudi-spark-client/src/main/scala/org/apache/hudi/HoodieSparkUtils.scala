@@ -24,7 +24,7 @@ import org.apache.hudi.common.config.TimestampKeyGeneratorConfig
 import org.apache.hudi.common.model.HoodieRecord
 import org.apache.hudi.common.schema.HoodieSchema
 import org.apache.hudi.common.util.{StringUtils, Option => HOption}
-import org.apache.hudi.keygen.TimestampBasedAvroKeyGenerator
+import org.apache.hudi.keygen.{BaseKeyGenerator, CustomAvroKeyGenerator, TimestampBasedAvroKeyGenerator}
 import org.apache.hudi.keygen.constant.KeyGeneratorType
 import org.apache.hudi.storage.StoragePath
 import org.apache.hudi.util.ExceptionWrappingIterator
@@ -47,6 +47,7 @@ import org.apache.spark.unsafe.types.UTF8String
 
 import java.time.LocalDate
 import java.time.format.{DateTimeFormatter, DateTimeParseException}
+import java.util.Collections
 import scala.collection.JavaConverters._
 import scala.reflect.ClassTag
 
@@ -248,12 +249,68 @@ object HoodieSparkUtils extends SparkAdapterSupport with SparkVersionsSupport wi
       // we couldn't reconstruct initial partition column values from partition paths due to lost data after formatting.
       // But the output for these cases is in a string format, so we can pass partitionPath as UTF8String
       Array.fill(partitionColumns.length)(UTF8String.fromString(partitionPath))
-    } else if(usePartitionValueExtractorOnRead && !StringUtils.isNullOrEmpty(partitionValueExtractorClass)) {
+    } else if (usePartitionValueExtractorOnRead && !StringUtils.isNullOrEmpty(partitionValueExtractorClass)) {
+      val epochMicrosTimestampColumns =
+        getEpochMicrosTimestampPartitionColumns(tableConfig, keyGeneratorClass, partitionColumns)
       parsePartitionValuesBasedOnPartitionValueExtractor(partitionValueExtractorClass, partitionPath,
-        partitionColumns, tableSchema, timeZoneId)
+        partitionColumns, tableSchema, timeZoneId, epochMicrosTimestampColumns)
     } else {
-      doParsePartitionColumnValues(partitionColumns, partitionPath, tableBasePath, tableSchema, timeZoneId,
-        shouldValidatePartitionColumns, tableConfig.getSlashSeparatedDatePartitioning)
+      val epochMicrosTimestampColumns =
+        getEpochMicrosTimestampPartitionColumns(tableConfig, keyGeneratorClass, partitionColumns)
+      doParsePartitionColumnValuesInternal(partitionColumns, partitionPath, tableBasePath, tableSchema, timeZoneId,
+        shouldValidatePartitionColumns, tableConfig.getSlashSeparatedDatePartitioning, epochMicrosTimestampColumns)
+    }
+  }
+
+  /**
+   * Returns the partition columns whose `TimestampType` path values may be written as raw epoch
+   * microseconds by Hudi's Avro key generators (when consistent logical timestamps are disabled).
+   *
+   * Only built-in key generators that write raw field values directly (`Simple*`, `Complex*`, and
+   * `:simple` fields of `Custom*`) can produce epoch-microsecond strings. Formatted timestamp
+   * generators (`TimestampBased*`, `:timestamp` fields of `Custom*`), legacy `Custom*` tables
+   * without persisted field types, and user-provided or unspecified key generators are excluded
+   * so formatted year directories such as `2023` stay on Spark's standard timestamp cast path.
+   */
+  private[hudi] def getEpochMicrosTimestampPartitionColumns(tableConfig: HoodieTableConfig,
+                                                            partitionColumns: Array[String]): Set[String] = {
+    if (tableConfig == null || partitionColumns.isEmpty) {
+      Set.empty
+    } else {
+      getEpochMicrosTimestampPartitionColumns(tableConfig, KeyGeneratorType.getKeyGeneratorClassName(tableConfig), partitionColumns)
+    }
+  }
+
+  private def getEpochMicrosTimestampPartitionColumns(tableConfig: HoodieTableConfig,
+                                                      keyGeneratorClass: String,
+                                                      partitionColumns: Array[String]): Set[String] = {
+    if (StringUtils.isNullOrEmpty(keyGeneratorClass) || partitionColumns.isEmpty) {
+      Set.empty
+    } else {
+      KeyGeneratorType.fromClassName(keyGeneratorClass) match {
+        case KeyGeneratorType.SIMPLE
+             | KeyGeneratorType.SIMPLE_AVRO
+             | KeyGeneratorType.COMPLEX
+             | KeyGeneratorType.COMPLEX_AVRO =>
+          partitionColumns.toSet
+        case KeyGeneratorType.CUSTOM
+             | KeyGeneratorType.CUSTOM_AVRO =>
+          HoodieTableConfig.getPartitionFieldsForKeyGenerator(tableConfig)
+            .orElse(Collections.emptyList())
+            .asScala
+            .flatMap { rawField =>
+              val parts = rawField.trim.split(BaseKeyGenerator.CUSTOM_KEY_GENERATOR_SPLIT_REGEX)
+              if (parts.length == 2
+                && parts(0).trim.nonEmpty
+                && CustomAvroKeyGenerator.PartitionKeyType.SIMPLE.name.equalsIgnoreCase(parts(1).trim)) {
+                Some(parts(0).trim)
+              } else {
+                None
+              }
+            }.toSet
+        case _ =>
+          Set.empty
+      }
     }
   }
 
@@ -271,7 +328,8 @@ object HoodieSparkUtils extends SparkAdapterSupport with SparkVersionsSupport wi
       partitionPath: String,
       partitionColumns: Array[String],
       tableSchema: StructType,
-      timeZoneId: String): Array[Object] = {
+      timeZoneId: String,
+      epochMicrosTimestampColumns: Set[String]): Array[Object] = {
     try {
       val partitionValueExtractor = Class.forName(partitionValueExtractorClass)
         .getDeclaredConstructor()
@@ -280,7 +338,7 @@ object HoodieSparkUtils extends SparkAdapterSupport with SparkVersionsSupport wi
       val partitionValues = partitionValueExtractor.extractPartitionValuesInPath(partitionPath).asScala.toArray
       val partitionSchema = buildPartitionSchemaForNestedFields(tableSchema, partitionColumns)
       val typedValues = partitionValues.zip(partitionSchema.fields).map { case (stringValue, field) =>
-        castStringToType(stringValue, field.dataType, timeZoneId)
+        castStringToType(stringValue, field.dataType, timeZoneId, epochMicrosTimestampColumns.contains(field.name))
       }
       typedValues.map(_.asInstanceOf[Object])
     } catch {
@@ -295,7 +353,30 @@ object HoodieSparkUtils extends SparkAdapterSupport with SparkVersionsSupport wi
                                    schema: StructType,
                                    timeZoneId: String,
                                    shouldValidatePartitionCols: Boolean,
-                                   slashSeparatedDatePartitioning: Boolean): Array[Object] = {
+                                   slashSeparatedDatePartitioning: Boolean): Array[Object] =
+    doParsePartitionColumnValuesInternal(partitionColumns, partitionPath, basePath, schema, timeZoneId,
+      shouldValidatePartitionCols, slashSeparatedDatePartitioning, Set.empty)
+
+  def doParsePartitionColumnValues(partitionColumns: Array[String],
+                                   partitionPath: String,
+                                   basePath: StoragePath,
+                                   schema: StructType,
+                                   tableConfig: HoodieTableConfig,
+                                   timeZoneId: String,
+                                   shouldValidatePartitionCols: Boolean,
+                                   slashSeparatedDatePartitioning: Boolean): Array[Object] =
+    doParsePartitionColumnValuesInternal(partitionColumns, partitionPath, basePath, schema, timeZoneId,
+      shouldValidatePartitionCols, slashSeparatedDatePartitioning,
+      getEpochMicrosTimestampPartitionColumns(tableConfig, partitionColumns))
+
+  private def doParsePartitionColumnValuesInternal(partitionColumns: Array[String],
+                                                   partitionPath: String,
+                                                   basePath: StoragePath,
+                                                   schema: StructType,
+                                                   timeZoneId: String,
+                                                   shouldValidatePartitionCols: Boolean,
+                                                   slashSeparatedDatePartitioning: Boolean,
+                                                   epochMicrosTimestampColumns: Set[String]): Array[Object] = {
     if (partitionColumns.length == 0) {
       // This is a non-partitioned table
       Array.empty
@@ -317,7 +398,9 @@ object HoodieSparkUtils extends SparkAdapterSupport with SparkVersionsSupport wi
           }
           val partitionSchema = buildPartitionSchemaForNestedFields(schema, partitionColumns)
           val typedValue = if (partitionSchema.fields.nonEmpty) {
-            castStringToType(partitionValue, partitionSchema.fields.head.dataType, timeZoneId)
+            val field = partitionSchema.fields.head
+            castStringToType(partitionValue, field.dataType, timeZoneId,
+              epochMicrosTimestampColumns.contains(field.name))
           } else {
             UTF8String.fromString(partitionValue)
           }
@@ -328,7 +411,8 @@ object HoodieSparkUtils extends SparkAdapterSupport with SparkVersionsSupport wi
             val partitionValues = splitHiveSlashPartitions(partitionFragments, partitionColumns.length)
             val partitionSchema = buildPartitionSchemaForNestedFields(schema, partitionColumns)
             val typedValues = partitionValues.zip(partitionSchema.fields).map { case (stringValue, field) =>
-              castStringToType(stringValue, field.dataType, timeZoneId)
+              castStringToType(stringValue, field.dataType, timeZoneId,
+                epochMicrosTimestampColumns.contains(field.name))
             }
             typedValues.map(_.asInstanceOf[Object])
           } else {
@@ -361,14 +445,15 @@ object HoodieSparkUtils extends SparkAdapterSupport with SparkVersionsSupport wi
         val pathWithPartitionName = new StoragePath(basePath, partitionWithName)
         val partitionSchema = buildPartitionSchemaForNestedFields(schema, partitionColumns)
         val partitionValues = parsePartitionPath(pathWithPartitionName, partitionSchema, timeZoneId,
-          basePath, shouldValidatePartitionCols)
+          basePath, shouldValidatePartitionCols, epochMicrosTimestampColumns)
         partitionValues.map(_.asInstanceOf[Object]).toArray
       }
     }
   }
 
   private def parsePartitionPath(partitionPath: StoragePath, partitionSchema: StructType, timeZoneId: String,
-                                 basePath: StoragePath, shouldValidatePartitionCols: Boolean): Seq[Any] = {
+                                 basePath: StoragePath, shouldValidatePartitionCols: Boolean,
+                                 epochMicrosTimestampColumns: Set[String]): Seq[Any] = {
     val partitionDataTypes = partitionSchema.map(f => f.name -> f.dataType).toMap
     SparkParsePartitionUtil.parsePartition(
       new Path(partitionPath.toUri),
@@ -376,7 +461,8 @@ object HoodieSparkUtils extends SparkAdapterSupport with SparkVersionsSupport wi
       Set(new Path(basePath.toUri)),
       partitionDataTypes,
       getTimeZone(timeZoneId),
-      validatePartitionValues = shouldValidatePartitionCols
+      shouldValidatePartitionCols,
+      epochMicrosTimestampColumns
     ).toSeq(partitionSchema)
   }
 
@@ -425,9 +511,16 @@ object HoodieSparkUtils extends SparkAdapterSupport with SparkVersionsSupport wi
 
   def castStringToType(value: String,
                        dataType: org.apache.spark.sql.types.DataType,
-                       timeZoneId: String): Any = {
+                       timeZoneId: String): Any =
+    castStringToType(value, dataType, timeZoneId, parseEpochMicrosTimestamp = false)
+
+  def castStringToType(value: String,
+                       dataType: org.apache.spark.sql.types.DataType,
+                       timeZoneId: String,
+                       parseEpochMicrosTimestamp: Boolean): Any = {
     try {
-      SparkParsePartitionUtil.castPartValueToDesiredType(dataType, value, getTimeZone(timeZoneId).toZoneId)
+      SparkParsePartitionUtil.castPartValueToDesiredType(
+        dataType, value, getTimeZone(timeZoneId).toZoneId, parseEpochMicrosTimestamp)
     } catch {
       case _: Exception =>
         // NOTE: A partition path that cannot be converted is left in its string representation,

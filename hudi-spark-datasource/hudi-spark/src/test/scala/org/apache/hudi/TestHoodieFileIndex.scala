@@ -23,8 +23,9 @@ import org.apache.hudi.HoodieConversionUtils.toJavaOption
 import org.apache.hudi.HoodieFileIndex.DataSkippingFailureMode
 import org.apache.hudi.client.HoodieJavaWriteClient
 import org.apache.hudi.client.common.HoodieJavaEngineContext
+import org.apache.hudi.client.utils.SparkPartitionUtils
 import org.apache.hudi.common.config.{HoodieConfig, HoodieMetadataConfig, HoodieStorageConfig, TypedProperties}
-import org.apache.hudi.common.config.TimestampKeyGeneratorConfig.{TIMESTAMP_INPUT_DATE_FORMAT, TIMESTAMP_OUTPUT_DATE_FORMAT, TIMESTAMP_TYPE_FIELD}
+import org.apache.hudi.common.config.TimestampKeyGeneratorConfig.{INPUT_TIME_UNIT, TIMESTAMP_INPUT_DATE_FORMAT, TIMESTAMP_OUTPUT_DATE_FORMAT, TIMESTAMP_OUTPUT_TIMEZONE_FORMAT, TIMESTAMP_TYPE_FIELD}
 import org.apache.hudi.common.engine.EngineType
 import org.apache.hudi.common.fs.FSUtils
 import org.apache.hudi.common.model.{FileSlice, HoodieBaseFile, HoodieRecord, HoodieTableType}
@@ -36,6 +37,7 @@ import org.apache.hudi.common.util.PartitionPathEncodeUtils
 import org.apache.hudi.common.util.StringUtils.isNullOrEmpty
 import org.apache.hudi.config.{HoodieCompactionConfig, HoodieWriteConfig}
 import org.apache.hudi.exception.HoodieException
+import org.apache.hudi.keygen.{ComplexKeyGenerator, CustomKeyGenerator}
 import org.apache.hudi.keygen.TimestampBasedAvroKeyGenerator.TimestampType
 import org.apache.hudi.keygen.constant.KeyGeneratorType
 import org.apache.hudi.storage.StoragePath
@@ -994,6 +996,296 @@ class TestHoodieFileIndex extends HoodieSparkClientTestBase with ScalaAssertionS
       queryOpts + (DataSourceReadOptions.FILE_INDEX_LISTING_MODE_OVERRIDE.key -> FILE_INDEX_LISTING_MODE_LAZY),
       shouldEmbedFileSlices = true)
     assertEquals(Set("2021-Jan-01"), fileIndex.listFiles(Seq(filterOn("2021-jan-01")), Seq.empty).map(_.values.getString(0)).toSet)
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = Array(false, true))
+  def testTimestampPartitionValuesWrittenAsEpochMicros(ansiEnabled: Boolean): Unit = {
+    val inputDF = spark.sql(
+      """
+        |SELECT 1 AS id, timestamp_micros(1123456) AS partitionpath
+        |UNION ALL SELECT 2 AS id, timestamp_micros(123456) AS partitionpath
+        |UNION ALL SELECT 3 AS id, timestamp_micros(0) AS partitionpath
+        |UNION ALL SELECT 4 AS id, timestamp_micros(-1000000) AS partitionpath
+        |UNION ALL SELECT 5 AS id, timestamp_micros(1700000000123456) AS partitionpath
+        |UNION ALL SELECT 6 AS id, CAST(NULL AS TIMESTAMP) AS partitionpath
+        |UNION ALL SELECT 7 AS id, timestamp_micros(2023) AS partitionpath
+      """.stripMargin)
+
+    inputDF.write.format("hudi")
+      .option(HoodieWriteConfig.TBL_NAME.key, "hoodie_test")
+      .option(RECORDKEY_FIELD.key, "id")
+      .option(PARTITIONPATH_FIELD.key, "partitionpath")
+      .option(HoodieTableConfig.ORDERING_FIELDS.key, "id")
+      .option(OPERATION.key, INSERT_OPERATION_OPT_VAL)
+      .mode(SaveMode.Overwrite)
+      .save(basePath)
+    metaClient = HoodieTableMetaClient.reload(metaClient)
+
+    val expectedRows = Seq(
+      (1, Some(1123456L)),
+      (2, Some(123456L)),
+      (3, Some(0L)),
+      (4, Some(-1000000L)),
+      (5, Some(1700000000123456L)),
+      (6, None),
+      (7, Some(2023L))
+    )
+
+    Seq("UTC", "Asia/Kolkata").foreach { zoneId =>
+      withSessionConf(Map("spark.sql.ansi.enabled" -> ansiEnabled.toString, "spark.sql.session.timeZone" -> zoneId)) {
+        val fileIndex = HoodieFileIndex(spark, metaClient, None, queryOpts)
+        assertEquals(
+          Set("-1000000", "0", "2023", "1123456", "123456", "1700000000123456", PartitionPathEncodeUtils.DEFAULT_PARTITION_PATH),
+          fileIndex.getAllQueryPartitionPaths.asScala.map(_.getPath).toSet)
+        assertEquals(1123456L, SparkPartitionUtils.getPartitionFieldVals(
+          metaClient.getTableConfig, "1123456", basePath, fileIndex.rawHoodieSchema,
+          spark.sparkContext.hadoopConfiguration).head)
+        assertEquals(2023L, SparkPartitionUtils.getPartitionFieldVals(
+          metaClient.getTableConfig, "2023", basePath, fileIndex.rawHoodieSchema,
+          spark.sparkContext.hadoopConfiguration).head)
+
+        val readDF = spark.read.format("hudi").load(basePath)
+        val actualRows = readDF.selectExpr("id", "unix_micros(partitionpath)")
+          .collect()
+          .map(r => (r.getInt(0), if (r.isNullAt(1)) None else Some(r.getLong(1))))
+          .sortBy(_._1)
+          .toSeq
+        assertEquals(expectedRows, actualRows, s"Full scan mismatch for ansi=$ansiEnabled, tz=$zoneId")
+
+        assertEquals(Seq(1),
+          readDF.filter("partitionpath = timestamp_micros(1123456)").select("id").collect().map(_.getInt(0)).toSeq)
+        assertEquals(Seq(2),
+          readDF.filter("partitionpath = timestamp_micros(123456)").select("id").collect().map(_.getInt(0)).toSeq)
+        assertEquals(Seq(7),
+          readDF.filter("partitionpath = timestamp_micros(2023)").select("id").collect().map(_.getInt(0)).toSeq)
+        assertEquals(Seq(4),
+          readDF.filter("partitionpath < timestamp_micros(0)").select("id").collect().map(_.getInt(0)).toSeq)
+        assertEquals(Seq(6),
+          readDF.filter("partitionpath IS NULL").select("id").collect().map(_.getInt(0)).toSeq)
+      }
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = Array(false, true))
+  def testTimestampPartitionValuesHiveStyleAndFormattedPaths(ansiEnabled: Boolean): Unit = {
+    withSessionConf(Map("spark.sql.ansi.enabled" -> ansiEnabled.toString, "spark.sql.session.timeZone" -> "UTC")) {
+      // Hive-style, URL-encoded epoch-micros partitions extracted directly from the partition path
+      val hiveStylePath = s"$basePath/epoch_micros_hive_style"
+      spark.sql(
+        """
+          |SELECT 1 AS id, timestamp_micros(1123456) AS partitionpath
+          |UNION ALL SELECT 2 AS id, timestamp_micros(123456) AS partitionpath
+        """.stripMargin)
+        .write.format("hudi")
+        .option(HoodieWriteConfig.TBL_NAME.key, "hoodie_test_hive_style")
+        .option(RECORDKEY_FIELD.key, "id")
+        .option(PARTITIONPATH_FIELD.key, "partitionpath")
+        .option(HoodieTableConfig.ORDERING_FIELDS.key, "id")
+        .option(OPERATION.key, INSERT_OPERATION_OPT_VAL)
+        .option(HIVE_STYLE_PARTITIONING.key, "true")
+        .option(URL_ENCODE_PARTITIONING.key, "true")
+        .mode(SaveMode.Overwrite)
+        .save(hiveStylePath)
+
+      val hiveStyleRead = spark.read.format("hudi")
+        .option(DataSourceReadOptions.EXTRACT_PARTITION_VALUES_FROM_PARTITION_PATH.key, "true")
+        .load(hiveStylePath)
+      val hiveStyleActual = hiveStyleRead
+        .selectExpr("id", "unix_micros(partitionpath)")
+        .collect()
+        .map(r => (r.getInt(0), r.getLong(1)))
+        .sortBy(_._1)
+        .toSeq
+      assertEquals(Seq((1, 1123456L), (2, 123456L)), hiveStyleActual)
+      assertEquals(Seq(1),
+        hiveStyleRead.filter("partitionpath = timestamp_micros(1123456)").select("id").collect().map(_.getInt(0)).toSeq)
+
+      // Formatted timestamp partition paths (consistent logical timestamps enabled) still read and prune cleanly.
+      // Consistent logical timestamps format through java.sql.Timestamp#toString in the JVM default zone, so align
+      // the Spark session timezone with it for the round-trip assertion.
+      val formattedPath = s"$basePath/formatted_ts"
+      withSessionConf(Map("spark.sql.session.timeZone" -> java.util.TimeZone.getDefault.getID)) {
+        spark.sql(
+          """
+            |SELECT 1 AS id, TIMESTAMP '2023-03-01 01:02:03' AS partitionpath
+            |UNION ALL SELECT 2 AS id, TIMESTAMP '2023-03-02 04:05:06' AS partitionpath
+          """.stripMargin)
+          .write.format("hudi")
+          .option(HoodieWriteConfig.TBL_NAME.key, "hoodie_test_formatted")
+          .option(RECORDKEY_FIELD.key, "id")
+          .option(PARTITIONPATH_FIELD.key, "partitionpath")
+          .option(HoodieTableConfig.ORDERING_FIELDS.key, "id")
+          .option(OPERATION.key, INSERT_OPERATION_OPT_VAL)
+          .option(KEYGENERATOR_CONSISTENT_LOGICAL_TIMESTAMP_ENABLED.key, "true")
+          .option(URL_ENCODE_PARTITIONING.key, "true")
+          .mode(SaveMode.Overwrite)
+          .save(formattedPath)
+
+        val formattedRead = spark.read.format("hudi").load(formattedPath)
+        assertEquals(Seq(1, 2), formattedRead.select("id").collect().map(_.getInt(0)).sorted.toSeq)
+        assertEquals(Seq(2),
+          formattedRead.filter("partitionpath = TIMESTAMP '2023-03-02 04:05:06'")
+            .select("id").collect().map(_.getInt(0)).toSeq)
+      }
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = Array(false, true))
+  def testCustomKeyGeneratorTimestampFormattedYearPartitionPruning(ansiEnabled: Boolean): Unit = {
+    withSessionConf(Map("spark.sql.ansi.enabled" -> ansiEnabled.toString, "spark.sql.session.timeZone" -> "UTC")) {
+      val customYearPath = s"$basePath/custom_year_ts"
+      spark.sql(
+        """
+          |SELECT 1 AS id, timestamp_micros(1672531200000000) AS ts
+          |UNION ALL
+          |SELECT 2 AS id, timestamp_micros(1704067200000000) AS ts
+        """.stripMargin)
+        .write.format("hudi")
+        .option(HoodieWriteConfig.TBL_NAME.key, "years")
+        .option(RECORDKEY_FIELD.key, "id")
+        .option(HoodieTableConfig.ORDERING_FIELDS.key, "id")
+        .option(OPERATION.key, INSERT_OPERATION_OPT_VAL)
+        .option(KEYGENERATOR_CLASS_NAME.key, classOf[CustomKeyGenerator].getName)
+        .option(PARTITIONPATH_FIELD.key, "ts:timestamp")
+        .option(KEYGENERATOR_CONSISTENT_LOGICAL_TIMESTAMP_ENABLED.key, "true")
+        .option(TIMESTAMP_TYPE_FIELD.key, TimestampType.SCALAR.name)
+        .option(INPUT_TIME_UNIT.key, TimeUnit.MICROSECONDS.name)
+        .option(TIMESTAMP_OUTPUT_DATE_FORMAT.key, "yyyy")
+        .option(TIMESTAMP_OUTPUT_TIMEZONE_FORMAT.key, "UTC")
+        .option(HoodieMetadataConfig.ENABLE.key, "false")
+        .mode(SaveMode.Overwrite)
+        .save(customYearPath)
+
+      val tableMetaClient = HoodieTableMetaClient.builder()
+        .setConf(storageConf)
+        .setBasePath(customYearPath)
+        .build()
+      val fileIndex = HoodieFileIndex(spark, tableMetaClient, None,
+        queryOpts + ("path" -> customYearPath, HoodieMetadataConfig.ENABLE.key -> "false"))
+      assertEquals(Set("2023", "2024"), fileIndex.getAllQueryPartitionPaths.asScala.map(_.getPath).toSet)
+      assertEquals(1672531200000000L, SparkPartitionUtils.getPartitionFieldVals(
+        tableMetaClient.getTableConfig, "2023", customYearPath, fileIndex.rawHoodieSchema,
+        spark.sparkContext.hadoopConfiguration).head)
+
+      def verifyYearQueries(listingMode: String, prefixAnalysisEnabled: Boolean): Unit = {
+        val df = spark.read.format("hudi")
+          .option(HoodieMetadataConfig.ENABLE.key, "false")
+          .option(DataSourceReadOptions.FILE_INDEX_LISTING_MODE_OVERRIDE.key, listingMode)
+          .option(DataSourceReadOptions.FILE_INDEX_LISTING_PARTITION_PATH_PREFIX_ANALYSIS_ENABLED.key,
+            prefixAnalysisEnabled.toString)
+          .load(customYearPath)
+
+        def ids(predicate: String): Seq[Int] =
+          df.filter(predicate).select("id").collect().map(_.getInt(0)).sorted.toSeq
+
+        assertEquals(Seq(1), ids("ts = timestamp_micros(1672531200000000)"),
+          s"Equality filter mismatch for ansi=$ansiEnabled, listingMode=$listingMode, prefix=$prefixAnalysisEnabled")
+        assertEquals(Seq(1),
+          ids("ts >= timestamp_micros(1672531200000000) AND ts < timestamp_micros(1672531200000001)"),
+          s"Range filter mismatch for ansi=$ansiEnabled, listingMode=$listingMode, prefix=$prefixAnalysisEnabled")
+        assertEquals(Seq(1, 2), ids("1 = 1"),
+          s"Unfiltered read mismatch for ansi=$ansiEnabled, listingMode=$listingMode, prefix=$prefixAnalysisEnabled")
+      }
+
+      verifyYearQueries(FILE_INDEX_LISTING_MODE_LAZY, prefixAnalysisEnabled = true)
+      verifyYearQueries(FILE_INDEX_LISTING_MODE_LAZY, prefixAnalysisEnabled = false)
+      verifyYearQueries(FILE_INDEX_LISTING_MODE_EAGER, prefixAnalysisEnabled = true)
+
+      // Legacy pre-v8 CustomKeyGenerator tables omit :timestamp from hoodie.table.partition.fields
+      val props = new Properties()
+      props.setProperty(HoodieTableConfig.PARTITION_FIELDS.key, "ts")
+      HoodieTableConfig.update(tableMetaClient.getStorage, tableMetaClient.getMetaPath, props)
+      verifyYearQueries(FILE_INDEX_LISTING_MODE_LAZY, prefixAnalysisEnabled = true)
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = Array(false, true))
+  def testCustomKeyGeneratorMixedAndComplexTimestampPartitions(ansiEnabled: Boolean): Unit = {
+    withSessionConf(Map("spark.sql.ansi.enabled" -> ansiEnabled.toString, "spark.sql.session.timeZone" -> "UTC")) {
+      // CustomKeyGenerator mixing a raw epoch-micros :simple column with a formatted yyyy :timestamp column
+      val mixedPath = s"$basePath/custom_mixed_ts"
+      spark.sql(
+        """
+          |SELECT 1 AS id, timestamp_micros(123456) AS ts_raw, timestamp_micros(1672531200000000) AS ts_year
+          |UNION ALL
+          |SELECT 2 AS id, timestamp_micros(1123456) AS ts_raw, timestamp_micros(1704067200000000) AS ts_year
+        """.stripMargin)
+        .write.format("hudi")
+        .option(HoodieWriteConfig.TBL_NAME.key, "mixed_custom_ts")
+        .option(RECORDKEY_FIELD.key, "id")
+        .option(HoodieTableConfig.ORDERING_FIELDS.key, "id")
+        .option(OPERATION.key, INSERT_OPERATION_OPT_VAL)
+        .option(KEYGENERATOR_CLASS_NAME.key, classOf[CustomKeyGenerator].getName)
+        .option(PARTITIONPATH_FIELD.key, "ts_raw:simple,ts_year:timestamp")
+        .option(TIMESTAMP_TYPE_FIELD.key, TimestampType.SCALAR.name)
+        .option(INPUT_TIME_UNIT.key, TimeUnit.MICROSECONDS.name)
+        .option(TIMESTAMP_OUTPUT_DATE_FORMAT.key, "yyyy")
+        .option(TIMESTAMP_OUTPUT_TIMEZONE_FORMAT.key, "UTC")
+        .mode(SaveMode.Overwrite)
+        .save(mixedPath)
+
+      val mixedMetaClient = HoodieTableMetaClient.builder()
+        .setConf(storageConf)
+        .setBasePath(mixedPath)
+        .build()
+      val mixedFileIndex = HoodieFileIndex(spark, mixedMetaClient, None, queryOpts + ("path" -> mixedPath))
+      assertEquals(Set("123456/2023", "1123456/2024"),
+        mixedFileIndex.getAllQueryPartitionPaths.asScala.map(_.getPath).toSet)
+
+      val mixedRead = spark.read.format("hudi").load(mixedPath)
+      assertEquals(Seq((1, 123456L, 1672531200000000L), (2, 1123456L, 1704067200000000L)),
+        mixedRead.selectExpr("id", "unix_micros(ts_raw)", "unix_micros(ts_year)")
+          .collect().map(r => (r.getInt(0), r.getLong(1), r.getLong(2))).sortBy(_._1).toSeq)
+      assertEquals(Seq(1),
+        mixedRead.filter("ts_raw = timestamp_micros(123456)").select("id").collect().map(_.getInt(0)).toSeq)
+      assertEquals(Seq(2),
+        mixedRead.filter("ts_year = timestamp_micros(1704067200000000)").select("id").collect().map(_.getInt(0)).toSeq)
+      assertEquals(Seq(1),
+        mixedRead.filter("ts_raw = timestamp_micros(123456) AND ts_year = timestamp_micros(1672531200000000)")
+          .select("id").collect().map(_.getInt(0)).toSeq)
+
+      // ComplexKeyGenerator with composite (region, ts) epoch-micros partition
+      val complexPath = s"$basePath/complex_epoch_micros"
+      spark.sql(
+        """
+          |SELECT 1 AS id, 'us' AS region, timestamp_micros(123456) AS ts
+          |UNION ALL
+          |SELECT 2 AS id, 'eu' AS region, timestamp_micros(1123456) AS ts
+        """.stripMargin)
+        .write.format("hudi")
+        .option(HoodieWriteConfig.TBL_NAME.key, "complex_ts")
+        .option(RECORDKEY_FIELD.key, "id")
+        .option(HoodieTableConfig.ORDERING_FIELDS.key, "id")
+        .option(OPERATION.key, INSERT_OPERATION_OPT_VAL)
+        .option(KEYGENERATOR_CLASS_NAME.key, classOf[ComplexKeyGenerator].getName)
+        .option(PARTITIONPATH_FIELD.key, "region,ts")
+        .mode(SaveMode.Overwrite)
+        .save(complexPath)
+
+      val complexRead = spark.read.format("hudi").load(complexPath)
+      assertEquals(Seq(1),
+        complexRead.filter("region = 'us' AND ts = timestamp_micros(123456)").select("id").collect().map(_.getInt(0)).toSeq)
+      assertEquals(Seq(2),
+        complexRead.filter("ts = timestamp_micros(1123456)").select("id").collect().map(_.getInt(0)).toSeq)
+    }
+  }
+
+  private def withSessionConf[T](confs: Map[String, String])(f: => T): T = {
+    val sessionConf = spark.sessionState.conf
+    val previous = confs.keys.map(k => k -> sessionConf.getConfString(k, null)).toMap
+    confs.foreach { case (k, v) => sessionConf.setConfString(k, v) }
+    try {
+      f
+    } finally {
+      previous.foreach {
+        case (k, null) => sessionConf.unsetConf(k)
+        case (k, v) => sessionConf.setConfString(k, v)
+      }
+    }
   }
 
   /**

@@ -54,6 +54,17 @@ object SparkParsePartitionUtil extends Serializable {
                               userSpecifiedDataTypes: Map[String, DataType],
                               tz: TimeZone,
                               validatePartitionValues: Boolean = false): InternalRow = {
+    parsePartition(path, typeInference, basePaths, userSpecifiedDataTypes, tz,
+      validatePartitionValues, epochMicrosTimestampColumns = Set.empty)
+  }
+
+  def parsePartition(path: Path,
+                              typeInference: Boolean,
+                              basePaths: Set[Path],
+                              userSpecifiedDataTypes: Map[String, DataType],
+                              tz: TimeZone,
+                              validatePartitionValues: Boolean,
+                              epochMicrosTimestampColumns: Set[String]): InternalRow = {
     val (dateFormatter, timestampFormatter) = cache.computeIfAbsent(tz.toZoneId, zoneId => {
       val dateFormatter = ReflectUtil.getDateFormatter(zoneId)
       val timestampFormatter = TimestampFormatter(timestampPartitionPattern, zoneId, isParsing = true)
@@ -68,7 +79,11 @@ object SparkParsePartitionUtil extends Serializable {
       case PartitionValues(columnNames: Seq[String], typedValues: Seq[TypedPartValue]) =>
         val rowValues = columnNames.zip(typedValues).map { case (columnName, typedValue) =>
           try {
-            castPartValueToDesiredType(typedValue.dataType, typedValue.value, tz.toZoneId)
+            castPartValueToDesiredType(
+              typedValue.dataType,
+              typedValue.value,
+              tz.toZoneId,
+              epochMicrosTimestampColumns.contains(columnName))
           } catch {
             case NonFatal(_) =>
               if (validatePartitionValues) {
@@ -254,7 +269,14 @@ object SparkParsePartitionUtil extends Serializable {
   def castPartValueToDesiredType(
                                   desiredType: DataType,
                                   value: String,
-                                  zoneId: ZoneId): Any = desiredType match {
+                                  zoneId: ZoneId): Any =
+    castPartValueToDesiredType(desiredType, value, zoneId, parseEpochMicrosTimestamp = false)
+
+  def castPartValueToDesiredType(
+                                  desiredType: DataType,
+                                  value: String,
+                                  zoneId: ZoneId,
+                                  parseEpochMicrosTimestamp: Boolean): Any = desiredType match {
     case _ if value == DEFAULT_PARTITION_PATH => null
     case NullType => null
     case StringType => UTF8String.fromString(unescapePathName(value))
@@ -270,13 +292,54 @@ object SparkParsePartitionUtil extends Serializable {
     // Timestamp types
     case dt: TimestampType =>
       Try {
-        Cast(Literal(unescapePathName(value)), dt, Some(zoneId.getId)).eval()
+        val unescaped = unescapePathName(value)
+        val epochMicros = if (parseEpochMicrosTimestamp) parseEpochMicros(unescaped) else None
+        epochMicros.getOrElse {
+          Cast(Literal(unescaped), dt, Some(zoneId.getId)).eval()
+        }
       }.getOrElse {
         Cast(Cast(Literal(value), DateType, Some(zoneId.getId)), dt).eval()
       }
     case BinaryType => value.getBytes()
     case BooleanType => value.toBoolean
     case dt => throw new IllegalArgumentException(s"Unexpected type $dt")
+  }
+
+  /**
+   * Parses a canonical signed integer string written by Hudi's Avro key generators for
+   * `timestamp-micros` partition columns (when consistent logical timestamps are disabled)
+   * directly as epoch microseconds. Callers opt a column in only when the table's key generator
+   * writes raw values for that column rather than formatted timestamps, because Spark parses
+   * 4-to-6-digit integers such as `123456` or formatted year `2023` as a year.
+   */
+  private def parseEpochMicros(value: String): Option[Long] = {
+    if (value.isEmpty) {
+      None
+    } else {
+      val start = if (value.charAt(0) == '-') 1 else 0
+      val digitCount = value.length - start
+      val validLeadingDigit = (digitCount == 1 && start == 0) || (digitCount > 0 && value.charAt(start) != '0')
+      if (!validLeadingDigit) {
+        None
+      } else {
+        var i = start
+        var allDigits = true
+        while (i < value.length && allDigits) {
+          val c = value.charAt(i)
+          allDigits = c >= '0' && c <= '9'
+          i += 1
+        }
+        if (allDigits) {
+          try {
+            Some(JLong.parseLong(value))
+          } catch {
+            case _: NumberFormatException => None
+          }
+        } else {
+          None
+        }
+      }
+    }
   }
 
   private def fromDecimal(d: Decimal): DecimalType = DecimalType(d.precision, d.scale)

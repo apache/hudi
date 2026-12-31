@@ -45,6 +45,7 @@ public class SparkPartitionUtils {
         partitionPath,
         new StoragePath(basePath),
         HoodieSchemaConversionUtils.convertHoodieSchemaToStructType(writerSchema),
+        tableConfig,
         hadoopConf.get("timeZone", SQLConf.get().sessionLocalTimeZone()),
         hadoopConf.getBoolean("spark.sql.sources.validatePartitionColumns", true),
         slashSeparatedDatePartitioning);
