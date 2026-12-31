@@ -42,7 +42,7 @@ public class UnstructuredSourceConfig extends HoodieConfig {
   public static final ConfigProperty<String> MODE = ConfigProperty
       .key(PREFIX + "mode")
       .noDefaultValue("<required>")
-      .sinceVersion("1.3.0")
+      .sinceVersion("2.0.0")
       .withDocumentation("Which table the unstructured data source's job writes: blob (the blob table, through the quarantine "
           + "transformer) or embedding (the embedding table, through the embedding transformer; it also needs "
           + "hoodie.unstructured.embedding.mode). Required, no default. A table keeps the mode it was created with: the record "
@@ -52,7 +52,7 @@ public class UnstructuredSourceConfig extends HoodieConfig {
   public static final ConfigProperty<String> CLOUD = ConfigProperty
       .key(PREFIX + "cloud")
       .noDefaultValue("<required>")
-      .sinceVersion("1.3.0")
+      .sinceVersion("2.0.0")
       .withDocumentation("Which cloud's events table the unstructured data source reads: s3 (the table the S3 events source "
           + "builds) or gcs (the table the GCS events source builds). Required, no default. A key that belongs only to the other "
           + "cloud is refused at start, such as hoodie.streamer.source.s3incr.fs.prefix under gcs.");
