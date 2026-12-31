@@ -56,96 +56,109 @@ public class HoodieSourceSplitSerializer implements SimpleVersionedSerializer<Ho
   @Override
   public byte[] serialize(HoodieSourceSplit obj) throws IOException {
     ByteArrayOutputStreamWithPos buffer = OUTPUT_BUFFER.get();
-    try (DataOutputStream out = new DataOutputStream(buffer)) {
-
-      // Serialize splitNum
-      out.writeInt(obj.getSplitNum());
-
-      // Serialize basePath (Option<String>)
-      out.writeBoolean(obj.getBasePath().isPresent());
-      if (obj.getBasePath().isPresent()) {
-        out.writeUTF(obj.getBasePath().get());
-      }
-
-      // Serialize logPaths (Option<List<String>>)
-      out.writeBoolean(obj.getLogPaths().isPresent());
-      if (obj.getLogPaths().isPresent()) {
-        List<String> logPaths = obj.getLogPaths().get();
-        out.writeInt(logPaths.size());
-        for (String logPath : logPaths) {
-          out.writeUTF(logPath);
-        }
-      }
-
-      // Serialize tablePath
-      out.writeUTF(obj.getTablePath());
-      // Serialize partitionPath
-      out.writeUTF(obj.getPartitionPath());
-      // Serialize mergeType
-      out.writeUTF(obj.getMergeType());
-      // Serialize latest commit
-      out.writeUTF(obj.getLatestCommit());
-      // Serialize fileId
-      out.writeUTF(obj.getFileId());
-      // Serialize consumed
-      out.writeLong(obj.getConsumed());
-      // Serialize fileOffset
-      out.writeInt(obj.getFileOffset());
-
-      // Serialize instant range (Option<InstantRange>)
-      out.writeBoolean(obj.getInstantRange().isPresent());
-      if (obj.getInstantRange().isPresent()) {
-        InstantRange instantRange = obj.getInstantRange().get();
-        out.writeUTF(instantRange.getRangeType().name());
-
-        if (instantRange instanceof InstantRange.CompositionRange) {
-          throw new UnsupportedOperationException("Composition Range is not supported.");
-        } else if (instantRange instanceof InstantRange.ClosedClosedRangeNullableBoundary
-                || instantRange instanceof InstantRange.OpenClosedRangeNullableBoundary) {
-          out.writeBoolean(true);
-        } else {
-          out.writeBoolean(false);
-        }
-
-        out.writeBoolean(instantRange.getStartInstantOpt().isPresent());
-        if (instantRange.getStartInstantOpt().isPresent()) {
-          out.writeUTF(instantRange.getStartInstantOpt().get());
-        }
-        out.writeBoolean(instantRange.getEndInstantOpt().isPresent());
-        if (instantRange.getEndInstantOpt().isPresent()) {
-          out.writeUTF(instantRange.getEndInstantOpt().get());
-        }
-
-        if (instantRange.getRangeType().equals(InstantRange.RangeType.EXACT_MATCH)) {
-          InstantRange.ExactMatchRange exactMatchRange = (InstantRange.ExactMatchRange) instantRange;
-          out.writeInt(exactMatchRange.getInstants().size());
-          for (String instant : exactMatchRange.getInstants()) {
-            out.writeUTF(instant);
-          }
-        }
-      }
-
-      // Serialize CDC-specific fields if this is a HoodieCdcSourceSplit
-      boolean isCdcSplit = obj instanceof HoodieCdcSourceSplit;
-      out.writeBoolean(isCdcSplit);
-      if (isCdcSplit) {
-        HoodieCdcSourceSplit cdcSplit = (HoodieCdcSourceSplit) obj;
-        out.writeLong(cdcSplit.getMaxCompactionMemoryInBytes());
-        HoodieCDCFileSplit[] changes = cdcSplit.getChanges();
-        out.writeInt(changes.length);
-        if (changes.length > 0) {
-          writeChanges(out, changes);
-        }
-      }
-
-      out.flush();
+    try {
+      writeSplit(obj, new DataOutputStream(buffer));
       return buffer.toByteArray();
     } finally {
-      if (buffer.getBuf().length > MAX_RETAINED_BUFFER_SIZE) {
-        OUTPUT_BUFFER.remove();
-      } else {
-        buffer.reset();
+      releaseBuffer(buffer);
+    }
+  }
+
+  /**
+   * Writes the split, without its byte length, directly to the given stream.
+   *
+   * <p>The bytes are identical to the payload returned by {@link #serialize(HoodieSourceSplit)}.
+   * Callers that serialize many splits into one checkpoint stream can pass their own stream and
+   * avoid allocating an intermediate byte array per split. The caller owns the stream and must
+   * flush it before reading its contents.
+   */
+  public static void writeSplit(HoodieSourceSplit obj, DataOutputStream out) throws IOException {
+    // Serialize splitNum
+    out.writeInt(obj.getSplitNum());
+
+    // Serialize basePath (Option<String>)
+    out.writeBoolean(obj.getBasePath().isPresent());
+    if (obj.getBasePath().isPresent()) {
+      out.writeUTF(obj.getBasePath().get());
+    }
+
+    // Serialize logPaths (Option<List<String>>)
+    out.writeBoolean(obj.getLogPaths().isPresent());
+    if (obj.getLogPaths().isPresent()) {
+      List<String> logPaths = obj.getLogPaths().get();
+      out.writeInt(logPaths.size());
+      for (String logPath : logPaths) {
+        out.writeUTF(logPath);
       }
+    }
+
+    // Serialize tablePath
+    out.writeUTF(obj.getTablePath());
+    // Serialize partitionPath
+    out.writeUTF(obj.getPartitionPath());
+    // Serialize mergeType
+    out.writeUTF(obj.getMergeType());
+    // Serialize latest commit
+    out.writeUTF(obj.getLatestCommit());
+    // Serialize fileId
+    out.writeUTF(obj.getFileId());
+    // Serialize consumed
+    out.writeLong(obj.getConsumed());
+    // Serialize fileOffset
+    out.writeInt(obj.getFileOffset());
+
+    // Serialize instant range (Option<InstantRange>)
+    out.writeBoolean(obj.getInstantRange().isPresent());
+    if (obj.getInstantRange().isPresent()) {
+      InstantRange instantRange = obj.getInstantRange().get();
+      out.writeUTF(instantRange.getRangeType().name());
+
+      if (instantRange instanceof InstantRange.CompositionRange) {
+        throw new UnsupportedOperationException("Composition Range is not supported.");
+      } else if (instantRange instanceof InstantRange.ClosedClosedRangeNullableBoundary
+              || instantRange instanceof InstantRange.OpenClosedRangeNullableBoundary) {
+        out.writeBoolean(true);
+      } else {
+        out.writeBoolean(false);
+      }
+
+      out.writeBoolean(instantRange.getStartInstantOpt().isPresent());
+      if (instantRange.getStartInstantOpt().isPresent()) {
+        out.writeUTF(instantRange.getStartInstantOpt().get());
+      }
+      out.writeBoolean(instantRange.getEndInstantOpt().isPresent());
+      if (instantRange.getEndInstantOpt().isPresent()) {
+        out.writeUTF(instantRange.getEndInstantOpt().get());
+      }
+
+      if (instantRange.getRangeType().equals(InstantRange.RangeType.EXACT_MATCH)) {
+        InstantRange.ExactMatchRange exactMatchRange = (InstantRange.ExactMatchRange) instantRange;
+        out.writeInt(exactMatchRange.getInstants().size());
+        for (String instant : exactMatchRange.getInstants()) {
+          out.writeUTF(instant);
+        }
+      }
+    }
+
+    // Serialize CDC-specific fields if this is a HoodieCdcSourceSplit
+    boolean isCdcSplit = obj instanceof HoodieCdcSourceSplit;
+    out.writeBoolean(isCdcSplit);
+    if (isCdcSplit) {
+      HoodieCdcSourceSplit cdcSplit = (HoodieCdcSourceSplit) obj;
+      out.writeLong(cdcSplit.getMaxCompactionMemoryInBytes());
+      HoodieCDCFileSplit[] changes = cdcSplit.getChanges();
+      out.writeInt(changes.length);
+      if (changes.length > 0) {
+        writeChanges(out, changes);
+      }
+    }
+  }
+
+  private static void releaseBuffer(ByteArrayOutputStreamWithPos buffer) {
+    if (buffer.getBuf().length > MAX_RETAINED_BUFFER_SIZE) {
+      OUTPUT_BUFFER.remove();
+    } else {
+      buffer.reset();
     }
   }
 
