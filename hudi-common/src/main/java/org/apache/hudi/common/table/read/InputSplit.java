@@ -19,6 +19,7 @@
 
 package org.apache.hudi.common.table.read;
 
+import org.apache.hudi.common.DeletionVectorRef;
 import org.apache.hudi.common.model.HoodieBaseFile;
 import org.apache.hudi.common.model.HoodieFileFormat;
 import org.apache.hudi.common.model.HoodieLogFile;
@@ -53,6 +54,8 @@ public class InputSplit {
   private final long start;
   // Length of bytes to read from the base file
   private final long length;
+  // Deletion vector of the base file, whose deleted rows the read skips
+  private final Option<DeletionVectorRef> deletionVector;
 
   @Builder
   private InputSplit(
@@ -61,7 +64,8 @@ public class InputSplit {
       Iterator<HoodieRecord> recordIterator,
       String partitionPath,
       long start,
-      long length) {
+      long length,
+      Option<DeletionVectorRef> deletionVector) {
 
     // Ensure we do not have both sources of data to merge
     // i.e. logFileStream and recordIterator cannot be both non-null
@@ -72,6 +76,9 @@ public class InputSplit {
     this.partitionPath = partitionPath;
     this.start = start;
     this.length = length;
+    this.deletionVector = Option.ofNullable(deletionVector).orElse(Option.empty());
+    ValidationUtils.checkArgument(this.deletionVector.isEmpty() || this.baseFileOption.isPresent(),
+        "A deletion vector needs the base file it belongs to");
 
     if (logFileStream != null) {
       // Process Log Files (if provided)

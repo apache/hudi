@@ -18,3 +18,4 @@
 #
 org.apache.hudi.tableformat.TestTableFormat
 org.apache.hudi.tableformat.NativeBackedTestTableFormat
+org.apache.hudi.tableformat.DeletionVectorTestTableFormat

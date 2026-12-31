@@ -18,11 +18,13 @@
 
 package org.apache.hudi.common.serialization;
 
+import org.apache.hudi.common.DeletionVectorRef;
 import org.apache.hudi.common.model.FileSlice;
 import org.apache.hudi.common.table.timeline.dto.FileSliceDTO;
 import org.apache.hudi.common.util.SerializationUtils;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.stream.Collectors;
 
@@ -34,12 +36,27 @@ public class HoodieFileSliceSerializer implements CustomSerializer<List<FileSlic
   @Override
   public byte[] serialize(List<FileSlice> input) throws IOException {
     List<FileSliceDTO> fileSliceDTOs = input.stream().map(FileSliceDTO::fromFileSlice).collect(Collectors.toList());
-    return SerializationUtils.serialize(fileSliceDTOs);
+    // The DTO of a file slice does not carry its deletion vector, so the deletion vectors are written beside the DTOs
+    List<DeletionVectorRef> deletionVectors = new ArrayList<>(input.size());
+    List<Boolean> deletionVectorsResolved = new ArrayList<>(input.size());
+    input.forEach(fileSlice -> {
+      deletionVectors.add(fileSlice.getDeletionVector().orElse(null));
+      deletionVectorsResolved.add(fileSlice.isDeletionVectorResolved());
+    });
+    return SerializationUtils.serialize(new Object[] {fileSliceDTOs, deletionVectors, deletionVectorsResolved});
   }
 
   @Override
   public List<FileSlice> deserialize(byte[] bytes) {
-    List<FileSliceDTO> fileSliceDTOs = SerializationUtils.deserialize(bytes);
-    return fileSliceDTOs.stream().map(FileSliceDTO::toFileSlice).collect(Collectors.toList());
+    Object[] fields = SerializationUtils.deserialize(bytes);
+    List<FileSliceDTO> fileSliceDTOs = (List<FileSliceDTO>) fields[0];
+    List<DeletionVectorRef> deletionVectors = (List<DeletionVectorRef>) fields[1];
+    List<Boolean> deletionVectorsResolved = (List<Boolean>) fields[2];
+    List<FileSlice> fileSlices = new ArrayList<>(fileSliceDTOs.size());
+    for (int i = 0; i < fileSliceDTOs.size(); i++) {
+      FileSlice fileSlice = FileSliceDTO.toFileSlice(fileSliceDTOs.get(i));
+      fileSlices.add(deletionVectorsResolved.get(i) ? fileSlice.withDeletionVector(deletionVectors.get(i)) : fileSlice);
+    }
+    return fileSlices;
   }
 }

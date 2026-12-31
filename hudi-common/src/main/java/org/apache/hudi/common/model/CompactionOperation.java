@@ -19,11 +19,13 @@
 package org.apache.hudi.common.model;
 
 import org.apache.hudi.avro.model.HoodieCompactionOperation;
+import org.apache.hudi.common.DeletionVectorRef;
 import org.apache.hudi.common.fs.FSUtils;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.ValidationUtils;
 import org.apache.hudi.storage.StoragePath;
 
+import lombok.AccessLevel;
 import lombok.EqualsAndHashCode;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
@@ -58,6 +60,20 @@ public class CompactionOperation implements Serializable {
   private Map<String, Double> metrics;
   private Option<String> bootstrapFilePath;
 
+  /**
+   * Deletion vector of the base file, resolved on the driver when the compaction executes and never stored in the
+   * plan; null without one.
+   */
+  @EqualsAndHashCode.Exclude
+  @Getter(AccessLevel.NONE)
+  private DeletionVectorRef deletionVector;
+
+  /**
+   * Whether the deletion vector of the base file was resolved, with or without one.
+   */
+  @EqualsAndHashCode.Exclude
+  private boolean deletionVectorResolved;
+
   public CompactionOperation(String fileId, String partitionPath, String baseInstantTime,
                              Option<String> dataFileCommitTime, List<String> deltaFileNames, Option<String> dataFileName,
                              Option<String> bootstrapFilePath, Map<String, Double> metrics) {
@@ -72,7 +88,7 @@ public class CompactionOperation implements Serializable {
 
   public CompactionOperation(Option<HoodieBaseFile> baseFile, String partitionPath, List<HoodieLogFile> logFiles,
       Map<String, Double> metrics) {
-    ValidationUtils.checkArgument(!logFiles.isEmpty(), "log files should not be empty.");
+    ValidationUtils.checkArgument(!logFiles.isEmpty() || baseFile.isPresent(), "A compaction operation needs log files or a base file");
     if (baseFile.isPresent()) {
       this.baseInstantTime = baseFile.get().getCommitTime();
       this.dataFileName = Option.of(baseFile.get().getFileName());
@@ -89,6 +105,23 @@ public class CompactionOperation implements Serializable {
     this.deltaFileNames = logFiles.stream().map(s -> s.getPath().getName()).collect(Collectors.toList());
     this.deltaFileSizes = logFiles.stream().map(HoodieLogFile::getFileSize).collect(Collectors.toList());
     this.metrics = metrics;
+  }
+
+  /**
+   * Sets the deletion vector resolved for the base file, empty when it has none, and marks it resolved.
+   */
+  public void setResolvedDeletionVector(Option<DeletionVectorRef> deletionVector) {
+    ValidationUtils.checkArgument(dataFileName.isPresent(), () -> "A deletion vector needs the base file of " + fileGroupId);
+    this.deletionVector = deletionVector.orElse(null);
+    this.deletionVectorResolved = true;
+  }
+
+  /**
+   * Returns the deletion vector resolved for the base file, empty when it has none or none was resolved; see
+   * {@link #isDeletionVectorResolved}.
+   */
+  public Option<DeletionVectorRef> getDeletionVector() {
+    return Option.ofNullable(deletionVector);
   }
 
   public String getFileId() {
