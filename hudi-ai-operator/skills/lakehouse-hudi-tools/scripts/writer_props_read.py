@@ -46,17 +46,21 @@ FLINK_PAIR = re.compile(r"'((?:[^']|'')+)'" + _GAP + "=" + _GAP + r"'((?:[^']|''
 # around the SQL can be prose or code with the same words, so a clause counts only when the first
 # quoted text in it is an option.
 _CLAUSE = r"(?P<clause>\b(?i:WITH|OPTIONS|SET)\s*\()"
-_BLOCK = r"(?P<block>(?<![^\s;,()])/\*(?!\+))"      # not the hint /*+, nor the path a/*
+_BLOCK = r"/\*(?!\+)"                               # /*+ starts a hint
+_FLAG = r"(?!\w[\w\-]*[ =]\")"                      # --ddl "..." is an argument, not a comment
 _PLAIN_PAIR = r"'(?P<key>[\w.\-]{1,200})'\s*=\s*'"
 # Outside a clause: a commented-out line, a comment after something else on its line, a setting
 # such as SET 'key' = 'value'.
-FLINK_OUTSIDE = re.compile(r"(?m)^[ \t]*(?:--|//|#)[^\n]*|(?P<dashes>(?<![^\s;,)])--)|" + _BLOCK +
-                           "|" + _PLAIN_PAIR + r"(?P<value>(?:[^']|'')*)'|" + _CLAUSE + r"|\n")
+FLINK_OUTSIDE = re.compile(
+    r"(?m)^[ \t]*(?:--" + _FLAG + r"|//|#)[^\n]*|(?P<dashes>(?<![^\s;,)])--" + _FLAG +
+    r")|(?P<block>(?<![^\s;,()])" + _BLOCK + ")|" + _PLAIN_PAIR + r"(?P<value>(?:[^']|'')*)'|" +
+    _CLAUSE + r"|\n")
 # In a clause: an option, other quoted text, a comment of SQL or of the code around it, the end.
-FLINK_INSIDE = re.compile(FLINK_PAIR.pattern + r"|(?P<quote>')(?:(?:[^']|'')*')?|--[^\n]*|" +
-                          r"//[^\n]*|#[^\n]*|" + _BLOCK + r"|(?P<end>[);])|" + _CLAUSE)
+FLINK_INSIDE = re.compile(FLINK_PAIR.pattern + r"|(?P<quote>')(?:(?:[^'\n]|'')*')?|--[^\n]*|" +
+                          r"//[^\n]*|#[^\n]*|(?P<block>" + _BLOCK + r")|(?P<end>[);])|" + _CLAUSE)
 # A setting that is not a Flink table option: SET a.b=c, or a.b=c on its own line.
-UNQUOTED_SETTING = re.compile(r"(?im)(?:^|;)[ \t]*(?:SET[ \t]+)?[\w\-]+(?:\.[\w\-]+)+[ \t]*[=:]")
+UNQUOTED_SETTING = re.compile(r"(?im)(?:^|;)[ \t]*(?:SET[ \t]+`?[\w.\-]+`?|[\w\-]+(?:\.[\w\-]+)+)"
+                              r"[ \t]*=")
 SQL_SET = re.compile(r"^\s*SET\s+([^=\s]+)\s*=\s*(.*?)\s*$", re.IGNORECASE | re.DOTALL)
 # Keys that hold a credential without naming it a secret, beside the helper's secret keys.
 CREDENTIAL_KEY = re.compile(r"(?i)user[_.\-]?info|basic[_.\-]?auth|jaas[_.\-]?config")
@@ -92,7 +96,7 @@ def detect(text):
     if stripped.startswith("{"):
         return "json"
     if re.search(r"(^|\s)(--conf|--hoodie-conf|--props-override)(\s|=)", text) or \
-            re.search(r"(?m)^\s*(spark-submit|spark-sql|pyspark)\b", text):
+            re.search(r"(?m)^[ \t]*(spark-submit|spark-sql|pyspark)\b", text):
         return "spark-submit"
     if re.search(_PLAIN_PAIR, text) and (
             re.search(r"\bWITH\s*\(", text, re.IGNORECASE) or
@@ -308,13 +312,14 @@ def parse_flink_with(text):
     """The options of every clause, as (key, value, line, clause), and the session settings, whose
     clause is 0. An option of one table does not replace the same option of another. Quotes count
     only inside a clause, so an apostrophe in the text around the SQL hides no option. An option
-    that is commented out is not read."""
-    entries, line, counted, clause, clauses, pos = [], 1, 0, 0, 0, 0
+    that is commented out is not read; the second result has the lines of all options left out."""
+    entries, spans, line, counted, clause, clauses, pos = [], [], 1, 0, 0, 0, 0
     empty = dashes = False                      # no option in the clause yet; -- on this line
     last_close = text.rfind("*/")
 
     def add(offset, key, value):
         nonlocal line, counted
+        spans.append((offset, pos))
         line += text.count("\n", counted, offset)
         counted = offset
         entries.append((key.replace("''", "'"), value.replace("''", "'"), line, clause))
@@ -334,12 +339,20 @@ def parse_flink_with(text):
         elif m.group("end"):
             clause, dashes = 0, False
         elif m.group("quote") or m.group(1) is not None:
-            if m.group(1) and (not empty or PLAIN_KEY.fullmatch(m.group(1))):
+            if m.group(1) and (not empty or PLAIN_KEY.fullmatch(m.group(1).strip())):
                 add(m.start(), m.group(1), m.group(2))
                 empty = False
             elif empty:                         # prose or code: read on after its quote
                 clause, dashes, pos = 0, False, m.start() + 1
-    return entries, []
+    left_out, line, counted, done = [], 1, 0, 0
+    for m in re.finditer(_PLAIN_PAIR, text):
+        while done < len(spans) and spans[done][1] - 1 <= m.start():
+            done += 1
+        if done == len(spans) or m.start() < spans[done][0]:
+            line += text.count("\n", counted, m.start())
+            counted = m.start()
+            left_out.append(line)
+    return entries, sorted(set(left_out))
 
 
 def parse_json(text):
@@ -450,7 +463,10 @@ def execute(args):
     bad = sorted(set(bad + [n for k, _, n, _ in entries if not PLAIN_KEY.fullmatch(k) and n]))
     unnumbered = sum(1 for k, _, n, _ in entries if not PLAIN_KEY.fullmatch(k) and not n)
     entries = [e for e in entries if PLAIN_KEY.fullmatch(e[0])]
-    if bad:
+    if bad and source == "flink-with":
+        warnings.append("Options on %d line(s) were left out, as commented out or not understood "
+                        "(a quote may be missing): %s" % (len(bad), ", ".join(map(str, bad[:20]))))
+    elif bad:
         warnings.append("%d line(s) not understood as %s and skipped: %s"
                         % (len(bad), source, ", ".join(map(str, bad[:20]))))
     if unnumbered:

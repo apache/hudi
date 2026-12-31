@@ -326,7 +326,8 @@ class WriterPropsSecretsTest(unittest.TestCase):
             with self.subTest(label):
                 out, rows = self.rows(text)
                 self.assertEqual([(r["key"], r["value"], r["effective"]) for r in rows], expected)
-                self.assertEqual("warnings" in out, len(expected) > 2)
+                self.assertEqual("warnings" in out, len(expected) > 2 or "FLINK" in text or
+                                 label == "commented table")
 
     def test_text_around_flink_sql_hides_no_option(self):
         table = "CREATE TABLE t (id INT) WITH (\n 'connector' = 'hudi',\n 'path' = 'p'\n);\n"
@@ -352,6 +353,35 @@ class WriterPropsSecretsTest(unittest.TestCase):
                 self.assertEqual([(r["key"], r["value"]) for r in rows], expected)
                 self.assertEqual({r["source_format"] for r in rows}, {"flink-with"})
 
+    def test_flink_options_left_out_are_never_silent(self):
+        table = "CREATE TABLE b (id INT) WITH ('connector' = 'hudi', 'path' = 'p')"
+        both = [("connector", "hudi"), ("path", "p")]
+        hint = "\nINSERT INTO t /*+ OPTIONS('write.tasks'='4') */ SELECT 1;"
+        for text, expected, lines in (
+                ("CREATE TABLE a (id INT) WITH (\n 'connector' = 'kafka',\n 'topic' = 'x,\n"
+                 " 'format' = 'json'\n);\n" + table,
+                 [("connector", "kafka"), ("topic", "x,\n ")] + both, "4"),
+                ("CREATE TABLE a (id INT) WITH (\n 'connector' = 'kafka',\n topic' = 'x',\n"
+                 " 'format' = 'json'\n);\n" + table,
+                 [("connector", "kafka"), ("format", "json")] + both, None),
+                ("flink run job.jar \\\n  --ddl \"%s\" \\\n  --x" % table, both, None),
+                ("job.jar --ddl \"%s\" --set \"SET 'a.b' = 'c'\"" % table,
+                 both + [("a.b", "c")], None),
+                ("# ./sql-client.sh -e \"%s\"" % table, [], "1"),
+                ("CREATE TABLE t (p STRING COMMENT 'under /*') WITH (\n'path'='p');" + hint,
+                 [], "2, 3"),
+                (table.replace("WITH (", "WITH (\\n").replace(", ", ", -- sink\\n "),
+                 both[:1], "1"),
+                (table.replace("'connector'", "'connector '"), both, None),
+                (table.replace(", 'path'", "/*, 'path'='old'*/, 'path'"), both, "1"),
+                ("ALTER TABLE t SET (\n 'write.tasks' = '4');\njava.lang.RuntimeException: x\n",
+                 [("write.tasks", "4")], None)):
+            with self.subTest(text):
+                out, rows = self.rows(text)
+                self.assertEqual([(r["key"], r["value"]) for r in rows], expected)
+                warned = [w for w in out.get("warnings", []) if w.startswith("Options on")]
+                self.assertEqual([w.rpartition("): ")[2] for w in warned], [lines] if lines else [])
+
     def test_a_flink_option_with_a_comment_inside(self):
         _, rows = self.rows("CREATE TABLE t (id INT) WITH (\n 'index.type' = -- it's a bucket\n"
                             " 'BUCKET', 'connector' /* c */ = 'hudi', 'path' = 'p')")
@@ -365,6 +395,9 @@ class WriterPropsSecretsTest(unittest.TestCase):
         self.assertEqual([(r["key"], r["value"]) for r in rows],
                          [("hoodie.a.b", "1"), ("hoodie.c", "2")])
         self.assertIn("1 line(s) not understood", out["warnings"][0])
+        _, rows = self.rows("SET `hoodie.a.b`=1;\nCREATE TABLE t (id INT) USING hudi "
+                            "OPTIONS ('type'='mor');\n")
+        self.assertEqual([r["key"] for r in rows], ["hoodie.a.b"])
         _, rows = self.rows("SET hoodie.a.b=1;\nALTER TABLE t SET ('x.y' = 'z');\n")
         self.assertEqual([r["key"] for r in rows], ["hoodie.a.b"])
         _, rows = self.rows("hoodie.table.name=t\nhoodie.sql=%s\nhoodie.b=1\n" % hint)
@@ -376,7 +409,8 @@ class WriterPropsSecretsTest(unittest.TestCase):
             with self.subTest(text):
                 start = time.monotonic()
                 self.rows("WITH (" + text * (400000 // len(text)))
-                self.rows("don't " + text * (400000 // len(text)) + "\nWITH ('a'='b')")
+                self.rows("\n" * 100000 + "don't " + text * (400000 // len(text)) +
+                          "\nWITH ('a'='b')")
                 self.assertLess(time.monotonic() - start, 10)
 
     def test_flink_session_settings_are_apart_from_table_options(self):
@@ -409,6 +443,8 @@ class WriterPropsSecretsTest(unittest.TestCase):
             ("path", "s3://b/b", 8, True), ("index.type", "SIMPLE", 8, True),
             ("path", "s3://b/c", 9, True)])
         self.assertEqual(out["warnings"], [
+            "Options on 3 line(s) were left out, as commented out or not understood (a quote may "
+            "be missing): 2, 4, 5",
             "The input has the options of 3 clauses, whose first options are on lines 2, 8, 9. "
             "Each clause has its own effective rows; ALTER TABLE ... SET changes the options of "
             "the table it names.",
