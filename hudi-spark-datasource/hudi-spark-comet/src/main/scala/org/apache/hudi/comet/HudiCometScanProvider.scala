@@ -189,6 +189,10 @@ class HudiCometScanProvider extends CometScanContrib with Logging {
     if (tableConfig.shouldDropPartitionColumns()) {
       return None
     }
+    // The native scans read base files without the deletion vectors of the table format
+    if (fileIndex.metaClient.getTableFormat.getDeletionVectorSupport.isPresent) {
+      return None
+    }
     if (tableConfig.getBaseFileFormat != HoodieFileFormat.PARQUET) {
       return None
     }

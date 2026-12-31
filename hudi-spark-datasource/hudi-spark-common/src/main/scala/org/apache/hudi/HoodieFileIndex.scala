@@ -142,6 +142,12 @@ case class HoodieFileIndex(spark: SparkSession,
     .map(_.trim)
     .contains("org.apache.spark.sql.hudi.HoodieSparkSessionExtension")
 
+  /**
+   * Only embedded file slices reach the file group reader, which applies their deletion vectors. A non-embedded index
+   * lists slices without deletion vectors, and the Spark relations that read its plain files refuse such a table.
+   */
+  override protected def shouldResolveDeletionVectors(): Boolean = shouldEmbedFileSlices
+
   override def rootPaths: Seq[Path] = getQueryPaths.asScala.map(e => new Path(e.toUri)).toSeq
 
   /**

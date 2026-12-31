@@ -167,7 +167,8 @@ public class TenToNineDowngradeHandler implements DowngradeHandler {
   }
 
   /**
-   * Fails when the table cannot be downgraded to version 9. A version 9 writer predates the fractional seconds property
+   * Fails when the table cannot be downgraded to version 9. A table with deletion vectors cannot: a version 9 reader
+   * does not apply them. A version 9 writer predates the fractional seconds property
    * and truncates a TIMESTAMP partition value to whole seconds, so it would write an update of a row with fractional
    * seconds under another partition path than its earlier versions. A table with no such partition path has the
    * paths a truncating writer produces, whatever wrote them, and can be downgraded.
@@ -176,6 +177,12 @@ public class TenToNineDowngradeHandler implements DowngradeHandler {
    * its partition columns reads them back as strings. A path of another type that ends the same way is refused too.
    */
   static void checkDowngradable(HoodieWriteConfig config, HoodieEngineContext context, HoodieTableMetaClient metaClient) {
+    if (metaClient.getTableConfig().isDeletionVectorsEnabled()) {
+      throw new HoodieUpgradeDowngradeException(String.format(
+          "A table with %s=true cannot be downgraded below table version 10, as an older reader does not apply deletion "
+              + "vectors and the property cannot be turned off",
+          HoodieTableConfig.DELETION_VECTORS_ENABLE.key()));
+    }
     if (!metaClient.getTableConfig().getBooleanOrDefault(HoodieTableConfig.TIMESTAMP_PARTITION_FRACTIONAL_SECONDS)) {
       return;
     }

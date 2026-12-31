@@ -19,6 +19,7 @@ package org.apache.spark.sql.execution.datasources.parquet
 
 import org.apache.hudi.{HoodiePartitionCDCFileGroupMapping, HoodiePartitionFileSliceMapping, HoodieSchemaConversionUtils, HoodieTableSchema, SparkAdapterSupport, SparkFileFormatInternalRowReaderContext}
 import org.apache.hudi.cdc.{CDCFileGroupIterator, HoodieCDCFileGroupSplit, HoodieCDCFileIndex}
+import org.apache.hudi.common.{DeletionVectorRef, DeletionVectorSupport}
 import org.apache.hudi.common.config.{HoodieReaderConfig, TypedProperties}
 import org.apache.hudi.common.fs.FSUtils
 import org.apache.hudi.common.model.FileSlice
@@ -31,7 +32,7 @@ import org.apache.hudi.common.table.read.lsm.{HoodieLsmFileGroupReader, LsmReade
 import org.apache.hudi.common.util.{CloseableUtils, ConfigUtils, Option => HOption}
 import org.apache.hudi.common.util.collection.ClosableIterator
 import org.apache.hudi.data.CloseableIteratorListener
-import org.apache.hudi.exception.HoodieException
+import org.apache.hudi.exception.{HoodieException, HoodieNotSupportedException}
 import org.apache.hudi.io.storage.HoodieSparkParquetReader.ENABLE_LOGICAL_TIMESTAMP_REPAIR
 import org.apache.hudi.io.storage.VectorConversionUtils
 import org.apache.hudi.sql.vectorized.RowBatchWriter
@@ -83,7 +84,9 @@ private[parquet] class HoodieFileGroupReadState(val tableState: TableState,
                                                  val outputSchema: StructType,
                                                  val projectionInputSchema: StructType,
                                                  val baseFileReadSchemas: BaseFileReadSchemas,
-                                                 val evaluateRequiredFiltersPerRow: Boolean) extends Serializable {
+                                                 val evaluateRequiredFiltersPerRow: Boolean,
+                                                 // Reads the deletion vectors of the table format; null when it has none
+                                                 val deletionVectorSupport: DeletionVectorSupport) extends Serializable {
 
   /**
    * Parquet form of the table schema for base file reads. The conversion reads Hadoop's default resources, so it is
@@ -151,13 +154,16 @@ private[parquet] class HoodieFileGroupReaderFunction(baseFileReader: Broadcast[S
           .getSparkPartitionedFileUtils.getPathFromPartitionedFile(file))
         fileSliceMapping.getSlice(fileGroupName) match {
           case Some(fileSlice) if scanReturnsBatch(state) =>
-            if (fileSlice.getLogFiles.findAny().isPresent) {
+            if (fileSlice.getLogFiles.findAny().isPresent || fileSlice.getDeletionVector.isPresent) {
               readFileSliceBatches(file, fileSlice, fileSliceMapping, state, conf)
             } else {
               readBaseFile(file, state, conf)
             }
 
-          case Some(fileSlice) if !state.isCount && (state.requiredSchema.nonEmpty || fileSlice.getLogFiles.findAny().isPresent) =>
+          // A slice with a deletion vector is read through the file group reader even for a count, which has to skip
+          // the deleted rows
+          case Some(fileSlice) if fileSlice.getDeletionVector.isPresent
+            || (!state.isCount && (state.requiredSchema.nonEmpty || fileSlice.getLogFiles.findAny().isPresent)) =>
             readFileSliceRows(file, fileSlice, fileSliceMapping, state, conf)
 
           case _ =>
@@ -181,6 +187,25 @@ private[parquet] class HoodieFileGroupReaderFunction(baseFileReader: Broadcast[S
     }
     CloseableIteratorListener.addListener(iter)
   }
+
+  /**
+   * The length of the base file range a task reads from the start of its split. A slice with no log or bootstrap file
+   * to merge, such as a copy-on-write slice with a deletion vector, may be split by Spark, so each task reads only its
+   * split; Parquet row indexes count from the start of the file, so deleted rows are found in any split.
+   */
+  private def baseFileReadLength(fileSlice: FileSlice, file: PartitionedFile): Long = {
+    if (!fileSlice.getBaseFile.isPresent) {
+      0L
+    } else if (!fileSlice.hasLogFiles && !fileSlice.hasBootstrapBase) {
+      file.length
+    } else {
+      fileSlice.getBaseFile.get.getFileSize
+    }
+  }
+
+  /** The deletion vector of the slice, or null, which the file group reader takes as not resolved, when it was not. */
+  private def resolvedDeletionVector(fileSlice: FileSlice): HOption[DeletionVectorRef] =
+    if (fileSlice.isDeletionVectorResolved) fileSlice.getDeletionVector else null
 
   private def scanReturnsBatch(state: HoodieFileGroupReadState): Boolean =
     state.readerProps.getBoolean(SCAN_RETURNS_BATCH_KEY, false)
@@ -208,15 +233,14 @@ private[parquet] class HoodieFileGroupReaderFunction(baseFileReader: Broadcast[S
     val readerContext = newReaderContext(state, conf)
     // The merger factory writes the payload class into the props it is given, so each file gets its own copy
     val props = TypedProperties.copy(state.readerProps)
-    val baseFileLength = if (fileSlice.getBaseFile.isPresent) {
-      fileSlice.getBaseFile.get.getFileSize
-    } else {
-      0
-    }
+    val baseFileLength = baseFileReadLength(fileSlice, file)
     val reader: HoodieRecordReader[InternalRow] =
       if (LsmReaderUtils.shouldUseLsmReader(
         tableConfig,
         ConfigUtils.getStringWithAltKeys(props, HoodieReaderConfig.MERGE_TYPE, true))) {
+        if (fileSlice.getDeletionVector.isPresent) {
+          throw new HoodieNotSupportedException(s"The LSM reader cannot apply the deletion vector of file group ${fileSlice.getFileGroupId}")
+        }
         HoodieLsmFileGroupReader.builder[InternalRow]()
           .withReaderContext(readerContext)
           .withTableState(state.tableState)
@@ -246,6 +270,8 @@ private[parquet] class HoodieFileGroupReaderFunction(baseFileReader: Broadcast[S
           .withStart(file.start)
           .withLength(baseFileLength)
           .withShouldUseRecordPosition(state.shouldUseRecordPosition)
+          .withDeletionVector(resolvedDeletionVector(fileSlice))
+          .withDeletionVectorSupport(state.deletionVectorSupport)
           .build()
       }
     // Append partition values to rows and project to output schema
@@ -285,7 +311,7 @@ private[parquet] class HoodieFileGroupReaderFunction(baseFileReader: Broadcast[S
       val fieldsByName = (dataFields ++ state.requiredSchema.fields).map(field => field.name -> field).toMap
       readerContext.setBatchSupport(HOption.of[BatchSupport[InternalRow, _]](new SparkColumnarBatchSupport(baseFileReader.value, file, fieldsByName,
         state, conf, fileSliceMapping.getPartitionValues, state.outputSchema)))
-      val baseFileLength = if (fileSlice.getBaseFile.isPresent) fileSlice.getBaseFile.get.getFileSize else 0L
+      val baseFileLength = baseFileReadLength(fileSlice, file)
       val reader = HoodieFileGroupReader.builder[InternalRow]()
         .withReaderContext(readerContext)
         .withTableState(state.tableState)
@@ -300,6 +326,8 @@ private[parquet] class HoodieFileGroupReaderFunction(baseFileReader: Broadcast[S
         .withStart(file.start)
         .withLength(baseFileLength)
         .withShouldUseRecordPosition(state.shouldUseRecordPosition)
+        .withDeletionVector(resolvedDeletionVector(fileSlice))
+        .withDeletionVectorSupport(state.deletionVectorSupport)
         .build()
       val batches = closeOnFailure(reader) {
         reader.getClosableBatchIterator[ColumnarBatch]()

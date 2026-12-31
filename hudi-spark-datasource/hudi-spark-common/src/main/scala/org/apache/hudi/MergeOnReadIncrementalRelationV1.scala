@@ -52,6 +52,8 @@ case class MergeOnReadIncrementalRelationV1(override val sqlContext: SQLContext,
   extends BaseMergeOnReadSnapshotRelation(sqlContext, optParams, metaClient, userSchema)
     with HoodieIncrementalRelationV1Trait with MergeOnReadIncrementalRelation {
 
+  HoodieBaseRelation.refuseDeletionVectors(metaClient, "The incremental read of the version-six layout")
+
   override protected def timeline: HoodieTimeline = {
     if (fullTableScan) {
       handleHollowCommitIfNeeded(metaClient.getCommitsAndCompactionTimeline, metaClient, hollowCommitHandling)

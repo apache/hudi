@@ -20,6 +20,7 @@ package org.apache.hudi.table.action.cluster.strategy;
 
 import org.apache.hudi.avro.model.HoodieClusteringPlan;
 import org.apache.hudi.common.FormatMetaColumn;
+import org.apache.hudi.common.ResolvedDeletionVectors;
 import org.apache.hudi.common.config.TypedProperties;
 import org.apache.hudi.common.engine.HoodieEngineContext;
 import org.apache.hudi.common.engine.HoodieReaderContext;
@@ -35,6 +36,7 @@ import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.schema.HoodieSchemaUtils;
 import org.apache.hudi.common.schema.internal.InternalSchema;
 import org.apache.hudi.common.schema.internal.utils.SerDeHelper;
+import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.read.FormatMetaColumnHandler;
 import org.apache.hudi.common.table.read.HoodieFileGroupReader;
@@ -44,16 +46,20 @@ import org.apache.hudi.common.util.ValidationUtils;
 import org.apache.hudi.common.util.collection.ClosableIterator;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.exception.HoodieClusteringException;
+import org.apache.hudi.exception.HoodieNotSupportedException;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.table.HoodieTable;
 import org.apache.hudi.table.action.HoodieWriteMetadata;
+import org.apache.hudi.table.action.TableServiceDeletionVectors;
 
 import lombok.AccessLevel;
 import lombok.Getter;
 
 import java.io.IOException;
 import java.io.Serializable;
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.stream.Collectors;
 
 import static org.apache.hudi.common.config.HoodieCommonConfig.DISK_MAP_BITCASK_COMPRESSION_ENABLED;
@@ -74,6 +80,13 @@ public abstract class ClusteringExecutionStrategy<T, I, K, O> implements Seriali
   protected HoodieWriteConfig writeConfig;
   protected final HoodieRecordType recordType;
   protected final HoodieSchema readerSchemaWithMetaFields;
+
+  /**
+   * Deletion vectors of the base files of the plan, resolved on the driver before its groups are read; empty when the
+   * strategy did not resolve them, and the file group reader then refuses the base files of a table whose deletes may
+   * live only in deletion vectors.
+   */
+  private Option<ResolvedDeletionVectors> deletionVectors = Option.empty();
 
   public ClusteringExecutionStrategy(HoodieTable table, HoodieEngineContext engineContext, HoodieWriteConfig writeConfig) {
     this.writeConfig = writeConfig;
@@ -171,7 +184,40 @@ public abstract class ClusteringExecutionStrategy<T, I, K, O> implements Seriali
     FileSlice fileSlice = new FileSlice(partitionPath, baseInstantTime, clusteringOperation.getFileId());
     baseFile.ifPresent(fileSlice::setBaseFile);
     logFiles.forEach(fileSlice::addLogFile);
-    return fileSlice;
+    return deletionVectors.map(resolved -> resolved.attachTo(Collections.singletonList(fileSlice)).get(0)).orElse(fileSlice);
+  }
+
+  /**
+   * Resolves the deletion vectors of the base files of the plan, so the file groups clustering writes leave out the
+   * rows they delete. Called on the driver before any group is read.
+   */
+  protected final void resolveDeletionVectors(HoodieClusteringPlan clusteringPlan) {
+    String basePath = hoodieTable.getMetaClient().getBasePath().toString();
+    Map<String, List<HoodieBaseFile>> baseFilesByPartition = clusteringPlan.getInputGroups().stream()
+        .flatMap(group -> group.getSlices().stream())
+        .map(slice -> clusteringOperationToFileSlice(basePath, ClusteringOperation.create(slice)))
+        .filter(fileSlice -> fileSlice.getBaseFile().isPresent())
+        .collect(Collectors.groupingBy(FileSlice::getPartitionPath, Collectors.mapping(fileSlice -> fileSlice.getBaseFile().get(), Collectors.toList())));
+    deletionVectors = TableServiceDeletionVectors.resolve(hoodieTable.getMetaClient(), baseFilesByPartition);
+  }
+
+  /**
+   * Returns the state of the table format the deletion vectors of the plan were resolved against, empty when the
+   * strategy resolved none.
+   */
+  public final Option<String> getDeletionVectorStateId() {
+    return deletionVectors.map(ResolvedDeletionVectors::getStateId);
+  }
+
+  /**
+   * Fails on a table whose deletes may live only in deletion vectors, for a strategy that rewrites base files without
+   * reading their records.
+   */
+  protected void checkNoDeletionVectors() {
+    if (hoodieTable.getMetaClient().getTableConfig().isDeletionVectorsEnabled()) {
+      throw new HoodieNotSupportedException(getClass().getSimpleName() + " rewrites base files without applying deletion vectors, which table "
+          + hoodieTable.getMetaClient().getBasePath() + " keeps its deletes in (" + HoodieTableConfig.DELETION_VECTORS_ENABLE.key() + "=true)");
+    }
   }
 
   /**
@@ -189,6 +235,8 @@ public abstract class ClusteringExecutionStrategy<T, I, K, O> implements Seriali
         .withLatestCommitTime(instantTime)
         .withBaseFileOption(fileSlice.getBaseFile())
         .withLogFiles(fileSlice.getLogFiles())
+        .withDeletionVector(fileSlice.isDeletionVectorResolved() ? fileSlice.getDeletionVector() : null)
+        .withDeletionVectorSupport(metaClient.getTableFormat().getDeletionVectorSupport().orElse(null))
         .withPartitionPath(fileSlice.getPartitionPath())
         .withDataSchema(readerSchema)
         .withRequestedSchema(readerSchema)

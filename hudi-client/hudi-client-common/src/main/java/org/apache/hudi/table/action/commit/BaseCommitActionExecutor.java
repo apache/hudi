@@ -330,11 +330,11 @@ public abstract class BaseCommitActionExecutor<T, I, K, O, R>
     } catch (Exception ex) {
       throw new HoodieSchemaException(ex);
     }
-    HoodieWriteMetadata<HoodieData<WriteStatus>> writeMetadata = (
+    ClusteringExecutionStrategy<T, HoodieData<HoodieRecord<T>>, HoodieData<HoodieKey>, HoodieData<WriteStatus>> strategy =
         (ClusteringExecutionStrategy<T, HoodieData<HoodieRecord<T>>, HoodieData<HoodieKey>, HoodieData<WriteStatus>>)
             ReflectionUtils.loadClass(config.getClusteringExecutionStrategyClass(),
-                new Class<?>[] {HoodieTable.class, HoodieEngineContext.class, HoodieWriteConfig.class}, table, context, config))
-        .performClustering(clusteringPlan, schema.get(), instantTime);
+                new Class<?>[] {HoodieTable.class, HoodieEngineContext.class, HoodieWriteConfig.class}, table, context, config);
+    HoodieWriteMetadata<HoodieData<WriteStatus>> writeMetadata = strategy.performClustering(clusteringPlan, schema.get(), instantTime);
     HoodieData<WriteStatus> writeStatusList = writeMetadata.getWriteStatuses();
     HoodieData<WriteStatus> statuses = updateIndex(writeStatusList, writeMetadata);
     statuses.persist(config.getString(WRITE_STATUS_STORAGE_LEVEL_VALUE), context, HoodieData.HoodieDataCacheKey.of(config.getBasePath(), instantTime));
@@ -344,6 +344,7 @@ public abstract class BaseCommitActionExecutor<T, I, K, O, R>
     log.debug("Create place holder commit metadata for clustering with instant time {}", instantTime);
     HoodieCommitMetadata commitMetadata = CommitUtils.buildMetadata(Collections.emptyList(), Collections.emptyMap(),
         extraMetadata, operationType, schema.get().toString(), getCommitActionType());
+    strategy.getDeletionVectorStateId().ifPresent(commitMetadata::setDeletionVectorStateId);
     writeMetadata.setCommitMetadata(Option.of(commitMetadata));
 
     return writeMetadata;

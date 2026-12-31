@@ -113,6 +113,10 @@ public abstract class HoodieReaderContext<T> {
   @Setter
   // should we do position based merging for mor
   private Boolean shouldMergeUseRecordPosition = null;
+  // Whether the base file read skips the rows a deletion vector deletes, by their Parquet row index
+  @Getter
+  @Setter
+  private boolean filtersDeletedRowsByRowIndex = false;
   protected Option<InstantRange> instantRangeOpt;
   @Getter
   private RecordMergeMode mergeMode;

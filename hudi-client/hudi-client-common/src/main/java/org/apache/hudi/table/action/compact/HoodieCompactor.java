@@ -20,6 +20,7 @@ package org.apache.hudi.table.action.compact;
 
 import org.apache.hudi.avro.model.HoodieCompactionPlan;
 import org.apache.hudi.client.WriteStatus;
+import org.apache.hudi.common.ResolvedDeletionVectors;
 import org.apache.hudi.common.data.HoodieData;
 import org.apache.hudi.common.engine.AvroReaderContextFactory;
 import org.apache.hudi.common.engine.HoodieEngineContext;
@@ -27,6 +28,8 @@ import org.apache.hudi.common.engine.HoodieReaderContext;
 import org.apache.hudi.common.engine.ReaderContextFactory;
 import org.apache.hudi.common.engine.TaskContextSupplier;
 import org.apache.hudi.common.model.CompactionOperation;
+import org.apache.hudi.common.model.HoodieBaseFile;
+import org.apache.hudi.common.model.HoodieCommitMetadata;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.model.HoodieRecord.HoodieRecordType;
 import org.apache.hudi.common.model.WriteOperationType;
@@ -47,6 +50,7 @@ import org.apache.hudi.io.HoodieAppendHandle;
 import org.apache.hudi.io.HoodieMergeHandle;
 import org.apache.hudi.io.HoodieMergeHandleFactory;
 import org.apache.hudi.table.HoodieTable;
+import org.apache.hudi.table.action.TableServiceDeletionVectors;
 import org.apache.hudi.util.CommonClientUtils;
 
 import lombok.extern.slf4j.Slf4j;
@@ -54,6 +58,8 @@ import lombok.extern.slf4j.Slf4j;
 import java.io.IOException;
 import java.io.Serializable;
 import java.util.List;
+import java.util.Map;
+import java.util.stream.Collectors;
 
 import static java.util.stream.Collectors.toList;
 
@@ -86,7 +92,7 @@ public abstract class HoodieCompactor<T, I, K, O> implements Serializable {
   public HoodieData<WriteStatus> compact(
       HoodieEngineContext context, WriteOperationType operationType,
       HoodieCompactionPlan compactionPlan,
-      HoodieTable table, HoodieWriteConfig config, String compactionInstantTime) {
+      HoodieTable table, HoodieWriteConfig config, String compactionInstantTime, HoodieCommitMetadata commitMetadata) {
     if (compactionPlan == null || (compactionPlan.getOperations() == null)
         || (compactionPlan.getOperations().isEmpty())) {
       return context.emptyHoodieData();
@@ -123,6 +129,9 @@ public abstract class HoodieCompactor<T, I, K, O> implements Serializable {
     List<CompactionOperation> operations = compactionPlan.getOperations().stream()
         .map(CompactionOperation::convertFromAvroRecordInstance).collect(toList());
     log.info("Compactor compacting {} fileGroups", operations.size());
+    if (operationType == WriteOperationType.COMPACT) {
+      resolveDeletionVectors(metaClient, operations).ifPresent(commitMetadata::setDeletionVectorStateId);
+    }
 
     String maxInstantTime = getMaxInstantTime(metaClient);
 
@@ -184,6 +193,25 @@ public abstract class HoodieCompactor<T, I, K, O> implements Serializable {
         : new FileGroupReaderBasedInlineLogAppendHandle<>(writeConfig, instantTime, table, operation, taskContextSupplier, readerContext);
     appendHandle.doAppend();
     return appendHandle.close();
+  }
+
+  /**
+   * Resolves the deletion vectors of the base files of the operations, so the compacted base files leave out the rows
+   * they delete. Done again at execution rather than read from the plan, as the plan does not store them.
+   *
+   * @return the state of the table format they were resolved against, empty when none were resolved
+   */
+  private static Option<String> resolveDeletionVectors(HoodieTableMetaClient metaClient, List<CompactionOperation> operations) {
+    Map<String, List<HoodieBaseFile>> baseFilesByPartition = operations.stream()
+        .filter(operation -> operation.getDataFileName().isPresent())
+        .collect(Collectors.groupingBy(CompactionOperation::getPartitionPath, Collectors.mapping(
+            operation -> operation.getBaseFile(metaClient.getBasePath().toString(), operation.getPartitionPath()).get(), toList())));
+    Option<ResolvedDeletionVectors> resolved = TableServiceDeletionVectors.resolve(metaClient, baseFilesByPartition);
+    resolved.ifPresent(deletionVectors -> operations.stream()
+        .filter(operation -> operation.getDataFileName().isPresent())
+        .forEach(operation -> operation.setResolvedDeletionVector(deletionVectors.getRef(
+            operation.getBaseFile(metaClient.getBasePath().toString(), operation.getPartitionPath()).get().getPath()))));
+    return resolved.map(ResolvedDeletionVectors::getStateId);
   }
 
   public String getMaxInstantTime(HoodieTableMetaClient metaClient) {
