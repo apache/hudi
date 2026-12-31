@@ -204,6 +204,20 @@ deliberate slack because those tools exist to catch a service that has *stopped*
 observation lives in the band where both correctly report healthy, so the catalogs are written against
 the underlying `observed.*` fields.
 
+## Standalone Python tools
+
+The seven read-only tools in [scripts/](scripts/) analyze Spark stages, executor memory and SQL
+scans, classify workloads and estimate record index size, capacity and partition layout. They use
+Python 3.9+ and print JSON. For Spark event logs, supply a local plain or gzip file or a rolling
+log directory with parts in either format.
+
+From the repository root, use `--help` on any tool or run the offline tests.
+
+```sh
+python3 hudi-ai-operator/skills/hudi-optimizer/scripts/event_log_analyze.py --help
+python3 -m unittest discover -s hudi-ai-operator/tests/skills/hudi-optimizer -v
+```
+
 ## Feedback
 
 The catalogs are only as good as the deployments they have seen. If the skill recommends something
