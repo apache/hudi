@@ -30,7 +30,9 @@ import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
+import org.apache.hudi.common.util.ObjectSizeCalculator;
 import org.apache.hudi.common.util.Option;
+import org.apache.hudi.common.util.VisibleForTesting;
 import org.apache.hudi.common.util.collection.Pair;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.hadoop.fs.HadoopFSUtils;
@@ -43,6 +45,8 @@ import org.apache.spark.api.java.JavaRDD;
 import org.apache.spark.api.java.JavaSparkContext;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.List;
 import java.util.UUID;
 import java.util.stream.Collectors;
@@ -51,6 +55,7 @@ import static org.apache.hudi.common.table.HoodieTableMetaClient.SAMPLE_WRITES_F
 import static org.apache.hudi.common.util.ValidationUtils.checkState;
 import static org.apache.hudi.config.HoodieCompactionConfig.COPY_ON_WRITE_RECORD_SIZE_ESTIMATE;
 import static org.apache.hudi.utilities.config.HoodieStreamerConfig.SAMPLE_WRITES_ENABLED;
+import static org.apache.hudi.utilities.config.HoodieStreamerConfig.SAMPLE_WRITES_MAX_BYTES;
 import static org.apache.hudi.utilities.config.HoodieStreamerConfig.SAMPLE_WRITES_SIZE;
 
 /**
@@ -113,11 +118,10 @@ public class SparkSampleWritesUtils {
         .build();
     Pair<Boolean, String> emptyRes = Pair.of(false, null);
     try (SparkRDDWriteClient sampleWriteClient = new SparkRDDWriteClient(new HoodieSparkEngineContext(jsc), sampleWriteConfig, Option.empty())) {
-      int size = writeConfig.getIntOrDefault(SAMPLE_WRITES_SIZE);
       return recordsOpt.map(records -> {
         // Empty partition path so all sampled records write to a single non-partitioned file,
         // instead of fanning out into one tiny file per source partition and skewing the estimate.
-        List<HoodieRecord> samples = records.coalesce(1).take(size).stream()
+        List<HoodieRecord> samples = takeSamples(records, writeConfig).stream()
             .map(r -> r.newInstance(new HoodieKey(r.getRecordKey(), "")))
             .collect(Collectors.toList());
         if (samples.isEmpty()) {
@@ -142,6 +146,47 @@ public class SparkSampleWritesUtils {
         }
       }).orElse(emptyRes);
     }
+  }
+
+  /**
+   * Collects the records used for record size estimation in a single task. Capped at {@code SAMPLE_WRITES_SIZE} records
+   * and, when {@code SAMPLE_WRITES_MAX_BYTES} is positive, also at that many bytes of in-memory size, whichever is
+   * reached first.
+   */
+  @VisibleForTesting
+  public static List<HoodieRecord> takeSamples(JavaRDD<HoodieRecord> records, HoodieWriteConfig writeConfig) {
+    int maxRecords = writeConfig.getIntOrDefault(SAMPLE_WRITES_SIZE);
+    long maxBytes = writeConfig.getLongOrDefault(SAMPLE_WRITES_MAX_BYTES);
+    if (maxBytes <= 0) {
+      return records.coalesce(1).take(maxRecords);
+    }
+    List<HoodieRecord> samples = records.coalesce(1)
+        .mapPartitions(partition -> takeWithinLimits(partition, maxRecords, maxBytes))
+        .collect();
+    log.info("Sampled {} records for record size estimation of table {} (limits: {} records, {} bytes)",
+        samples.size(), writeConfig.getTableName(), maxRecords, maxBytes);
+    return samples;
+  }
+
+  @VisibleForTesting
+  public static Iterator<HoodieRecord> takeWithinLimits(Iterator<HoodieRecord> records, int maxRecords, long maxBytes) {
+    List<HoodieRecord> samples = new ArrayList<>();
+    long sampledBytes = 0;
+    long sharedBytes = 0;
+    // Limits are checked before each pull, so the task stops reading upstream once either is reached
+    // and holds at most maxBytes plus one record.
+    while (records.hasNext() && samples.size() < maxRecords && sampledBytes < maxBytes) {
+      HoodieRecord record = records.next();
+      long recordBytes = ObjectSizeCalculator.getObjectSize(record);
+      if (samples.size() == 1) {
+        // Records usually point to one shared schema, which measuring each record alone counts every time.
+        // Whatever the first two records share is already in the first record's size, so later records exclude it.
+        sharedBytes = Math.max(0, sampledBytes + recordBytes - ObjectSizeCalculator.getCombinedObjectSize(samples.get(0), record));
+      }
+      sampledBytes += Math.max(0, recordBytes - sharedBytes);
+      samples.add(record);
+    }
+    return samples.iterator();
   }
 
   private static String getSampleWritesBasePath(JavaSparkContext jsc, HoodieWriteConfig writeConfig, String uniqueId) throws IOException {

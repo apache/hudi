@@ -56,4 +56,12 @@ public class ObjectSizeCalculator {
     //       GraphLayout gives the deep size of an object, including the size of objects that are referenced from the given object.
     return obj == null ? 0 : GraphLayout.parseInstance(obj).totalSize();
   }
+
+  /**
+   * Returns the total allocated size, in bytes, of the given objects and everything reachable from them,
+   * counting an object reachable from more than one of them only once.
+   */
+  public static long getCombinedObjectSize(Object... objects) throws UnsupportedOperationException {
+    return GraphLayout.parseInstance(objects).totalSize();
+  }
 }
