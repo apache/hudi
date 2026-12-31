@@ -97,6 +97,8 @@ class TestTools(unittest.TestCase):
         # A partition that needs more than Hudi's default maximum of 10 groups must not be capped.
         row = self.invoke("index-selection", "index_sizing", partitioned=True, records=2 * 10**8)
         self.assertEqual((row["scope"], row["estimatedGroups"], row["bound"]), ("partition", 17, None))
+        row = self.invoke("index-selection", "index_sizing", partitioned=True, records=5 * 10**7)
+        self.assertEqual((row["estimatedGroups"], row["bound"]), (4, None))
         row = self.invoke("index-selection", "index_sizing", records=10**12)
         self.assertEqual(row["bound"], "maximum")
 
