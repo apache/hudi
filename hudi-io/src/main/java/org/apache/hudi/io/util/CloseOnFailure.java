@@ -16,7 +16,7 @@
  * limitations under the License.
  */
 
-package org.apache.hudi.utilities.unstructured.embedding.source;
+package org.apache.hudi.io.util;
 
 /**
  * Runs a {@link Release} of what a step opened when the step does not complete, for a try-with-resources block: whatever way

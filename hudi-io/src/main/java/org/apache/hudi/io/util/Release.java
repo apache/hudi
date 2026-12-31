@@ -16,7 +16,7 @@
  * limitations under the License.
  */
 
-package org.apache.hudi.utilities.unstructured.embedding.source;
+package org.apache.hudi.io.util;
 
 /**
  * A release step that is itself a resource: a try-with-resources over several releases runs each whatever the ones before it
