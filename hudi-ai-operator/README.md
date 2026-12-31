@@ -68,16 +68,15 @@ Record. If the job is failing rather than slow, that is `hudi-rca`.
 
 ## Install
 
-Each Skill is a self-contained directory. Copy the one you want:
+Choose a skill and keep the shared knowledge base alongside the skills directory.
+Run from the root of a Hudi checkout. Set `DEST=.claude` for a project install.
 
 ```bash
-# From the root of a Hudi checkout.
+DEST="$HOME/.claude"
 SKILL=hudi-ai-operator/skills/hudi-table-health
-
-# user-level (available in every project)
-mkdir -p ~/.claude/skills && cp -r "$SKILL" ~/.claude/skills/
-# or project-level
-mkdir -p .claude/skills && cp -r "$SKILL" .claude/skills/
+mkdir -p "$DEST/skills"
+cp -R "$SKILL" "$DEST/skills/"
+cp -R hudi-ai-operator/knowledge-base "$DEST/"
 ```
 
 Then invoke it by name in Claude Code — `/hudi-table-health`, `/hudi-rca`, and so on.

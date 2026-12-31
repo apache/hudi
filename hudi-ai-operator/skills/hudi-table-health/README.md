@@ -24,13 +24,15 @@ Supply the writer settings to evaluate service cadence against the actual trigge
 
 ## Install
 
-```bash
-SKILL=hudi-ai-operator/skills/hudi-table-health
+The version checks use shared lists in `knowledge-base/lists`.
+Run from the root of a Hudi checkout. Set `DEST=.claude` for a project install.
 
-# user-level
-mkdir -p ~/.claude/skills && cp -r "$SKILL" ~/.claude/skills/
-# or project-level
-mkdir -p .claude/skills && cp -r "$SKILL" .claude/skills/
+```bash
+DEST="$HOME/.claude"
+SKILL=hudi-ai-operator/skills/hudi-table-health
+mkdir -p "$DEST/skills"
+cp -R "$SKILL" "$DEST/skills/"
+cp -R hudi-ai-operator/knowledge-base "$DEST/"
 ```
 
 Then `/hudi-table-health` in Claude Code. You will be asked for the table base path and the writer

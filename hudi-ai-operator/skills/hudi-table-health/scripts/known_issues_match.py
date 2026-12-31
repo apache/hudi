@@ -27,10 +27,10 @@ from health_cli import Parser, catalog, run, version
 
 
 def match(args, table, options):
-    columns = ["table_version", "writer_version", "symptom", "fixed_in", "source"]
+    columns = ["table_version", "writer_version", "symptom", "fixed_in", "source", "id"]
     current = int(options["hoodie.table.version"])
-    issues = catalog("known-issues.json")
-    rows = [[current, writer, issue["symptom"], issue["fixed_in"], issue["source"]]
+    issues = catalog("known-issues.json")["entries"]
+    rows = [[current, writer, issue["symptom"], issue.get("fixed_in"), issue.get("source"), issue["id"]]
             for writer in dict.fromkeys(args.writer_version)
             for issue in issues
             if current in issue["table_versions"] and writer in issue["writer_versions"]]

@@ -207,8 +207,17 @@ class HealthTools(unittest.TestCase):
         rows = invoke(self, known_issues_match, "--path", "t",
                       "--writer-version", "1.0.1", "--writer-version", "1.0.2", "--writer-version", "1.0.1")
         self.assertEqual([r["fixed_in"] for r in rows], ["1.0.2"])
+        self.assertEqual(rows[0]["id"], "HUDI-KI-001")
         self.options["hoodie.table.version"] = "6"
         self.assertFalse(invoke(self, known_issues_match, "--path", "t", "--writer-version", "1.0.1"))
+
+    def test_known_issue_without_a_fix_version(self):
+        issue = {"id": "HUDI-KI-003", "table_versions": [8], "writer_versions": ["1.0.1"],
+                 "symptom": "Example symptom", "source": "example"}
+        with patch("known_issues_match.catalog", return_value={"entries": [issue]}):
+            rows = invoke(self, known_issues_match, "--path", "t", "--writer-version", "1.0.1")
+        self.assertEqual(rows[0]["id"], issue["id"])
+        self.assertIsNone(rows[0]["fixed_in"])
 
     def test_engine_table_and_feature_compatibility(self):
         self.options["hoodie.table.version"] = "9"
@@ -285,6 +294,24 @@ class HealthTools(unittest.TestCase):
         (root / "custom.json").write_text(
             '{"indexDefinitions":{"record_index":{"indexOptions":{"isPartitioned":"false"}}}}')
         self.assertEqual(self.checks("record-index", *args)["record-index"]["evidence"]["ideal"], 10)
+
+    def test_record_index_reads_s3a_definition_through_pyarrow(self):
+        from pyarrow.fs import LocalFileSystem
+
+        root, mdt = self.record_index_table()
+        self.table.base_url = "s3a://bucket/path/to/trips/"
+        definition = root / ".hoodie/.index_defs/index.json"
+        definition.parent.mkdir(parents=True)
+        definition.write_text('{"indexDefinitions":{"record_index":{"indexOptions":{"isPartitioned":"true"}}}}')
+        item = group(480)
+        item.partition_path = "record_index"
+        item.file_id = "record-index-p%3D0-0000-0"
+        mdt.get_file_slices.return_value = [item]
+        with patch("pyarrow.fs.FileSystem") as filesystem:
+            filesystem.from_uri.return_value = LocalFileSystem(), str(root)
+            row = self.checks("record-index", "--depth", "deep")["record-index"]
+        filesystem.from_uri.assert_called_once_with("s3://bucket/path/to/trips/")
+        self.assertEqual(row["evidence"]["data_partitions"], 1)
 
     def test_unusable_index_definition_skips_sizing_before_listing(self):
         root, mdt = self.record_index_table()

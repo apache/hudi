@@ -46,8 +46,12 @@ def version(value):
 
 
 def catalog(name):
-    path = Path(__file__).resolve().parents[1] / "references" / name
-    return json.loads(path.read_text(encoding="utf-8"))
+    path = Path(__file__).resolve().parents[3] / "knowledge-base/lists" / name
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise ToolError("CATALOG_MISSING", f"Missing knowledge-base/lists/{name}.",
+                        "Install the knowledge-base directory alongside skills.") from None
 
 
 def open_table(path, *, use_metadata=False, metadata_table=False):

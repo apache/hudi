@@ -1,4 +1,7 @@
 {
+  "schemaVersion": 1,
+  "appliesTo": {"hudiVersion": "1.2.1"},
+  "lastVerified": "2026-12-31",
   "sources": [
     "https://hudi.apache.org/docs/quick-start-guide/#spark-support-matrix",
     "https://hudi.apache.org/docs/flink-quick-start-guide/#flink-support-matrix",

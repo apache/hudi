@@ -102,7 +102,11 @@ def is_partitioned_record_index(ctx):
             or unquote(relative) != relative or "\\" in relative or ":" in relative):
         raise Skip("Unsafe relative path in hoodie.table.index.defs.path.")
     try:
-        fs, root = FileSystem.from_uri(ctx.table.base_url)
+        # hudi-rs preserves the Hadoop s3a scheme, but PyArrow expects s3.
+        base_url = ctx.table.base_url
+        if base_url.startswith("s3a://"):
+            base_url = "s3://" + base_url.removeprefix("s3a://")
+        fs, root = FileSystem.from_uri(base_url)
         path = root.rstrip("/") + "/" + relative
         if fs.get_file_info(path).type == FileType.NotFound:
             if key in ctx.options:

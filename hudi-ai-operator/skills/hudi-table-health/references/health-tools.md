@@ -83,11 +83,14 @@ Use the operator's values in place of the examples below.
 
 ## Updating the lists
 
-At each Hudi release, check [compat-matrix.json](compat-matrix.json) against the linked
+At each Hudi release, check [compat-matrix.json](../../../knowledge-base/lists/compat-matrix.json) against the linked
 Spark and Flink support tables, the release's `HoodieTableVersion`, `HoodieWriteConfig` and
 feature release notes. Entries describe engine and bundle major/minor lines with matching
 artifacts, for the current table version without migration. Verify each feature before adding it.
-For [known-issues.json](known-issues.json), confirm the affected table and writer versions
-against the linked fix and the release tags that carry it, including backports. Keep the symptom
-and first fixed release with the source. Test both an affected and a fixed release and rerun
+For [known-issues.json](../../../knowledge-base/lists/known-issues.json), keep the
+`HUDI-KI-nnn` IDs stable and cite the matching ID. Confirm the affected table and
+writer versions against the linked fix and the release tags that carry it, including
+backports. Omit an unknown `fixed_in` and report a null result as unknown. Treat
+entries without a source as unverified. Update `appliesTo` and `lastVerified` after
+checking each list. Test both an affected and a fixed release and rerun
 the [health tests](../README.md#testing-from-the-repository-root) before merging a list change.
