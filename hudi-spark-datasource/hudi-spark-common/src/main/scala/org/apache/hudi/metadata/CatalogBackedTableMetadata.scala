@@ -69,12 +69,13 @@ class CatalogBackedTableMetadata(engineContext: HoodieEngineContext,
     if (!isPartitionedTable) {
       util.Collections.emptyList()
     } else if (shouldUseCatalogPartitions) {
-      sparkSession.sessionState.catalog.externalCatalog
+      val catalogPartitionPaths = sparkSession.sessionState.catalog.externalCatalog
         .listPartitions(catalogDatabaseName, catalogTableName)
         .map(catalogTablePartition => {
           val partitionPathURI = new StoragePath(catalogTablePartition.location)
           FSUtils.getRelativePartitionPath(dataBasePath, partitionPathURI)
         }).asJava
+      addRegisteredPartitionPaths(catalogPartitionPaths, util.Collections.singletonList(""))
     } else {
       super.getAllPartitionPaths()
     }
@@ -115,11 +116,14 @@ class CatalogBackedTableMetadata(engineContext: HoodieEngineContext,
     // Convert CatalogTablePartition object to String object containing relativePartitionPath.
     // and use relativePathPrefixesPredicate to filter the partition paths further
     val relativePathPrefixPredicate = HoodieTableMetadataUtil.relativePathPrefixPredicate(relativePathPrefix)
-    catalogTablePartitionSeq
+    val catalogPartitionPaths = catalogTablePartitionSeq
       .map(catalogTablePartition => {
         val partitionPathURI = new StoragePath(catalogTablePartition.location)
         FSUtils.getRelativePartitionPath(dataBasePath, partitionPathURI)
       }).filter(relativePathPrefixPredicate.test)
       .asJava
+    // Registered partitions may not be in the catalog yet. A partition filter is not applied to them here: the file
+    // index prunes the listed partitions again.
+    addRegisteredPartitionPaths(catalogPartitionPaths, relativePathPrefix)
   }
 }

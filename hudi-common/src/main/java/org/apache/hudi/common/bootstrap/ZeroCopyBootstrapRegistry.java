@@ -349,14 +349,14 @@ public class ZeroCopyBootstrapRegistry implements Serializable {
   }
 
   /**
-   * Every non-hidden file of the partition directory is a data file, whatever its name, except empty files: they hold
+   * Every file of the partition directory that passes {@link #isDataFile} is a data file, except empty files: they hold
    * no rows, and the metadata table does not accept them. A missing directory or a subdirectory fails rather than
    * silently leave data out.
    */
   private static List<StoragePathInfo> listDataFiles(HoodieStorage storage, StoragePath directory, String relativePartitionPath) {
     List<StoragePathInfo> entries;
     try {
-      entries = storage.listDirectEntries(directory, path -> !isHidden(path.getName()));
+      entries = storage.listDirectEntries(directory, path -> isDataFile(path.getName()));
     } catch (FileNotFoundException e) {
       throw new HoodieException("Partition " + relativePartitionPath + " of zero copy bootstrap does not exist at " + directory);
     } catch (IOException e) {
@@ -392,8 +392,11 @@ public class ZeroCopyBootstrapRegistry implements Serializable {
     return sourceStorage;
   }
 
-  private static boolean isHidden(String fileName) {
-    return fileName.startsWith("_") || fileName.startsWith(".");
+  /**
+   * Whether a source file holds data: any name does, unless it is hidden, or a copy in progress, as Spark ignores too.
+   */
+  public static boolean isDataFile(String fileName) {
+    return !fileName.startsWith("_") && !fileName.startsWith(".") && !fileName.endsWith("._COPYING_");
   }
 
   private static StoragePath folder(StoragePath tableBasePath) {

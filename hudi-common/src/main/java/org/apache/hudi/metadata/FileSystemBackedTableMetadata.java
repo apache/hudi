@@ -55,6 +55,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -276,6 +277,19 @@ public class FileSystemBackedTableMetadata extends AbstractHoodieTableMetadata {
           .forEach(partitionPaths::add);
     }
     return partitionPaths;
+  }
+
+  /**
+   * Adds the registered partitions under the prefixes to partitions listed elsewhere, such as in a catalog that is not
+   * synced since they were registered.
+   */
+  protected List<String> addRegisteredPartitionPaths(List<String> listedPartitionPaths, List<String> relativePathPrefixes) {
+    if (!zeroCopyBootstrapEnabled) {
+      return listedPartitionPaths;
+    }
+    Set<String> partitionPaths = new LinkedHashSet<>(listedPartitionPaths);
+    relativePathPrefixes.forEach(prefix -> partitionPaths.addAll(getRegisteredPartitionPaths(prefix, null, Predicates.alwaysTrue())));
+    return new ArrayList<>(partitionPaths);
   }
 
   private List<String> getRegisteredPartitionPaths(String relativePathPrefix, Types.RecordType partitionFields, Expression fullBoundExpr) {

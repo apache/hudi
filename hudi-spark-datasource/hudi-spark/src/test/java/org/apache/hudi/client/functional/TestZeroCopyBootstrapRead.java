@@ -1199,6 +1199,25 @@ public class TestZeroCopyBootstrapRead extends HoodieClientTestBase {
     assertIds(readTable(tablePath, true), 1, 2, 101, 102);
   }
 
+  /**
+   * A file that is still being copied into the source partition is not read, with or without the metadata table.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  public void testFilesBeingCopiedAreLeftOut(boolean metadataEnabled) throws Exception {
+    String tablePath = tablePath();
+    String hivePath = hivePath();
+    writeHivePartition(hivePath, REGISTERED_PARTITION, 101, 102);
+    try (OutputStream out = storage.create(new StoragePath(new StoragePath(hivePath, REGISTERED_PARTITION), "part-9.parquet._COPYING_"))) {
+      out.write(new byte[] {1, 2, 3});
+    }
+    createTable(tablePath);
+
+    register(tablePath, AVRO_SCHEMA, metadataEnabled, false, hivePath, REGISTERED_PARTITION);
+
+    assertIds(readTable(tablePath, metadataEnabled), 101, 102);
+  }
+
   private static Map<String, String> implicitSchemaOnReadEvolution() {
     Map<String, String> options = new HashMap<>();
     options.put("hoodie.schema.on.read.enable", "true");
