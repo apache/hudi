@@ -32,8 +32,12 @@ folder holds the Hudi tools and the shared pieces every tool uses, wherever it l
 
 ## Table service and recovery tools
 
-Each takes `--path` and `--limit` and prints the output contract below. They need
-`hudi>=0.8.0`, the first `hudi-rs` release with the timeline API they call.
+Each takes `--path` and `--limit` and prints the output contract below. They call a timeline API
+that no `hudi-rs` release has yet (apache/hudi-rs#1412, apache/hudi-rs#1413). They pin the same
+release as the other tools, with which they return `CAPABILITY_NOT_AVAILABLE`; the pins are raised
+together once a release has the API. Until then CI runs their unit tests only:
+`tests/skills/lakehouse-hudi-tools/services/`, which compares them with the Spark SQL procedures on
+Spark-written tables, runs against a `hudi-rs` build that has the API.
 
 - The five listing tools (`compaction_show.py`, `clean_show.py`, `clustering_plan_show.py`,
   `rollbacks_show.py`, `restores_show.py`) also take `--state` (`pending`, `completed` or
@@ -57,7 +61,9 @@ Each takes `--path` and `--limit` and prints the output contract below. They nee
 `service_instants.py` is the module they share. A plan that `hudi-rs` cannot return, such as
 the plan of a completed compaction or of an archived instant, leaves its columns null with a
 `gaps` entry in a list; asked for with `--instant`, it is `CAPABILITY_NOT_AVAILABLE` naming
-the issue that tracks it.
+the issue that tracks it. A rollback on table version 6 can take back blocks of log files that it
+keeps: `--instant` lists deleted files only and warns with the number of those log files. A restore
+that was resumed after a failure names only the instants of its last attempt.
 
 ## Output contract
 

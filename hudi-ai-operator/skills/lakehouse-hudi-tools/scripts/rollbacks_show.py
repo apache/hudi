@@ -19,7 +19,7 @@
 # Tool: metadata | Formats: Hudi | Backends: python | Benefits from Spark: no
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["hudi>=0.8.0"]
+# dependencies = ["hudi==0.7.0"]
 # ///
 """List rollbacks with the instant each rolled back, files deleted and time taken, or show the
 files of one rollback.
@@ -27,6 +27,9 @@ files of one rollback.
 Without --instant: one row per instant rolled back, newest rollback first. With --instant: one
 row per file the rollback deleted (or, while it is pending, plans to delete). Replaces the
 hudi-cli commands show rollbacks and show rollback.
+
+Before table version 8 a rollback can take back blocks of a log file and keep the file; --instant
+warns with the number of those files.
 """
 
 import os
@@ -89,6 +92,7 @@ def list_rows(timeline, args):
 
 
 def file_rows(timeline, args):
+    """(rows, warnings) of one rollback."""
     entry = si.find(timeline, ACTIONS, args.instant, what="rollback")
     if entry.pending:
         plan = _plan(timeline, entry)
@@ -99,14 +103,19 @@ def file_rows(timeline, args):
                                % (entry.time, entry.state, missing["capability"].lower()),
                                "Tracked in %s." % missing["tracked_in"])
         target = _planned_instant(plan)
-        rows = []
+        rows, logs = [], set()
         for request in plan.get("RollbackRequests") or plan.get("rollbackRequests") or []:
             for path in request.get("filesToBeDeleted") or []:
                 rows.append([entry.time, target, request.get("partitionPath") or "", path, None])
-        return sorted(rows, key=lambda r: (r[2], r[3]))
+            logs.update(request.get("logBlocksToBeDeleted") or {})
+        warnings = ["Rollback %s will also roll back blocks in %d log file(s), which it does not "
+                    "delete, so they have no row." % (entry.time, len(logs))] if logs else None
+        return sorted(rows, key=lambda r: (r[2], r[3])), warnings
     meta = si.completed_metadata(timeline, entry, "rollback")
     rolled_back = ",".join(meta.get("commitsRollback") or [])
-    return rollback_files(entry.time, rolled_back, meta.get("partitionMetadata"))
+    partitions = meta.get("partitionMetadata")
+    kept = log_blocks_warning("Rollback " + entry.time, [partitions])
+    return rollback_files(entry.time, rolled_back, partitions), [kept] if kept else None
 
 
 def rollback_files(instant, rolled_back, partition_metadata):
@@ -122,12 +131,33 @@ def rollback_files(instant, rolled_back, partition_metadata):
     return rows
 
 
+def log_blocks_warning(what, partition_metadata):
+    """A warning with the number of log files whose blocks were rolled back while the files were
+    kept, from the partition metadata of one or more rollbacks; None when there are none."""
+    failed, written = set(), set()
+    for partitions in partition_metadata:
+        for partition, stats in (partitions or {}).items():
+            stats = stats or {}
+            deleted = {os.path.basename(path) for path in (stats.get("successDeleteFiles") or []) +
+                       (stats.get("failedDeleteFiles") or [])}
+            names = {os.path.basename(path) for path in stats.get("logFilesFromFailedCommit") or {}}
+            failed |= {(partition, name) for name in names - deleted}
+            written |= {(partition, os.path.basename(path))
+                        for path in stats.get("rollbackLogFiles") or {}}
+    if not failed and not written:
+        return None
+    return ("%s also rolled back blocks in log files that it did not delete, so they have no row: "
+            "%d log file(s) of the failed commit, with rollback blocks written to %d log file(s)."
+            % (what, len(failed), len(written)))
+
+
 def execute(args):
     si.check_listing_args(args)
     table, timeline = si.open_table(args.path)
     identity = lt.table_identity(table)
     if args.instant:
-        return lt.result(FILE_COLUMNS, file_rows(timeline, args), table=identity,
+        rows, warnings = file_rows(timeline, args)
+        return lt.result(FILE_COLUMNS, rows, table=identity, warnings=warnings,
                          limit=args.limit)
     rows, gaps = list_rows(timeline, args)
     return lt.result(LIST_COLUMNS, rows, table=identity, gaps=gaps, limit=args.limit)

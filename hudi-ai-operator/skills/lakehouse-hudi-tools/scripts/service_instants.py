@@ -140,9 +140,9 @@ def check_listing_args(args):
                                "Drop %s, or drop --instant to list." % ", ".join(given))
 
 
-# The hudi-rs these tools need: the first release with the timeline API below. It is newer than
-# the helper's HUDI_RS_REQUIREMENT, which the other tools pin.
-HUDI_RS_FOR_SERVICES = "hudi>=0.8.0"
+# The hudi-rs changes that add what these tools call. No release has them yet: the tools pin the
+# same release as the others, and the pins are raised together once one does.
+TIMELINE_API = "apache/hudi-rs#1412 and apache/hudi-rs#1413"
 # What these tools call on hudi-rs objects; an older hudi-rs lacks some of them.
 REQUIRED_API = {
     "HudiTable": ("get_timeline", "is_mor"),
@@ -157,9 +157,9 @@ def require_api(obj, kind, names):
                            "The installed hudi-rs%s has no %s.%s."
                            % (" " + lt.hudi_rs_version() if lt.hudi_rs_version() else "",
                               kind, ", ".join(missing)),
-                           "These tools need %s, which adds the timeline API: run them with "
-                           "'uv run', or pip install '%s'." % (HUDI_RS_FOR_SERVICES,
-                                                               HUDI_RS_FOR_SERVICES))
+                           "These tools need a hudi-rs release that includes %s. Until then use "
+                           "the Spark SQL procedure or the hudi-cli command for it."
+                           % TIMELINE_API)
 
 
 def open_table(path):
@@ -168,15 +168,10 @@ def open_table(path):
 
 
 def check_hudi_rs():
-    """CAPABILITY_NOT_AVAILABLE, naming the release these tools need, when hudi-rs is missing
-    or older than that release. Checked on the classes, before a table is opened, so that an
-    older hudi-rs never sees options it does not know."""
-    try:
-        hudi = lt.hudi_module()
-    except lt.ToolError as exc:
-        raise lt.ToolError(exc.code, exc.message,
-                           "Run the tool with 'uv run', which installs it, or: pip install '%s'"
-                           % HUDI_RS_FOR_SERVICES) from None
+    """CAPABILITY_NOT_AVAILABLE when hudi-rs is missing or lacks what these tools call. Checked on
+    the classes, before a table is opened, so that an older hudi-rs never sees options it does not
+    know."""
+    hudi = lt.hudi_module()
     for kind, names in REQUIRED_API.items():
         require_api(getattr(hudi, kind, None), kind, names)
 

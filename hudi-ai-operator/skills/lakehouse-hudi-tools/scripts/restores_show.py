@@ -19,7 +19,7 @@
 # Tool: metadata | Formats: Hudi | Backends: python | Benefits from Spark: no
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["hudi>=0.8.0"]
+# dependencies = ["hudi==0.7.0"]
 # ///
 """List restores with the instant restored to and the instants each removed, or show the files
 of one restore.
@@ -27,6 +27,9 @@ of one restore.
 Without --instant: one row per instant a restore removed, newest restore first, which covers
 the hudi-cli commands show restores and show restore (the instants one restore removed). With
 --instant: one row per file a completed restore deleted, which hudi-cli does not show.
+
+A restore that failed and was run again skips the instants its first attempt removed, and its
+metadata names only those of the last attempt. The full list is in its plan.
 """
 
 import os
@@ -40,6 +43,8 @@ import service_instants as si  # noqa: E402
 COMMAND = "restores_show"
 LIST_COLUMNS = ["instant", "state", "completion_time", "timeline", "restored_to",
                 "instant_removed", "action_removed", "time_taken_ms"]
+LAST_ATTEMPT = ("A restore that failed and was run again names only the instants of its last "
+                "attempt; the ones removed before are in its plan alone.")
 FILE_COLUMNS = ["instant", "instant_removed", "partition", "file", "succeeded"]
 ACTIONS = ("restore",)
 
@@ -91,13 +96,13 @@ def list_rows(timeline, args):
                              instant, action, None])
             continue
         if plan is None and entry.timeline == si.ARCHIVED:
-            missing = si.gap(si.ARCHIVED_PLAN)
+            missing = si.gap(si.ARCHIVED_PLAN, si.ARCHIVED_PLAN[2] + " " + LAST_ATTEMPT)
             gaps[missing["capability"]] = missing
         elif plan is None:
             missing = si.gap(si.PLAN_OF_LATER_STATE, "A completed restore's metadata names the "
                              "instants it removed, not the instant it restored to, which only "
                              "its plan holds; hudi-rs does not return the plan once the restore "
-                             "has completed.")
+                             "has completed. " + LAST_ATTEMPT)
             gaps[missing["capability"]] = missing
         meta = si.metadata(timeline, entry.instant) or {}
         removed = _removed(meta.get("restoreInstantInfo")) or \
@@ -114,13 +119,19 @@ def file_rows(timeline, args):
         return [], ["Restore %s is %s: it has deleted no files yet. List the instants it will "
                     "remove with restores_show.py without --instant." % (entry.time, entry.state)]
     meta = si.completed_metadata(timeline, entry, "restore")
-    rows = []
-    for removed, rollbacks in sorted((meta.get("hoodieRestoreMetadata") or {}).items()):
+    rows, partitions = [], []
+    restored = meta.get("hoodieRestoreMetadata") or {}
+    for removed, rollbacks in sorted(restored.items()):
         for rollback in rollbacks or []:
+            partitions.append((rollback or {}).get("partitionMetadata"))
             for row in rollbacks_show.rollback_files(entry.time, removed,
                                                      (rollback or {}).get("partitionMetadata")):
                 rows.append(row)
-    return rows, None
+    if not restored:
+        return rows, ["The metadata of restore %s names no instant that it removed. %s"
+                      % (entry.time, LAST_ATTEMPT)]
+    kept = rollbacks_show.log_blocks_warning("Restore " + entry.time, partitions)
+    return rows, [kept] if kept else None
 
 
 def execute(args):

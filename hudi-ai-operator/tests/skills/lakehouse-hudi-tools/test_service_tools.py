@@ -337,6 +337,11 @@ class CompactionShowTest(unittest.TestCase):
             code, out = run(compaction_show, "--path", MOR, "--instant", instant)
             self.assertEqual(out["error"]["code"], "CAPABILITY_NOT_AVAILABLE")
             self.assertIn("apache/hudi#21216", out["error"]["remedy"])
+            self.assertIn("'compaction show --instant %s'" % instant, out["error"]["remedy"])
+        path = table("/t/compaction_v8", archived=[(Instant(T1, "commit", "", T1),
+                                                    commit("COMPACT"))])
+        _, out = run(compaction_show, "--path", path, "--instant", T1)
+        self.assertIn("'compaction showarchived --instant %s'" % T1, out["error"]["remedy"])
 
     def test_not_a_compaction(self):
         for instant in (T2, T4, "20991231000000000"):
@@ -523,6 +528,14 @@ class ClusteringPlanShowTest(unittest.TestCase):
             _, out = run(clustering_plan_show, "--path", CLUSTERING, "--instant", instant)
             self.assertEqual(out["error"]["code"], code, instant)
 
+    def test_the_remedy_depends_on_the_timeline(self):
+        _, out = run(clustering_plan_show, "--path", CLUSTERING, "--instant", T1)
+        self.assertIn("run CALL show_clustering", out["error"]["remedy"])
+        path = table("/t/clustering_v8", archived=[(Instant(T1, "replacecommit", "", T1),
+                                                    commit("CLUSTER"))])
+        _, out = run(clustering_plan_show, "--path", path, "--instant", T1)
+        self.assertIn("does not list this one", out["error"]["remedy"])
+
 
 def rollback(rolled_back, partitions, deleted=0):
     return {"commitsRollback": rolled_back, "totalFilesDeleted": deleted,
@@ -562,6 +575,39 @@ class RollbacksShowTest(unittest.TestCase):
             self.assertEqual(out["error"]["code"], code)
 
 
+    def test_log_files_that_a_rollback_keeps(self):
+        completed = rollback([T1], {
+            "p=a": {"successDeleteFiles": ["s3://b/t/p=a/.f0_1.log.1"], "failedDeleteFiles": [],
+                    "rollbackLogFiles": {"s3://b/t/p=a/.f1_1.log.3": 9},
+                    "logFilesFromFailedCommit": {".f0_1.log.1": 1, ".f1_1.log.2": 5}},
+            "p=b": {"successDeleteFiles": [], "failedDeleteFiles": [], "rollbackLogFiles": None,
+                    "logFilesFromFailedCommit": {".f1_1.log.2": 5}}, "p=c": None})
+        deleted = rollback([T2], {"p=a": {
+            "successDeleteFiles": ["s3://b/t/p=a/.f0_1.log.1"], "failedDeleteFiles": [],
+            "rollbackLogFiles": {}, "logFilesFromFailedCommit": {".f0_1.log.1": 1}}})
+        requests = [{"partitionPath": "p=a", "filesToBeDeleted": [],
+                     "logBlocksToBeDeleted": {"s3://b/t/p=a/.f%d_1.log.2" % n: 5}} for n in (1, 2)]
+        path = table("/t/log_blocks", version="6", active=[
+            (Instant(T3, "rollback", "", T3), completed),
+            (Instant(T4, "rollback", "", T4), deleted),
+            (Instant(T5, "rollback", "requested"), {
+                "instantToRollback": {"commitTime": T4, "action": "deltacommit"},
+                "RollbackRequests": requests}),
+            (Instant(T6, "restore", "", T6), {"hoodieRestoreMetadata": {T1: [completed]}})])
+        counts = ("2 log file(s) of the failed commit, with rollback blocks written to 1 log "
+                  "file(s).")
+        for tool, instant, expected, warning in (
+                (rollbacks_show, T5, 0, "will also roll back blocks in 2 log file(s)"),
+                (rollbacks_show, T3, 1, counts), (rollbacks_show, T4, 1, None),
+                (restores_show, T6, 1, counts)):
+            with self.subTest(instant):
+                _, out = run(tool, "--path", path, "--instant", instant)
+                self.assertEqual(out["row_count"], expected)
+                self.assertEqual("warnings" in out, warning is not None)
+                if warning:
+                    self.assertIn(warning, out["warnings"][0])
+
+
 RESTORES = table("/t/restores", active=[
     (Instant(T4, "restore", "", T4), {
         "instantsToRollback": [T3, T2], "timeTakenInMillis": 300,
@@ -587,6 +633,14 @@ class RestoresShowTest(unittest.TestCase):
                           (T4, "completed", None, T3, "commit", 300),
                           (T4, "completed", None, T2, "deltacommit", 300)])
         self.assertIn("restored to", out["gaps"][0]["detail"])
+        self.assertIn("only the instants of its last attempt", out["gaps"][0]["detail"])
+
+    def test_a_restore_that_names_no_instant(self):
+        path = table("/t/resumed", active=[(Instant(T4, "restore", "", T4), {
+            "instantsToRollback": [], "restoreInstantInfo": [], "hoodieRestoreMetadata": {}})])
+        _, out = run(restores_show, "--path", path, "--instant", T4)
+        self.assertEqual(out["rows"], [])
+        self.assertIn("names no instant that it removed", out["warnings"][0])
 
     def test_files(self):
         _, out = run(restores_show, "--path", RESTORES, "--instant", T4)
@@ -605,6 +659,7 @@ class RestoresShowTest(unittest.TestCase):
                 {"action": "commit", "commitTime": T2}], "timeTakenInMillis": 5})])
         _, out = run(restores_show, "--path", path, "--include-archived")
         self.assertEqual([g["tracked_in"] for g in out["gaps"]], ["apache/hudi#21215"])
+        self.assertIn("last attempt", out["gaps"][0]["detail"])
         self.assertEqual([(r["instant"], r["instant_removed"]) for r in rows(out)], [(T4, T2)])
 
 
@@ -656,7 +711,7 @@ class EdgeCasesTest(unittest.TestCase):
             code, out = run(tool, *argv)
             self.assertEqual(out["error"]["code"], "CAPABILITY_NOT_AVAILABLE", tool.COMMAND)
             self.assertIn("get_archived_instants", out["error"]["message"])
-            self.assertIn("hudi>=0.8.0", out["error"]["remedy"])
+            self.assertIn("apache/hudi-rs#1412", out["error"]["remedy"])
 
     def test_metadata_not_json(self):
         path = table("/t/garbled", active=[(Instant(T5, "clean", "requested"), Raw("{oops"))])
@@ -714,7 +769,12 @@ class EmptyFilesTest(unittest.TestCase):
         finally:
             sys.modules["hudi"] = saved
         self.assertEqual(out["error"]["code"], "CAPABILITY_NOT_AVAILABLE")
-        self.assertIn("hudi>=0.8.0", out["error"]["remedy"])
+        self.assertIn(lt.HUDI_RS_REQUIREMENT, out["error"]["remedy"])
+
+    def test_every_tool_pins_the_same_hudi_rs(self):
+        for tool in CommonErrorsTest.TOOLS:
+            header = Path(tool.__file__).read_text(encoding="utf-8").split('"""')[0]
+            self.assertIn('"%s"' % lt.HUDI_RS_REQUIREMENT, header, tool.COMMAND)
 
     def test_older_hudi_rs_is_refused_before_opening(self):
         opened = []

@@ -19,7 +19,7 @@
 # Tool: metadata | Formats: Hudi | Backends: python | Benefits from Spark: no
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["hudi>=0.8.0"]
+# dependencies = ["hudi==0.7.0"]
 # ///
 """Check a pending compaction plan against the files on storage.
 

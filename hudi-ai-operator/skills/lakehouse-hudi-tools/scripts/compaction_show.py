@@ -19,7 +19,7 @@
 # Tool: metadata | Formats: Hudi | Backends: python | Benefits from Spark: no
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["hudi>=0.8.0"]
+# dependencies = ["hudi==0.7.0"]
 # ///
 """List the compactions of a merge-on-read table, pending and completed, or show one plan.
 
@@ -109,8 +109,10 @@ def plan_rows(timeline, args):
             "CAPABILITY_NOT_AVAILABLE",
             "The plan of compaction %s (%s, %s timeline) is not readable through hudi-rs: %s"
             % (entry.time, entry.state, entry.timeline, missing["capability"].lower()),
-            "Tracked in %s. Meanwhile run CALL show_compaction or hudi-cli 'compaction show "
-            "--instant %s'." % (missing["tracked_in"], entry.time))
+            "Tracked in %s. Meanwhile run hudi-cli '%s --instant %s'; the procedure "
+            "show_compaction does not show a plan." % (
+                missing["tracked_in"], "compaction showarchived" if entry.timeline == si.ARCHIVED
+                else "compaction show", entry.time))
     rows = []
     for op in plan.get("operations") or []:
         partition = op.get("partitionPath") or ""

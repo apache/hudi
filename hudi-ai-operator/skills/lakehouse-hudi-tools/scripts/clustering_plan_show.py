@@ -19,7 +19,7 @@
 # Tool: metadata | Formats: Hudi | Backends: python | Benefits from Spark: no
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["hudi>=0.8.0"]
+# dependencies = ["hudi==0.7.0"]
 # ///
 """Show the clustering plan of one instant: input file groups, output groups, strategy and sort
 columns. Without --instant, list the clustering instants to choose from.
@@ -134,8 +134,11 @@ def plan_rows(timeline, args):
             "CAPABILITY_NOT_AVAILABLE",
             "The plan of clustering %s (%s, %s timeline) is not readable through hudi-rs: %s."
             % (entry.time, entry.state, entry.timeline, missing["capability"].lower()),
-            "Tracked in %s. Meanwhile run CALL show_clustering(table => ..., "
-            "show_involved_partition => true) for the partitions." % missing["tracked_in"])
+            "Tracked in %s. %s" % (
+                missing["tracked_in"], "The procedure show_clustering reads the active timeline "
+                "only, so it does not list this one." if entry.timeline == si.ARCHIVED else
+                "Meanwhile run CALL show_clustering(table => ..., show_involved_partition => true) "
+                "for the partitions."))
     strategy = plan.get("strategy") or {}
     params = strategy.get("strategyParams") or {}
     rows = []
