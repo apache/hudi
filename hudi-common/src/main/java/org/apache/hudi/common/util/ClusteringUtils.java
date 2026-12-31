@@ -479,7 +479,12 @@ public class ClusteringUtils {
     String earliestInstantToRetain = Option.ofNullable(cleanerPlan.getEarliestInstantToRetain()).map(HoodieActionInstant::getTimestamp).orElse(null);
     Option<String[]> savepoints = Option.ofNullable(cleanerPlan.getExtraMetadata()).map(metadata -> metadata.getOrDefault(CleanerUtils.SAVEPOINTED_TIMESTAMPS, StringUtils.EMPTY_STRING).split(","));
     String earliestSavepoint = savepoints.flatMap(arr -> Option.fromJavaOptional(Arrays.stream(arr).sorted().findFirst())).orElse(null);
-    if (cleanerPolicy != HoodieCleaningPolicy.KEEP_LATEST_FILE_VERSIONS) {
+    if (cleanerPolicy == HoodieCleaningPolicy.KEEP_LATEST_FILE_VERSIONS) {
+      if (!StringUtils.isNullOrEmpty(earliestSavepoint)
+          && !activeTimeline.getCompletedReplaceTimeline().findInstantsAfterOrEquals(earliestSavepoint).empty()) {
+        return Option.of(earliestSavepoint);
+      }
+    } else {
       if (!StringUtils.isNullOrEmpty(earliestInstantToRetain) && !StringUtils.isNullOrEmpty(earliestSavepoint)) {
         // When earliestToRetainTs is greater than first savepoint timestamp and there are no
         // replace commits between the first savepoint and the earliestToRetainTs, we can set the
