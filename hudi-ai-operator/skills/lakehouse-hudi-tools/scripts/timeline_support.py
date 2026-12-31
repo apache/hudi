@@ -27,7 +27,6 @@ they equal what the Spark SQL procedures report.
 
 import json
 import os
-import re
 from urllib.parse import unquote, urlsplit
 
 import lakehouse_tool as lt
@@ -93,21 +92,6 @@ def open_table(path, archived=False):
             "Use a hudi-rs release that reads table version %d, or the Spark SQL procedure."
             % version)
     return lt.open_hudi_table(path, {ARCHIVE_OPTION: "true"} if archived else None)
-
-
-# An instant time: 14 or 17 digits, and on table version 6 a metadata table's own instants
-# add a 3-digit suffix to the 17.
-INSTANT_TIME = re.compile(r"[0-9]{14}(?:[0-9]{3}(?:[0-9]{3})?)?")
-
-
-def instant_arg(value):
-    """An argparse type for an instant time as the timelines list it."""
-    if not INSTANT_TIME.fullmatch(value or ""):
-        raise ValueError("an instant time is 14, 17 or 20 digits")
-    return value
-
-
-instant_arg.__name__ = "instant time"
 
 
 def state_name(instant):
@@ -390,9 +374,9 @@ def check_window(start, end):
 
 
 def add_window(parser):
-    parser.add_argument("--start", type=instant_arg, default=None,
+    parser.add_argument("--start", type=lt.instant_time, default=None,
                         help="Keep instants requested at or after this time.")
-    parser.add_argument("--end", type=instant_arg, default=None,
+    parser.add_argument("--end", type=lt.instant_time, default=None,
                         help="Keep instants requested at or before this time.")
 
 

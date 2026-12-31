@@ -49,8 +49,9 @@ Every tool prints one JSON object (see the [README](../README.md)). In all of th
 | `write_amplification.py` | `write-activity`, `write-performance-analysis`, `layout-tuning` | How much is rewritten per updated record |
 
 The tools from `commits_show.py` on read the timeline through `hudi-rs` calls that no release has
-yet. With `hudi-rs` 0.7.0 they return `CAPABILITY_NOT_AVAILABLE`: offer the Spark SQL procedure
-that each entry names.
+yet. With `hudi-rs` 0.7.0, which they pin like the other tools, they return
+`CAPABILITY_NOT_AVAILABLE`: offer the Spark SQL procedure that each entry names. The pins of all
+tools are raised together once a release has the calls.
 
 ## table_detect.py
 
@@ -91,7 +92,10 @@ uv run "$HUDI/environment_check.py" [--path "$path"] [--metastore-uri thrift://h
 `hive_metastore`, `glue`, and with `--path`, `table_storage`.
 
 **Reading it.** The result is cached for 12 hours per user and configuration; a warning says
-when it came from the cache. Pass `--refresh` after the user changes the environment. A
+when it came from the cache. A result with an `unreachable` or `error` row is not cached, so the
+next run probes again. An `error` row for `hive_metastore`, `spark_master` or
+`hudi_spark_extension` can mean that `hive-site.xml` or `spark-defaults.conf` cannot be read by
+this user; its `detail` names the file. Pass `--refresh` after the user changes the environment. A
 detected Spark is one of the options of the Spark choice; this tool does not choose. `glue`
 `available` means a credential source and a region are configured. The credentials are not
 resolved (no credential process runs) and an instance or container role is not probed, so
@@ -110,15 +114,28 @@ uv run "$HUDI/table_desc.py" --path "$path" [--all]
 **Returns** `field`, `value`, `property`: one row per field (`table_name`, `table_type`,
 `table_version`, `initial_table_version`, `timeline_layout_version`, `record_key_fields`,
 `partition_fields`, `ordering_fields`, `key_generator_type`, `key_generator_class`,
-`merge_mode`, `merge_strategy_id`, `payload_class`, `base_file_format`, `table_format`,
+`merge_mode`, `merge_strategy_id`, `payload_class`, `legacy_payload_class`,
+`partial_update_mode`, `base_file_format`, `table_format`, `meta_fields_mode`,
 `populate_meta_fields`, `hive_style_partitioning`, `partition_path_urlencoded`,
-`metadata_partitions`, `timeline_timezone`, `cdc_enabled`), with the property it came from.
+`metadata_partitions`, `timeline_timezone`, `cdc_enabled`), with the property it came from, and
+a `merge_property` row for each stored `hoodie.record.merge.property.*` setting.
 `--all` adds a `property` row for every stored property, as the `show_table_properties`
 procedure lists them.
 
 **Reading it.** List fields are arrays in their stored order; `[]` means none (an
 unpartitioned table). A null `value` means the table does not record it: never fill in a
-default. On table version 6 `merge_mode` is null with a gap: Java derives it from the payload
+default. The exception is `partition_fields`: null with a non-partitioned key generator
+(`key_generator_type` `NON_PARTITION` or `NON_PARTITION_AVRO`, or a `key_generator_class` that
+names one) also means unpartitioned, as Spark SQL `CREATE TABLE` leaves it.
+`partition_fields` are column names; `--all` shows the `field:type` form that
+`CustomKeyGenerator` stores.
+
+Read the merge behavior from all of its fields. On table version 9, `legacy_payload_class` is
+the payload class the table was created with and no longer uses, `partial_update_mode` says
+that columns are merged rather than whole records, and the `merge_property` rows carry
+settings such as delete markers; `merge_mode` alone does not show them. `meta_fields_mode`,
+when set, takes precedence over `populate_meta_fields`, which can then say `false` although
+`_hoodie_commit_time` is populated (`COMMIT_TIME_ONLY`). On table version 6 `merge_mode` is null with a gap: Java derives it from the payload
 class and ordering fields, and the tools do not. A warning says when the table version is not
 read by `hudi-rs`; the properties are still right.
 
@@ -139,7 +156,10 @@ Pasted text goes on standard input, never as an argument. `--format` (`propertie
 `source_format`, `line`, `effective`, `redacted`: one row per entry, in input order.
 
 **Reading it.** Use rows with `effective: true`; when a key is set twice, a warning names the
-lines and the last one wins, as in Spark and in Java properties. `redacted: true` means the
+lines and the last one wins, as in Spark and in Java properties. In Flink SQL the last one wins
+within its own `WITH` clause: when the text has several, a warning gives the line where the
+options of each start, so match the rows to their table by `line`. Commented-out options are
+left out. `redacted: true` means the
 value was changed before it was shown: all of it is `***` when the key names a secret or a
 credential (such as `basic.auth.user.info`), or a credential inside it was replaced by `***`
 (as in `https://***@host`). A warning lists lines that were not understood,
@@ -162,8 +182,9 @@ uv run "$HUDI/schema_show.py" --path "$path" [--with-meta-fields] [--avro] [--li
 `from_instant` and `avro_schema` (the schema text) in one row instead.
 
 **Reading it.** Count top-level columns as rows with `depth` 0. `from_instant` is the commit
-the schema comes from. One schema says nothing about past changes. `INSTANT_NOT_FOUND` means
-the table has no completed commit yet. With `--with-meta-fields`, a warning says that `hudi-rs`
+the schema comes from; it is null, with a warning, when the table has no completed commit yet
+and the schema is the one it was created with. One schema says nothing about past changes.
+`INSTANT_NOT_FOUND` means the table has neither. With `--with-meta-fields`, a warning says that `hudi-rs`
 reports the `_hoodie_` columns as not nullable, while query engines read them as nullable.
 
 ## catalog_lookup.py
@@ -176,7 +197,7 @@ uv run "$HUDI/catalog_lookup.py" --path "$path" [--database "$database"]
 uv run "$HUDI/catalog_lookup.py" --table "$database.$table" --detail columns|partitions
 ```
 
-Catalog addresses: `--metastore-uri` (else `HIVE_METASTORE_URIS` or `hive-site.xml`),
+Catalog addresses: `--metastore-uri`, one or several separated by commas and tried in turn (else `HIVE_METASTORE_URIS` or `hive-site.xml`),
 `--glue-region` and `--glue-catalog-id` (else the session's AWS configuration).
 
 **Returns**, for `--detail summary`: `catalog`, `status` (`registered`, `not_registered`,
@@ -190,7 +211,8 @@ Catalog addresses: `--metastore-uri` (else `HIVE_METASTORE_URIS` or `hive-site.x
 **Reading it.** Only `not_registered` means the catalog does not have it. `unreachable`,
 `not_configured` and `client_missing` leave registration unknown. A null `partition_count`
 means there were more than `--max-partitions` (at most 32766 for the Hive metastore) or, as a
-warning then says, that the partitions could not be read. With `--path`, a warning says when the scan
+warning then says, that the partitions could not be read. `--detail partitions` leaves out a
+registration whose partitions could not be read and names it in a warning. With `--path`, a warning says when the scan
 stopped at `--max-tables`. Never register or sync from this lookup.
 
 ## sync_validate.py
@@ -210,14 +232,21 @@ check: `location`, `is_hudi`, `last_synced_commit`, `partition_keys`, `columns`,
 `column_types`, `partitions`.
 
 **Reading it.** `last_synced_commit` MISMATCH with "N completed commit(s) after the last
-sync" means the catalog lags by N commits: the writer did not sync after them. `partitions`
+sync" means that `last_commit_time_sync` is N commits old. Either the writer did not sync after
+them, or it syncs with `hoodie.datasource.meta_sync.condition.sync=true`, which leaves the value
+alone while no schema, property or partition changes, until it is older than half of the active
+timeline. Ask which one applies before calling the sync broken; with that setting and the other
+checks MATCH, nothing is wrong. A MATCH compares requested times: with several writers, a commit
+that was requested earlier but completed after the sync is not detected. `partitions`
 names partitions with files that are not registered and registered partitions without files.
-A timestamp registered as `bigint` is a MATCH: that is how the sync registers timestamps by
-default. Names are compared ignoring case, as the catalogs store them in lower case.
+A timestamp registered as `bigint`, also inside a struct, list or map, is a MATCH: that is how
+the sync registers timestamps unless it is told to keep them. Names are compared ignoring case, as the catalogs store them in lower case.
 `CATALOG_NOT_REACHABLE` means no catalog could be read, so nothing was checked;
 `TABLE_NOT_FOUND` means the catalogs that answered have no registration of the table; its
 message names any that did not answer. `partitions` is UNCHECKED, with the reason, when the
-catalog's partitions could not be read. Storage partitions are read from the latest file slices, which lists the table:
+catalog's partitions could not be read. On a table without a completed commit
+`last_synced_commit` has no `storage_value`, and the schema checks use the schema the table was
+created with, or are UNCHECKED when it records none. Storage partitions are read from the latest file slices, which lists the table:
 expect it to take longer on a table with many partitions. Hand the mismatches to
 `catalog-sync-debugger`; never sync or repair from this tool.
 
@@ -225,7 +254,8 @@ expect it to take longer on a table with many partitions. Hand the mismatches to
 
 **When.** For recent write activity, or for the commits that two copies of a table do not share.
 Port of hudi-cli `commits show`, `commits showarchived` and `commits compare`; the procedures are
-`show_commits` and `show_archived_commits`.
+`show_commits` and `show_archived_commits`, and `commits_compare` (`table`, `path`) in place of
+`--compare-path`.
 
 ```sh
 uv run "$HUDI/commits_show.py" --path "$path" [--limit N] [--start T] [--end T] [--action deltacommit]
@@ -238,13 +268,16 @@ uv run "$HUDI/commits_show.py" --path "$path" --compare-path "$other"
 `total_bytes_written`, `total_files_added`, `total_files_updated`, `total_partitions_written`,
 `total_records_written`, `total_inserts`, `total_update_records_written`, `total_deletes`,
 `total_errors`. `--compare-path` returns `instant`, `action`, `in_this_table`, `in_other_table`
-for the commits that only one of the two tables has.
+for the commits that only one of the two tables has. It always reads the active and archived
+timelines of both; `--archived-only` with it is `INVALID_ARGUMENT`.
 
 **Reading it.** A completed compaction is a `commit` and a completed clustering a
 `replacecommit`. Instant times are in the table's timeline timezone; `--start` and `--end` are
 both included. Null totals mean that the commit's metadata could not be read, with a warning; an
 empty metadata file counts as zero, also with a warning. On table version 6 `completion_time` is
 null with a gap. No row in a comparison means the two tables have the same commits.
+`commits_compare` answers less: only the commits after the latest one of the table that is
+behind, as one text column, so a commit missing in the middle is not shown.
 
 ## commit_showfiles.py
 

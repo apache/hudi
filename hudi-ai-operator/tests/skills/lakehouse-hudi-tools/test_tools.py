@@ -25,8 +25,10 @@ import importlib.util
 import io
 import json
 import os
+import socket
 import sys
 import tempfile
+import threading
 import time
 import types
 import unittest
@@ -103,26 +105,6 @@ class TableNotFoundTest(unittest.TestCase):
             out, _ = call("table_detect", "--path", tmp)
             row = dict(zip(out["columns"], out["rows"][0]))
             self.assertEqual((row["format"], row["supported"]), ("iceberg", None))
-
-
-class FakeTimeline:
-    def __init__(self, latest):
-        self.latest = latest
-
-    def get_latest_commit_timestamp(self):
-        return self.latest
-
-
-class InstantNotFoundTest(unittest.TestCase):
-
-    def test_a_table_without_commits_has_no_schema(self):
-        table = mock.Mock()
-        table.get_timeline.return_value = FakeTimeline(None)
-        table.hudi_options.return_value = {"hoodie.table.name": "t"}
-        fake = mock.Mock()
-        fake.HudiTable.return_value = table
-        with mock.patch.dict(sys.modules, {"hudi": fake}):
-            self.assertEqual(error_code("schema_show", "--path", "/t"), "INSTANT_NOT_FOUND")
 
 
 class WriterPropsTest(unittest.TestCase):
@@ -279,6 +261,8 @@ class WriterPropsSecretsTest(unittest.TestCase):
             '{"dbSecret": {"name": "db", "value": "SEKRET"}}',
             '{"db": {"pwd": {"key": "k", "value": "SEKRET"}}}',
             '{"api": {"key": "SEKRET", "value": "x"}}',
+            '[\n  {\n    "name": "DB_PASSWORD",\n    "value": "SEKRET"\n  }\n]\n',
+            "[\n  {\n    'Name': 'DB_PASSWORD',\n    'Value' : 'SEKRET'\n  }\n]\n",
             "hoodie.url=jdbc:postgresql://DOM\\\\u:SEKRET@h/x\n",
         ]
         for text in texts:
@@ -312,7 +296,29 @@ class WriterPropsSecretsTest(unittest.TestCase):
         start = time.monotonic()
         entries, _ = importlib.import_module("writer_props_read").parse_flink_with(text)
         self.assertLess(time.monotonic() - start, 3)
-        self.assertEqual((entries[0], entries[-1]), (("k0", "v", 2), ("k59999", "v", 60001)))
+        self.assertEqual((entries[0], entries[-1]), (("k0", "v", 2, 1), ("k59999", "v", 60001, 1)))
+        for text in ("'" * 200001, "/*" * 100000, "`" * 200001, "'a'=" * 50000, "--" * 100000,
+                     "WITH (" * 40000):
+            start = time.monotonic()
+            importlib.import_module("writer_props_read").parse_flink_with(text)
+            self.assertLess(time.monotonic() - start, 3, text[:6])
+
+    def test_each_flink_table_has_its_own_options(self):
+        out, rows = self.rows(
+            "CREATE TABLE a (`x--y` INT) WITH (\n 'path' = 's3://b/a', -- 'path' = 'old'\n"
+            " 'index.type' = 'BUCKET',\n -- 'index.type' = 'FLINK_STATE'\n"
+            " /* 'only.comment' = '1',\n */ 'note' = 'a -- b /* c', 'note' = 'it''s'\n);\n"
+            "CREATE TABLE b (id INT) with ('path' = 's3://b/b', 'index.type' = 'SIMPLE');\n"
+            "INSERT INTO b SELECT * FROM a /*+ OPTIONS('path'='s3://b/c') */;\n")
+        self.assertEqual([(r["key"], r["value"], r["line"], r["effective"]) for r in rows], [
+            ("path", "s3://b/a", 2, True), ("index.type", "BUCKET", 3, True),
+            ("note", "a -- b /* c", 6, False), ("note", "it's", 6, True),
+            ("path", "s3://b/b", 8, True), ("index.type", "SIMPLE", 8, True),
+            ("path", "s3://b/c", 9, True)])
+        self.assertEqual(out["warnings"], [
+            "The input has the options of 3 clauses, whose first options are on lines 2, 8, 9. "
+            "Each clause has its own effective rows.",
+            "note is set 2 times (line 6, line 6); the last one is effective."])
 
     def test_ordinary_values_are_shown_as_given(self):
         values = {
@@ -343,13 +349,60 @@ class EnvironmentCheckTest(unittest.TestCase):
             self.assertEqual(rows["spark_connect"][1], "unreachable")
             self.assertEqual(rows["hive_metastore"][1], "unreachable")
             self.assertNotIn("table_storage", rows)
+            again, _ = call("environment_check")
+            self.assertNotIn("warnings", again)
+
+    def test_only_a_result_without_failures_is_cached(self):
+        env = importlib.import_module("environment_check")
+        good = [["python", "available", "3", ""], ["glue", "not_configured", None, ""]]
+        with tempfile.TemporaryDirectory() as cache, \
+                mock.patch.dict(os.environ, {"XDG_CACHE_HOME": cache}), \
+                mock.patch.object(env, "probe", return_value=good) as probe:
+            path = Path(cache, "hudi-lakehouse-skills", "environment.json")
+            call("environment_check")
+            self.assertEqual(oct(path.stat().st_mode & 0o777), "0o600")
             cached, _ = call("environment_check")
             self.assertIn("From the cache", cached["warnings"][0])
-            self.assertEqual(cached["rows"], out["rows"])
-            fresh, _ = call("environment_check", "--refresh")
-            self.assertNotIn("warnings", fresh)
-            self.assertEqual(oct(os.stat(Path(cache, "hudi-lakehouse-skills",
-                                              "environment.json")).st_mode & 0o777), "0o600")
+            self.assertEqual((cached["rows"], probe.call_count), (good, 1))
+            for status in ("unreachable", "error"):
+                with self.subTest(status=status):
+                    env.save_cache(path, env.cache_key(env.parser().parse_args([])), good)
+                    probe.return_value = good + [["hive_metastore", status, None, ""]]
+                    failed, _ = call("environment_check", "--refresh")
+                    self.assertNotIn("warnings", failed)
+                    self.assertFalse(path.exists(), "the earlier success no longer holds")
+                    probe.return_value = good
+                    recovered, _ = call("environment_check")
+                    self.assertEqual(recovered["rows"], good)
+                    self.assertNotIn("warnings", recovered)
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads every file")
+    def test_configuration_files_that_cannot_be_read_are_error_rows(self):
+        with tempfile.TemporaryDirectory() as conf, mock.patch.dict(os.environ, {
+                "HIVE_CONF_DIR": conf, "SPARK_CONF_DIR": conf, "SPARK_HOME": "", "MASTER": "",
+                "HIVE_METASTORE_URIS": ""}):
+            for name in ("hive-site.xml", "spark-defaults.conf"):
+                Path(conf, name).write_text("spark.master yarn\n")
+                Path(conf, name).chmod(0)
+            out, code = call("environment_check", "--no-cache")
+            self.assertEqual(code, 0, out)
+            rows = {r[0]: (r[1], r[3]) for r in out["rows"]}
+            self.assertEqual(rows["hive_metastore"], (
+                "error", "cannot read %s/hive-site.xml: Permission denied" % conf))
+            for component in ("spark_master", "hudi_spark_extension"):
+                self.assertEqual(rows[component], (
+                    "error", "cannot read %s/spark-defaults.conf: Permission denied" % conf))
+            os.environ["MASTER"] = "yarn"
+            out, _ = call("environment_check", "--no-cache")
+            self.assertIn(["spark_master", "available", None, "yarn"], out["rows"])
+
+    def test_the_other_metastore_addresses_are_probed(self):
+        with contextlib.closing(socket.create_server(("127.0.0.1", 0))) as listener:
+            port = listener.getsockname()[1]
+            out, _ = call("environment_check", "--no-cache", "--metastore-uri",
+                          "thrift://127.0.0.1:1,thrift://127.0.0.1:%d" % port)
+        self.assertIn(["hive_metastore", "available", None,
+                       "127.0.0.1:%d from --metastore-uri" % port], out["rows"])
 
 
 class FakeCatalog:
@@ -396,6 +449,11 @@ class EnvironmentCheckSafetyTest(unittest.TestCase):
                 out, code = call("environment_check")
                 self.assertEqual(code, 0, out)
                 self.assertNotIn("SEKRET", json.dumps(out))
+            with mock.patch.object(env, "tcp_reachable", return_value=True), \
+                    mock.patch.object(env, "java_rows", return_value=[]), \
+                    mock.patch.object(env, "spark_rows", return_value=[]):
+                call("environment_check")
+            self.assertIn("127.0.0.1:1", (folder / "environment.json").read_text())
             self.assertNotIn("SEKRET", (folder / "environment.json").read_text())
         self.assertIsNone(env.load_cache(Path("/nonexistent"), "k", 10))
         with tempfile.TemporaryDirectory() as folder:
@@ -437,7 +495,7 @@ def registration(name, location, columns, keys=(), synced="002", input_format=No
 class FakeStorage:
     def __init__(self, path):
         import pyarrow as pa
-        self.partition_fields = ["region"]
+        self.partition_fields, self.has_schema = ["region"], True
         self.commits = ["001", "002", "003"]
         self.latest = "003"
         self.table = mock.Mock()
@@ -570,6 +628,33 @@ class CatalogToolsTest(unittest.TestCase):
         self.assertEqual([(r[1], r[3], r[11]) for r in out["rows"]], [("registered", "t", None)])
         self.assertIn("listing partitions", out["warnings"][0])
 
+    def test_a_failed_partition_read_keeps_the_other_registrations(self):
+        self.catalog._tables["db.t_ro"] = registration("t_ro", "s3://b/t", [("id", "int")],
+                                                       [("region", "string")])
+        read = self.catalog.partitions
+
+        def partitions(database, name, limit):
+            if name == "t":
+                raise cc.unreachable("the fake metastore", OSError("password=S3 timed out"))
+            return read(database, name, limit)
+        self.catalog._partitions["db.t_ro"] = [(["eu"], "s3://b/t/region=eu")]
+        self.catalog.partitions = partitions
+        out, _ = call("catalog_lookup", "--table", "db.t", "--catalog", "hms", "--detail",
+                      "partitions")
+        self.assertEqual(out["rows"], [["hms", "db", "t_ro", ["eu"], "s3://b/t/region=eu"]])
+        self.assertEqual(out["warnings"], [
+            "Could not read the fake metastore: OSError: password=*** timed out; the partitions "
+            "of db.t are not listed."])
+
+    def test_a_synced_commit_that_matches_says_what_was_compared(self):
+        import sync_validate
+        self.catalog._tables["db.t"].parameters["last_commit_time_sync"] = "003"
+        with mock.patch.object(sync_validate, "Storage", FakeStorage):
+            out, _ = call("sync_validate", "--path", "s3://b/t", "--table", "db.t",
+                          "--catalog", "hms")
+        row = next(r for r in out["rows"] if r[3] == "last_synced_commit")
+        self.assertEqual((row[4], row[7]), ("MATCH", sync_validate.LATE_COMMIT))
+
     def test_a_catalog_that_refuses_the_lookup_has_not_answered(self):
         import sync_validate
         denied = FakeCatalog({})
@@ -602,6 +687,138 @@ class CatalogToolsTest(unittest.TestCase):
                 self.catalog._tables["db.t"].location = location
                 self.assertEqual(error_code("table_detect", "--catalog", "hms", "--table",
                                             "db.t"), "TABLE_NOT_READABLE")
+
+
+def write_empty_table(path, version=8, create_schema=None):
+    """A Hudi table right after CREATE TABLE: its properties and no commit."""
+    folder = Path(path, ".hoodie")
+    (folder / "timeline").mkdir(parents=True)
+    props = {"hoodie.table.name": "t", "hoodie.table.type": "COPY_ON_WRITE",
+             "hoodie.table.version": version, "hoodie.table.recordkey.fields": "id",
+             "hoodie.timeline.layout.version": 1 if version == 6 else 2}
+    if create_schema:
+        props["hoodie.table.create.schema"] = json.dumps(create_schema).replace(":", "\\:")
+    (folder / "hoodie.properties").write_text("".join("%s=%s\n" % kv for kv in props.items()))
+
+
+@unittest.skipUnless(has_hudi(), "needs hudi-rs (pip install hudi==0.7.0)")
+class TableWithoutCommitsTest(unittest.TestCase):
+
+    SCHEMA = {"type": "record", "name": "r", "fields": [
+        {"name": "id", "type": ["null", "int"], "default": None},
+        {"name": "at", "type": {"type": "int", "logicalType": "time-millis"}}]}
+
+    def sync_validate(self, path, columns, synced):
+        catalog = FakeCatalog({"db.t": registration("t", path, columns, synced=synced)})
+        with mock.patch.object(cc, "configured", return_value=[("hms", catalog, "configured")]):
+            out, code = call("sync_validate", "--path", path, "--table", "db.t")
+        self.assertEqual(code, 0, out)
+        return {r[3]: (r[4], r[6], r[7]) for r in out["rows"]}
+
+    def test_sync_validate_checks_the_schema_it_was_created_with(self):
+        meta = [("_hoodie_" + name, "string") for name in (
+            "commit_time", "commit_seqno", "record_key", "partition_path", "file_name")]
+        for version in (6, 8):
+            with self.subTest(version=version), tempfile.TemporaryDirectory() as tmp:
+                write_empty_table(tmp, version, self.SCHEMA)
+                got = self.sync_validate(tmp, meta + [("id", "int"), ("at", "int")], None)
+                self.assertEqual(got["last_synced_commit"], (
+                    "UNCHECKED", None, "the table has no completed commit to sync"))
+                for name in ("location", "partition_keys", "columns", "column_types",
+                             "partitions"):
+                    self.assertEqual(got[name][0], "MATCH", got)
+                got = self.sync_validate(tmp, meta + [("id", "int"), ("at", "int")], "001")
+                self.assertEqual(got["last_synced_commit"], ("MISMATCH", None, ""))
+
+    def test_schema_show_gives_the_schema_it_was_created_with(self):
+        for version in (6, 8):
+            with self.subTest(version=version), tempfile.TemporaryDirectory() as tmp:
+                write_empty_table(tmp, version, self.SCHEMA)
+                out, code = call("schema_show", "--path", tmp)
+                self.assertEqual(code, 0, out)
+                self.assertEqual([(r[0], r[1], r[6]) for r in out["rows"]],
+                                 [("id", "int32", None), ("at", "time32[ms]", None)])
+                self.assertIn("no completed commit", out["warnings"][0])
+                out, _ = call("schema_show", "--path", tmp, "--avro")
+                self.assertIsNone(out["rows"][0][0])
+                self.assertEqual(json.loads(out["rows"][0][1]), self.SCHEMA)
+                self.assertIn("no completed commit", out["warnings"][0])
+
+    def test_schema_show_without_any_schema(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            write_empty_table(tmp)
+            for argv in ((), ("--avro",)):
+                self.assertEqual(error_code("schema_show", "--path", tmp, *argv),
+                                 "INSTANT_NOT_FOUND")
+
+    def test_sync_validate_without_any_schema(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            write_empty_table(tmp)
+            got = self.sync_validate(tmp, [("id", "int")], None)
+            for name in ("partition_keys", "columns", "column_types"):
+                self.assertEqual(got[name], (
+                    "UNCHECKED", None, "the table has no completed commit and records no schema"))
+
+
+@unittest.skipUnless(has_hudi(), "needs hudi-rs (pip install hudi==0.7.0)")
+class TableDescTest(unittest.TestCase):
+
+    def fields(self, properties):
+        with tempfile.TemporaryDirectory() as tmp:
+            write_empty_table(tmp, 9)
+            with open(Path(tmp, ".hoodie", "hoodie.properties"), "a") as handle:
+                handle.writelines("%s=%s\n" % kv for kv in properties.items())
+            out, code = call("table_desc", "--path", tmp)
+        self.assertEqual(code, 0, out)
+        return out["rows"]
+
+    def test_merge_behavior_and_meta_fields_have_their_own_rows(self):
+        payload = "org.apache.hudi.common.model.debezium.PostgresDebeziumAvroPayload"
+        prefix = "hoodie.record.merge.property.hoodie.payload.delete."
+        rows = self.fields({
+            "hoodie.record.merge.mode": "EVENT_TIME_ORDERING",
+            "hoodie.table.legacy.payload.class": payload,
+            "hoodie.table.partial.update.mode": "FILL_UNAVAILABLE",
+            prefix + "marker": "d", prefix + "field": "_change_operation_type",
+            "hoodie.meta.fields.mode": "COMMIT_TIME_ONLY", "hoodie.populate.meta.fields": "false"})
+        values = {r[0]: r[1] for r in rows if r[0] != "merge_property"}
+        self.assertEqual((values["payload_class"], values["legacy_payload_class"],
+                          values["partial_update_mode"], values["meta_fields_mode"],
+                          values["populate_meta_fields"]),
+                         (None, payload, "FILL_UNAVAILABLE", "COMMIT_TIME_ONLY", "false"))
+        self.assertEqual([r for r in rows if r[0] == "merge_property"], [
+            ["merge_property", "_change_operation_type", prefix + "field"],
+            ["merge_property", "d", prefix + "marker"]])
+
+    def test_partition_fields_are_column_names(self):
+        for stored, expected in (("segment:simple,ts:timestamp", ["segment", "ts"]),
+                                 ("region", ["region"]), ("", []), (None, None)):
+            with self.subTest(stored=stored):
+                rows = self.fields({} if stored is None else
+                                   {"hoodie.table.partition.fields": stored})
+                self.assertEqual(next(r[1] for r in rows if r[0] == "partition_fields"), expected)
+
+
+class SyncTypesTest(unittest.TestCase):
+
+    def test_types_as_the_sync_registers_them(self):
+        import pyarrow as pa
+        from sync_validate import types_agree
+        nested = pa.list_(pa.struct([("At", pa.timestamp("us")), ("n", pa.int32())]))
+        for registered, arrow, agree in (
+                ("array<struct<at:bigint,n:int>>", nested, True),
+                ("array<struct<at:timestamp,n:int>>", nested, True),
+                ("array<struct<at:timestamp,n:bigint>>", nested, False),
+                ("array<struct<at:string,n:int>>", nested, False),
+                ("map<string,bigint>", pa.map_(pa.string(), pa.timestamp("ms")), True),
+                ("timestamp", pa.timestamp("us", "UTC"), True),
+                ("bigint", pa.timestamp("us"), True),
+                ("timestamp", pa.int64(), False),
+                ("int", pa.time32("ms"), True), ("bigint", pa.time64("us"), True),
+                ("bigint", pa.time32("ms"), False), ("binary", pa.binary(16), True),
+                ("DECIMAL(10 , 2)", pa.decimal128(10, 2), True)):
+            with self.subTest(registered=registered, arrow=str(arrow)):
+                self.assertEqual(types_agree(registered, arrow), agree)
 
 
 class CatalogFactsTest(unittest.TestCase):
@@ -659,6 +876,46 @@ class IcebergCheckTest(unittest.TestCase):
                 filesystem.from_uri.assert_called_once_with("s3://b/t")
 
 
+@contextlib.contextmanager
+def fake_metastore(delays=None):
+    """The port of a Thrift metastore whose tables have one partition, named after the table.
+    ``delays`` holds the seconds it waits before it answers for a table."""
+    from thrift.protocol import TBinaryProtocol
+    from thrift.transport import TSocket, TTransport
+    from thrift_files.libraries.thrift_hive_metastore_client import ThriftHiveMetastore, ttypes
+
+    class Handler:
+        def get_all_databases(self):
+            return ["db"]
+
+        def get_partitions(self, db_name, tbl_name, max_parts):
+            time.sleep((delays or {}).get(tbl_name, 0))
+            return [ttypes.Partition(values=[tbl_name])]
+
+    processor, listener = ThriftHiveMetastore.Processor(Handler()), socket.socket()
+
+    def answer(connection):
+        client = TSocket.TSocket()
+        client.setHandle(connection)
+        protocol = TBinaryProtocol.TBinaryProtocol(TTransport.TBufferedTransport(client))
+        with contextlib.suppress(OSError, EOFError, TTransport.TTransportException):
+            while True:
+                processor.process(protocol, protocol)
+
+    def serve():
+        with contextlib.suppress(OSError):      # the listener was closed
+            while True:
+                threading.Thread(target=answer, args=listener.accept()[:1], daemon=True).start()
+
+    listener.bind(("127.0.0.1", 0))
+    listener.listen()
+    threading.Thread(target=serve, daemon=True).start()
+    try:
+        yield listener.getsockname()[1]
+    finally:
+        listener.close()
+
+
 class CatalogClientTest(unittest.TestCase):
 
     def test_same_location(self):
@@ -681,7 +938,6 @@ class CatalogClientTest(unittest.TestCase):
     @unittest.skipUnless(importlib.util.find_spec("hive_metastore_client"),
                          "needs hive-metastore-client")
     def test_a_stalled_metastore_times_out(self):
-        import socket
         listener = socket.socket()
         listener.bind(("127.0.0.1", 0))
         listener.listen()
@@ -693,6 +949,44 @@ class CatalogClientTest(unittest.TestCase):
             hms.ping()
         self.assertEqual(raised.exception.code, "CATALOG_NOT_REACHABLE")
         self.assertLess(time.monotonic() - started, 10)
+
+    @unittest.skipUnless(importlib.util.find_spec("hive_metastore_client"),
+                         "needs hive-metastore-client")
+    def test_a_late_reply_is_not_read_as_the_next_answer(self):
+        with fake_metastore(delays={"t": 2}) as port, mock.patch.object(cc, "TIMEOUT_SECONDS", 1):
+            hms = cc.Hms("thrift://127.0.0.1:%d" % port)
+            self.addCleanup(hms.close)
+            with self.assertRaises(cc.lt.ToolError):
+                hms.partitions("db", "t", 5)
+            time.sleep(1.5)                     # the reply for t has arrived by now
+            self.assertEqual(hms.partitions("db", "t_ro", 5), ([(["t_ro"], None)], False))
+
+    @unittest.skipUnless(importlib.util.find_spec("hive_metastore_client"),
+                         "needs hive-metastore-client")
+    def test_the_other_metastore_addresses_are_tried(self):
+        with fake_metastore() as port:
+            hms = cc.Hms("thrift://127.0.0.1:1, thrift://127.0.0.1:%d," % port)
+            self.addCleanup(hms.close)
+            self.assertEqual(hms.where, "127.0.0.1:1, 127.0.0.1:%d" % port)
+            hms.ping()
+            self.assertEqual(hms.where, "127.0.0.1:%d" % port)
+            hms.close()
+            self.assertEqual(hms.addresses[0], ("127.0.0.1", port))
+        with self.assertRaises(cc.lt.ToolError) as raised:
+            cc.Hms("thrift://127.0.0.1:1,thrift://127.0.0.1:2").ping()
+        self.assertIn("127.0.0.1:1, 127.0.0.1:2", raised.exception.message)
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads every file")
+    def test_an_unreadable_hive_site_is_the_reason_it_is_not_configured(self):
+        with tempfile.TemporaryDirectory() as conf, mock.patch.dict(os.environ, {
+                "HIVE_CONF_DIR": conf, "HIVE_METASTORE_URIS": "", "SPARK_HOME": ""}):
+            site = Path(conf, "hive-site.xml")
+            site.write_text("<name>hive.metastore.uris</name><value>thrift://h:1</value>")
+            self.assertEqual(cc.hive_site_uri(), ("thrift://h:1", str(site), None))
+            site.chmod(0)
+            out, code = call("catalog_lookup", "--table", "db.t", "--catalog", "hms")
+        self.assertEqual((code, out["rows"][0][1]), (0, "not_configured"))
+        self.assertEqual(out["rows"][0][-1], "cannot read %s: Permission denied" % site)
 
     def test_metastore_partition_limit_fits_its_integer(self):
         hms = cc.Hms("thrift://h:1")
@@ -745,7 +1039,8 @@ class CatalogClientTest(unittest.TestCase):
     def test_metastore_uri_is_checked(self):
         with self.assertRaises(cc.lt.ToolError):
             cc.Hms("http://host:9083")
-        for uri in ("thrift://h:99999", "thrift://h:port", "thrift://[h:1"):
+        for uri in ("thrift://h:99999", "thrift://h:port", "thrift://[h:1", ",",
+                    "thrift://h:1,http://h:2"):
             with self.subTest(uri=uri), self.assertRaises(cc.lt.ToolError) as raised:
                 cc.Hms(uri)
             self.assertEqual(raised.exception.code, "INVALID_ARGUMENT")

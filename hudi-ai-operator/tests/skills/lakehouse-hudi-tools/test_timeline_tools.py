@@ -27,6 +27,7 @@ import importlib
 import io
 import json
 import os
+import re
 import sys
 import tempfile
 import time
@@ -333,7 +334,36 @@ class CommitsShowTest(ToolCase):
         self.assertEqual(out["rows"], [[T6, "commit", False, True], [T2, "commit", True, False]])
         same = self.ok("commits_show", "--path", "/t/cow", "--compare-path", "/t/cow")
         self.assertEqual(same["rows"], [])
-        self.assertTrue(same["warnings"])
+        self.assertEqual(same["warnings"], ["The two tables have the same 5 commits."])
+
+    def test_compare_reads_the_archive_of_both_tables(self):
+        # one table archived the commits that its copy, which stopped earlier, still has active
+        copied = sample_table(8)
+        completed = [i for i in copied.archived if not i.state and i.requested_time != T1]
+        copied.active = completed + [i for i in copied.active if i.requested_time in (T1, T2)]
+        copied.archived = []
+        self.tables["/t/copied"] = copied
+        for path, other, here in (("/t/cow", "/t/copied", True), ("/t/copied", "/t/cow", False)):
+            for flags in ([], ["--include-archived"]):
+                with self.subTest(path, flags=flags):
+                    out = self.ok("commits_show", "--path", path, "--compare-path", other, *flags)
+                    self.assertEqual(out["rows"], [[T3, "replacecommit", here, not here]])
+        out = self.ok("commits_show", "--path", "/t/cow", "--compare-path", "/t/copied", "--end",
+                      A2)
+        self.assertEqual(out["warnings"], ["The two tables have the same 2 commits."])
+        error = self.error("commits_show", "INVALID_ARGUMENT", "--path", "/t/cow",
+                           "--compare-path", "/t/copied", "--archived-only")
+        self.assertIn("--archived-only", error["message"])
+
+    def test_every_instant_time_that_a_timeline_lists_is_an_argument(self):
+        for suffix in ("", "010", "010001"):
+            instant = T2 + suffix
+            self.tables["/t/mdt"] = FakeSpec(version=6, active=[
+                FakeInstant(instant, "deltacommit")])
+            with self.subTest(len(instant)):
+                out = self.ok("commits_show", "--path", "/t/mdt", "--start", instant, "--end",
+                              instant)
+                self.assertEqual([r[0] for r in out["rows"]], [instant])
 
     def test_argument_errors(self):
         self.error("commits_show", "INVALID_ARGUMENT", "--path", "/t/cow", "--start", T3,
@@ -613,6 +643,14 @@ class HeaderTest(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual(headers.header_problems(text), [])
                 self.assertEqual(headers.parse_header(text)["cls"], "metadata")
+
+    def test_every_tool_pins_the_same_hudi_rs(self):
+        pins = {script.name: re.findall(r'"(hudi\b[^"]*)"', line)
+                for script in SCRIPTS.glob("*.py")
+                for line in script.read_text(encoding="utf-8").splitlines()
+                if line.startswith("# dependencies = ") and '"hudi' in line}
+        self.assertLessEqual({name + ".py" for name in self.NAMES}, set(pins))
+        self.assertEqual({pin for found in pins.values() for pin in found}, {"hudi==0.7.0"})
 
     def test_every_tool_and_column_is_described(self):
         text = (SCRIPTS.parent / "references" / "tools.md").read_text(encoding="utf-8")
