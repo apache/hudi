@@ -368,6 +368,7 @@ passed, so on a merge-on-read table the default shows compactions and clustering
 an update is counted by its delta commit and again by the compaction that merges it, so `Total`
 leaves out the updates of compactions and log compactions and keeps their records and bytes: it
 is then not the sum of the `total_upserted` column. A warning says when delta commits that a
-listed compaction merged may be missing, as with `--start` or `--limit`. `--limit`
+listed compaction merged may be missing, as with `--start` or `--limit`, or without
+`--include-archived`. `--limit`
 counts commits: the `Total` row is extra and covers only the commits listed. One commit that
 cannot be read fails the call with `TABLE_NOT_READABLE`; narrow it with `--start` and `--end`.

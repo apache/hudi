@@ -94,7 +94,8 @@ def row(instant, action, upserted, written, written_bytes):
 
 def unlisted_updates_warning(entries, merging, narrowed):
     """A warning when a listed compaction may have merged delta commits that are not listed: the
-    Total then has its records without those updates. ``narrowed``: older commits were left out."""
+    Total then has its records without those updates. ``narrowed``: older commits were left out, or
+    can be on the archived timeline, which can end between the delta commits of one compaction."""
     writes = [e.instant for e in entries if e.action == "deltacommit" and e not in merging]
     if not merging or (not narrowed and writes
                        and min(writes) < min(e.instant for e in merging)):
@@ -130,7 +131,8 @@ def execute(args):
         sums = [a + b for a, b in zip(sums, values)]
     warnings = empty
     unlisted = unlisted_updates_warning(entries, merging,
-                                        args.start is not None or total > len(entries))
+                                        args.start is not None or total > len(entries) or
+                                        not args.include_archived)
     if unlisted:
         warnings.append(unlisted)
     if not entries:

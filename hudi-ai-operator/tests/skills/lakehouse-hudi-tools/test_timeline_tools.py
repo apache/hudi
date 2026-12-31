@@ -664,10 +664,15 @@ class WriteAmplificationTest(ToolCase):
                                      (T3, "commit", "COMPACT", 10000, 100),
                                      (T4, "replacecommit", "CLUSTER", 50, 0))
         path = ("--path", "/t/mor")
+        archived = self.ok("write_amplification", *path, "--include-deltacommits",
+                           "--include-archived")
+        self.assertNotIn("warnings", archived)
         out = self.ok("write_amplification", *path, "--include-deltacommits")
+        self.assertEqual(archived["rows"], out["rows"])
         self.assertEqual([r[2] for r in out["rows"]], [0, 100, 100, 100, 100])
         self.assertEqual(out["rows"][-1], ["Total", None, 100, 10250, 10250, 102.5, 103])
-        self.assertNotIn("warnings", out)
+        # some delta commits of the first compaction can be archived, and the others not
+        self.assertIn("may have merged delta commits that are not listed", out["warnings"][0])
         # without the flag the compaction is the only one to count them
         out = self.ok("write_amplification", *path)
         self.assertEqual(out["rows"][-1][2:4], [100, 10050])
