@@ -47,6 +47,19 @@ def render(overrides=None, *, local=True, success=True, extra_args=()):
 
 
 class ConnectChartTest(unittest.TestCase):
+    def test_notebook_uses_release_service_and_keeps_workspace(self):
+        self.assertNotIn("StatefulSet", render())
+        docs = render({"fullnameOverride": "demo", "service": {"port": 15100},
+                       "notebook": {"enabled": True}})
+        notebook = docs["StatefulSet"]["spec"]
+        template = notebook["template"]
+        spark_selector = docs["Deployment"]["spec"]["selector"]["matchLabels"]
+        self.assertFalse(spark_selector.items() <= template["metadata"]["labels"].items())
+        container = template["spec"]["containers"][0]
+        self.assertIn({"name": "SPARK_REMOTE", "value": "sc://demo:15100"}, container["env"])
+        claim = notebook["volumeClaimTemplates"][0]["metadata"]["name"]
+        self.assertIn({"name": claim, "mountPath": "/home/jovyan/work"}, container["volumeMounts"])
+
     def test_local_mode_and_persistent_catalog(self):
         docs = render()
         config = docs["ConfigMap"]["data"]["spark-defaults.conf"]
