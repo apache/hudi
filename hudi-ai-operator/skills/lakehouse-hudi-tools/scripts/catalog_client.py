@@ -25,6 +25,7 @@ a table. A missing client library is ``CAPABILITY_NOT_AVAILABLE``; a catalog tha
 cannot be reached is ``CATALOG_NOT_REACHABLE``; a table the catalog does not have is ``None``.
 """
 
+import contextlib
 import os
 import re
 from pathlib import Path
@@ -91,6 +92,10 @@ def split_name(value):
     return parts[0], parts[1]
 
 
+# How the reason starts when a catalog may be configured in a file that cannot be read.
+CANNOT_READ = "cannot read"
+
+
 def hive_site_uri():
     """``(uri, file, problem)``: hive.metastore.uris and the hive-site.xml that holds it, or
     Nones, with the reason when a hive-site.xml could not be read."""
@@ -103,7 +108,7 @@ def hive_site_uri():
             try:
                 text = Path(site).read_text(encoding="utf-8", errors="replace")
             except OSError as exc:
-                problem = problem or "cannot read %s: %s" % (site, exc.strerror)
+                problem = problem or "%s %s: %s" % (CANNOT_READ, site, exc.strerror)
                 continue
             match = re.search(r"<name>\s*hive\.metastore\.uris\s*</name>\s*<value>\s*([^<]+?)\s*"
                               r"</value>", text)
@@ -161,6 +166,13 @@ def set_timeout(client, seconds):
     raise RuntimeError("the metastore client has no socket to time out")
 
 
+def close_quietly(client):
+    """Close a metastore client, if any; that its connection is dead is not a finding."""
+    if client is not None:
+        with contextlib.suppress(Exception):
+            client.close()
+
+
 class Hms:
     name = "hms"
 
@@ -190,12 +202,16 @@ class Hms:
                                    "pip install 'hive-metastore-client==1.0.9'") from None
             failure = None
             for address in list(self.addresses):
+                client = None
                 try:
                     client = HiveMetastoreClient(*address)
                     set_timeout(client, TIMEOUT_SECONDS)
                     client.open()
+                    if len(self.addresses) > 1:
+                        client.get_all_databases()  # an address can take a call and not answer
                 except Exception as exc:  # noqa: BLE001
                     failure = failure or exc
+                    close_quietly(client)
                     continue
                 self.addresses.remove(address)
                 self.addresses.insert(0, address)
@@ -206,12 +222,8 @@ class Hms:
         return self._client
 
     def close(self):
-        if self._client is not None:
-            try:
-                self._client.close()
-            except Exception:  # noqa: BLE001, S110 - closing a dead connection is not a finding
-                pass
-            self._client = None
+        close_quietly(self._client)
+        self._client = None
 
     def _call(self, what, fn, *args):
         """Call the metastore. After a failure the connection is dropped: the late reply of a
