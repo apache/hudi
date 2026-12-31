@@ -32,6 +32,7 @@ import java.io.IOException;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.stream.Collectors;
 
 /**
@@ -138,7 +139,7 @@ public class CustomAvroKeyGenerator extends BaseKeyGenerator {
   public static Pair<String, Option<PartitionKeyType>> getPartitionFieldAndKeyType(String field) {
     String[] fieldWithType = field.split(BaseKeyGenerator.CUSTOM_KEY_GENERATOR_SPLIT_REGEX);
     if (fieldWithType.length == 2) {
-      return Pair.of(fieldWithType[0], Option.of(PartitionKeyType.valueOf(fieldWithType[1].toUpperCase())));
+      return Pair.of(fieldWithType[0], Option.of(PartitionKeyType.valueOf(fieldWithType[1].toUpperCase(Locale.ROOT))));
     } else {
       return Pair.of(fieldWithType[0], Option.empty());
     }
