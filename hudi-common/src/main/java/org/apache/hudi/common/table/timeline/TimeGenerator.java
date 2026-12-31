@@ -49,4 +49,12 @@ public interface TimeGenerator {
    * @param func   A consumer that takes a monotonically increasing timestamp.
    */
   void consumeTime(boolean skipLocking, Consumer<Long> func);
+
+  /**
+   * Returns the base path of the table that the timestamps are generated for, or an empty string if the generator does
+   * not belong to a table.
+   */
+  default String getBasePath() {
+    return "";
+  }
 }

@@ -33,9 +33,6 @@ import java.util.TimeZone
 
 /**
  * Test suite for SparkSqlWriter class for all cases of using of {@link HoodieTimelineTimeZone.UTC}.
- * Using of {@link HoodieTimelineTimeZone.LOCAL} here could lead to infinite loops, because it could save
- * value of static {@link HoodieInstantTimeGenerator.lastInstantTime} in the heap,
- * which will be greater than instant time for {@link HoodieTimelineTimeZone.UTC}.
  */
 class TestHoodieSparkSqlWriterUtc extends HoodieSparkWriterTestBase {
   /*

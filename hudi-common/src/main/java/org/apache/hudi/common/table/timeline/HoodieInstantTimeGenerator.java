@@ -19,8 +19,14 @@
 package org.apache.hudi.common.table.timeline;
 
 import org.apache.hudi.common.model.HoodieTimelineTimeZone;
+import org.apache.hudi.common.util.Option;
+import org.apache.hudi.common.util.StringUtils;
 import org.apache.hudi.common.util.VisibleForTesting;
 import org.apache.hudi.exception.HoodieException;
+import org.apache.hudi.metadata.HoodieTableMetadata;
+import org.apache.hudi.storage.StoragePath;
+
+import lombok.extern.slf4j.Slf4j;
 
 import java.text.ParseException;
 import java.time.Instant;
@@ -32,6 +38,8 @@ import java.time.format.DateTimeParseException;
 import java.time.temporal.ChronoField;
 import java.time.temporal.TemporalAccessor;
 import java.util.Date;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.apache.hudi.common.table.timeline.InstantComparison.LESSER_THAN_OR_EQUALS;
@@ -40,6 +48,7 @@ import static org.apache.hudi.common.table.timeline.InstantComparison.compareTim
 /**
  * Utility class to generate and parse timestamps used in Instants.
  */
+@Slf4j
 public class HoodieInstantTimeGenerator {
   // Format of the timestamp used for an Instant
   public static final String SECS_INSTANT_TIMESTAMP_FORMAT = "yyyyMMddHHmmss";
@@ -54,8 +63,13 @@ public class HoodieInstantTimeGenerator {
   private static final String MILLIS_GRANULARITY_DATE_FORMAT = "yyyy-MM-dd HH:mm:ss.SSS";
   private static final DateTimeFormatter MILLIS_GRANULARITY_DATE_FORMATTER = DateTimeFormatter.ofPattern(MILLIS_GRANULARITY_DATE_FORMAT);
 
-  // The last Instant timestamp generated
-  private static final AtomicReference<String> LAST_INSTANT_TIME = new AtomicReference<>(String.valueOf(Integer.MIN_VALUE));
+  // The last Instant timestamp generated for each table. Tables can use different timeline timezones, so the timestamps
+  // of one table say nothing about the timestamps of another one.
+  private static final Map<String, AtomicReference<String>> LAST_INSTANT_TIMES = new ConcurrentHashMap<>();
+  // The timeline timezone of each table whose meta client was loaded, see setTableTimeZone.
+  private static final Map<String, TableTimeZone> TABLE_TIME_ZONES = new ConcurrentHashMap<>();
+  // The clocks of writers are much closer than this, and real timezones are UTC or at least 15 minutes away from it.
+  private static final long MAX_CLOCK_SKEW_MS = 60_000L;
 
   // The default number of milliseconds that we add if they are not present
   // We prefer the max timestamp as it mimics the current behavior with second granularity
@@ -66,18 +80,21 @@ public class HoodieInstantTimeGenerator {
 
   /**
    * Returns next instant time in the correct format.
-   * Ensures each instant time is at least 1 millisecond apart since we create instant times at millisecond granularity.
+   * Ensures each instant time of a table is at least 1 millisecond apart since we create instant times at millisecond granularity.
    *
    * @param shouldLock    Whether the lock should be enabled to get the instant time.
    * @param timeGenerator TimeGenerator used to generate the instant time.
    * @param milliseconds  Milliseconds to add to current time while generating the new instant time
    */
   public static String createNewInstantTime(boolean shouldLock, TimeGenerator timeGenerator, long milliseconds) {
-    return LAST_INSTANT_TIME.updateAndGet((oldVal) -> {
+    String tablePath = getTablePath(timeGenerator.getBasePath());
+    TableTimeZone tableTimeZone = TABLE_TIME_ZONES.get(tablePath);
+    HoodieTimelineTimeZone timeZone = tableTimeZone == null ? commitTimeZone : tableTimeZone.used;
+    return getLastInstantTimeReference(tablePath).updateAndGet((oldVal) -> {
       String newCommitTime;
       do {
         Date d = new Date(timeGenerator.generateTime(!shouldLock) + milliseconds);
-        newCommitTime = formatDateBasedOnTimeZone(d);
+        newCommitTime = formatDate(d, timeZone);
       } while (compareTimestamps(newCommitTime, LESSER_THAN_OR_EQUALS, oldVal));
       return newCommitTime;
     });
@@ -147,7 +164,11 @@ public class HoodieInstantTimeGenerator {
   }
 
   public static String formatDateBasedOnTimeZone(Date timestamp) {
-    if (commitTimeZone.equals(HoodieTimelineTimeZone.UTC)) {
+    return formatDate(timestamp, commitTimeZone);
+  }
+
+  private static String formatDate(Date timestamp, HoodieTimelineTimeZone timeZone) {
+    if (timeZone.equals(HoodieTimelineTimeZone.UTC)) {
       return timestamp.toInstant().atZone(HoodieTimelineTimeZone.UTC.getZoneId())
           .toLocalDateTime().format(MILLIS_INSTANT_TIME_FORMATTER);
     } else {
@@ -164,8 +185,89 @@ public class HoodieInstantTimeGenerator {
   }
 
   @VisibleForTesting
-  public static String getLastInstantTime() {
-    return LAST_INSTANT_TIME.get();
+  public static String getLastInstantTime(String basePath) {
+    return getLastInstantTimeReference(getTablePath(basePath)).get();
+  }
+
+  private static AtomicReference<String> getLastInstantTimeReference(String tablePath) {
+    return LAST_INSTANT_TIMES.computeIfAbsent(tablePath, path -> new AtomicReference<>(String.valueOf(Integer.MIN_VALUE)));
+  }
+
+  /**
+   * Returns the key of the table in the maps above. The metadata table shares the entry of its data table, since its
+   * timeline is ordered together with the timeline of the data table.
+   */
+  private static String getTablePath(String basePath) {
+    if (StringUtils.isNullOrEmpty(basePath)) {
+      return "";
+    }
+    String tablePath = new StoragePath(basePath).getPathWithoutSchemeAndAuthority().toString();
+    return HoodieTableMetadata.isMetadataTable(tablePath) ? HoodieTableMetadata.getDataTableBasePathFromMetadataTable(tablePath) : tablePath;
+  }
+
+  /**
+   * Sets the timeline timezone that the instant times of a table use, so that they follow the table config and not
+   * the timezone that happens to be set for the JVM. A table that has no meta client loaded uses the one of the JVM.
+   *
+   * <p>If the latest instant of the table is later than now in the table's timezone but not in the other one, the
+   * instants were created in the other timezone, by a writer that did not set the table's timezone. The table then
+   * keeps the other timezone so that its instant times do not go back. It moves to its own timezone once the latest
+   * instant is no longer ahead of it.
+   *
+   * @param basePath          Base path of the table. A metadata table is ignored, since it follows its data table.
+   * @param timeZone          Timeline timezone in the table config.
+   * @param latestInstantTime The latest instant time on the active timeline, if the caller has loaded it.
+   */
+  public static void setTableTimeZone(String basePath, HoodieTimelineTimeZone timeZone, Option<String> latestInstantTime) {
+    if (StringUtils.isNullOrEmpty(basePath) || HoodieTableMetadata.isMetadataTable(basePath)) {
+      return;
+    }
+    String tablePath = getTablePath(basePath);
+    TABLE_TIME_ZONES.compute(tablePath, (path, current) -> {
+      if (latestInstantTime.isEmpty()) {
+        return current != null && current.configured == timeZone ? current : new TableTimeZone(timeZone, timeZone);
+      }
+      HoodieTimelineTimeZone used = chooseTimeZone(timeZone, latestInstantTime.get(), System.currentTimeMillis());
+      if (used != timeZone && (current == null || current.used != used)) {
+        log.warn("The latest instant {} of table {} is later than now in its timeline timezone {}, so the instants were created "
+            + "in timezone {}. New instant times of the table use {} as well, so that they keep increasing.",
+            latestInstantTime.get(), path, timeZone, used, used);
+      }
+      return new TableTimeZone(timeZone, used);
+    });
+  }
+
+  /**
+   * Returns the timezone in which new instant times of a table go after its latest instant time, given the timezone in
+   * the table config and the current time.
+   */
+  @VisibleForTesting
+  static HoodieTimelineTimeZone chooseTimeZone(HoodieTimelineTimeZone timeZone, String latestInstantTime, long currentTimeMillis) {
+    LocalDateTime latest;
+    try {
+      latest = LocalDateTime.parse(fixInstantTimeCompatibility(latestInstantTime), MILLIS_INSTANT_TIME_FORMATTER);
+    } catch (DateTimeParseException e) {
+      return timeZone;
+    }
+    HoodieTimelineTimeZone otherTimeZone = timeZone == HoodieTimelineTimeZone.UTC ? HoodieTimelineTimeZone.LOCAL : HoodieTimelineTimeZone.UTC;
+    boolean aheadInTimeZone = toEpochMillis(latest, timeZone) > currentTimeMillis + MAX_CLOCK_SKEW_MS;
+    boolean aheadInOtherTimeZone = toEpochMillis(latest, otherTimeZone) > currentTimeMillis + MAX_CLOCK_SKEW_MS;
+    return aheadInTimeZone && !aheadInOtherTimeZone ? otherTimeZone : timeZone;
+  }
+
+  private static long toEpochMillis(LocalDateTime dateTime, HoodieTimelineTimeZone timeZone) {
+    ZoneId zoneId = timeZone == HoodieTimelineTimeZone.UTC ? HoodieTimelineTimeZone.UTC.getZoneId() : ZoneId.systemDefault();
+    return dateTime.atZone(zoneId).toInstant().toEpochMilli();
+  }
+
+  private static class TableTimeZone {
+    private final HoodieTimelineTimeZone configured;
+    private final HoodieTimelineTimeZone used;
+
+    private TableTimeZone(HoodieTimelineTimeZone configured, HoodieTimelineTimeZone used) {
+      this.configured = configured;
+      this.used = used;
+    }
   }
 
   /**

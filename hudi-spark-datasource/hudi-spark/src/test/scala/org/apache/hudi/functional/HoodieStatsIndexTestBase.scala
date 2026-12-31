@@ -110,7 +110,7 @@ class HoodieStatsIndexTestBase extends HoodieSparkClientTestBase {
   }
 
   protected def getLastInstant(): String = {
-    HoodieInstantTimeGenerator.getLastInstantTime
+    HoodieInstantTimeGenerator.getLastInstantTime(basePath)
   }
 
   protected def getLatestClusteringInstant(): org.apache.hudi.common.util.Option[HoodieInstant] = {
