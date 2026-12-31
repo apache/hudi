@@ -45,7 +45,11 @@ def definitions(table):
             "Unsafe relative index definition path.",
             "Check hoodie.table.index.defs.path.",
         )
-    fs, root = FileSystem.from_uri(table.data.base_url)
+    # hudi-rs preserves the Hadoop s3a scheme, but PyArrow expects s3.
+    base_url = table.data.base_url
+    if base_url.startswith("s3a://"):
+        base_url = "s3://" + base_url.removeprefix("s3a://")
+    fs, root = FileSystem.from_uri(base_url)
     path = root.rstrip("/") + "/" + relative
     if fs.get_file_info(path).type == FileType.NotFound:
         if "hoodie.table.index.defs.path" in table.options:

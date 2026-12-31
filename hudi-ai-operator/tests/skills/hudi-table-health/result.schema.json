@@ -1,0 +1,60 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": ["command", "engine"],
+  "properties": {
+    "command": {"enum": ["health_check", "compat_check", "known_issues_match"]},
+    "engine": {"const": "python"}
+  },
+  "oneOf": [
+    {
+      "required": ["table", "columns", "rows", "row_count", "total_rows", "truncated"],
+      "properties": {
+        "table": {
+          "type": "object",
+          "required": ["name", "type", "version"],
+          "properties": {
+            "name": {"type": "string"},
+            "type": {"enum": ["COPY_ON_WRITE", "MERGE_ON_READ"]},
+            "version": {"type": "string"}
+          }
+        },
+        "columns": {"type": "array", "items": {"type": "string"}, "uniqueItems": true, "minItems": 1},
+        "rows": {"type": "array", "items": {"type": "array"}},
+        "row_count": {"type": "integer", "minimum": 0},
+        "total_rows": {"type": "integer", "minimum": 0},
+        "truncated": {"const": false}
+      },
+      "if": {"properties": {"command": {"const": "health_check"}}},
+      "then": {
+        "properties": {
+          "columns": {"const": ["check", "status", "severity", "evidence", "next_command"]},
+          "rows": {
+            "minItems": 1,
+            "items": {
+              "minItems": 5, "maxItems": 5,
+              "prefixItems": [
+                {"type": "string"},
+                {"enum": ["HEALTHY", "UNHEALTHY", "SKIPPED", "ERROR"]},
+                {"enum": ["info", "warning", "unknown", "error"]},
+                {"type": "object", "minProperties": 1},
+                {"type": "string", "pattern": "^/lakehouse:"}
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "required": ["error"],
+      "properties": {
+        "error": {
+          "type": "object",
+          "required": ["code", "message", "remedy"],
+          "additionalProperties": {"type": "string", "minLength": 1}
+        }
+      }
+    }
+  ],
+  "unevaluatedProperties": false
+}
