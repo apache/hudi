@@ -510,10 +510,10 @@ _ENDS_OPTION = r"[)\]},]*(?:\s|\Z)"
 # cannot make the scan quadratic.
 _URI_PASSWORD = re.compile(r"[^/@\s:]{1,256}:(?![0-9]+(?:[/?#\s]|$))(?:(?!://)\S){0,1024}?@"
                            r"(?![^/@\s]*@)")
-# A token as the user of an http(s) URI. https://x.com,a@b.com and https://x.com?to=a@b.com are
-# a host and a mail address.
-_URI_TOKEN = re.compile(r"(?![\w\-]+(?:\.[\w\-]+)+(?:,|\?[^/@\s]*=)[\w.+\-]+@[\w\-]+\.)"
-                        r"[^/@\s:]{1,1024}@")
+# A token as the user of an http(s) URI. https://x.com,a@b.com, also with other columns of a CSV
+# row in between, and https://x.com?to=a@b.com are a host and a mail address.
+_URI_TOKEN = re.compile(r"(?![\w\-]+(?:\.[\w\-]+)+(?:,(?:[^/@\s:,]*,)*|\?[^/@\s]*=)"
+                        r"[\w.+\-]+@[\w\-]+\.)[^/@\s:]{1,1024}@")
 _URI_HOST = re.compile(r"(?:[\w.\-]+|\[[0-9a-fA-F:.]+\])(?::[0-9]+)?(?:[/?#][^\"'`]*)?$")
 _QUOTE_OR_SCHEME = re.compile(r"(?P<quote>(?<!\\)\\*[\"'`])|(?<![a-z0-9+.\-])[a-z]"
                               r"[a-z0-9+.\-]{0,31}:\\?/\\?/", re.IGNORECASE)
