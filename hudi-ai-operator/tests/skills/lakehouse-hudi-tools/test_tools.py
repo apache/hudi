@@ -261,6 +261,8 @@ class WriterPropsSecretsTest(unittest.TestCase):
             '{"dbSecret": {"name": "db", "value": "SEKRET"}}',
             '{"db": {"pwd": {"key": "k", "value": "SEKRET"}}}',
             '{"api": {"key": "SEKRET", "value": "x"}}',
+            '[\n  {\n    "name": "DB_PASSWORD",\n    "value": "SEKRET"\n  }\n]\n',
+            "[\n  {\n    'Name': 'DB_PASSWORD',\n    'Value' : 'SEKRET'\n  }\n]\n",
             "hoodie.url=jdbc:postgresql://DOM\\\\u:SEKRET@h/x\n",
         ]
         for text in texts:
@@ -294,7 +296,29 @@ class WriterPropsSecretsTest(unittest.TestCase):
         start = time.monotonic()
         entries, _ = importlib.import_module("writer_props_read").parse_flink_with(text)
         self.assertLess(time.monotonic() - start, 3)
-        self.assertEqual((entries[0], entries[-1]), (("k0", "v", 2), ("k59999", "v", 60001)))
+        self.assertEqual((entries[0], entries[-1]), (("k0", "v", 2, 1), ("k59999", "v", 60001, 1)))
+        for text in ("'" * 200001, "/*" * 100000, "`" * 200001, "'a'=" * 50000, "--" * 100000,
+                     "WITH (" * 40000):
+            start = time.monotonic()
+            importlib.import_module("writer_props_read").parse_flink_with(text)
+            self.assertLess(time.monotonic() - start, 3, text[:6])
+
+    def test_each_flink_table_has_its_own_options(self):
+        out, rows = self.rows(
+            "CREATE TABLE a (`x--y` INT) WITH (\n 'path' = 's3://b/a', -- 'path' = 'old'\n"
+            " 'index.type' = 'BUCKET',\n -- 'index.type' = 'FLINK_STATE'\n"
+            " /* 'only.comment' = '1',\n */ 'note' = 'a -- b /* c', 'note' = 'it''s'\n);\n"
+            "CREATE TABLE b (id INT) with ('path' = 's3://b/b', 'index.type' = 'SIMPLE');\n"
+            "INSERT INTO b SELECT * FROM a /*+ OPTIONS('path'='s3://b/c') */;\n")
+        self.assertEqual([(r["key"], r["value"], r["line"], r["effective"]) for r in rows], [
+            ("path", "s3://b/a", 2, True), ("index.type", "BUCKET", 3, True),
+            ("note", "a -- b /* c", 6, False), ("note", "it's", 6, True),
+            ("path", "s3://b/b", 8, True), ("index.type", "SIMPLE", 8, True),
+            ("path", "s3://b/c", 9, True)])
+        self.assertEqual(out["warnings"], [
+            "The input has the options of 3 clauses, whose first options are on lines 2, 8, 9. "
+            "Each clause has its own effective rows.",
+            "note is set 2 times (line 6, line 6); the last one is effective."])
 
     def test_ordinary_values_are_shown_as_given(self):
         values = {
@@ -325,13 +349,60 @@ class EnvironmentCheckTest(unittest.TestCase):
             self.assertEqual(rows["spark_connect"][1], "unreachable")
             self.assertEqual(rows["hive_metastore"][1], "unreachable")
             self.assertNotIn("table_storage", rows)
+            again, _ = call("environment_check")
+            self.assertNotIn("warnings", again)
+
+    def test_only_a_result_without_failures_is_cached(self):
+        env = importlib.import_module("environment_check")
+        good = [["python", "available", "3", ""], ["glue", "not_configured", None, ""]]
+        with tempfile.TemporaryDirectory() as cache, \
+                mock.patch.dict(os.environ, {"XDG_CACHE_HOME": cache}), \
+                mock.patch.object(env, "probe", return_value=good) as probe:
+            path = Path(cache, "hudi-lakehouse-skills", "environment.json")
+            call("environment_check")
+            self.assertEqual(oct(path.stat().st_mode & 0o777), "0o600")
             cached, _ = call("environment_check")
             self.assertIn("From the cache", cached["warnings"][0])
-            self.assertEqual(cached["rows"], out["rows"])
-            fresh, _ = call("environment_check", "--refresh")
-            self.assertNotIn("warnings", fresh)
-            self.assertEqual(oct(os.stat(Path(cache, "hudi-lakehouse-skills",
-                                              "environment.json")).st_mode & 0o777), "0o600")
+            self.assertEqual((cached["rows"], probe.call_count), (good, 1))
+            for status in ("unreachable", "error"):
+                with self.subTest(status=status):
+                    env.save_cache(path, env.cache_key(env.parser().parse_args([])), good)
+                    probe.return_value = good + [["hive_metastore", status, None, ""]]
+                    failed, _ = call("environment_check", "--refresh")
+                    self.assertNotIn("warnings", failed)
+                    self.assertFalse(path.exists(), "the earlier success no longer holds")
+                    probe.return_value = good
+                    recovered, _ = call("environment_check")
+                    self.assertEqual(recovered["rows"], good)
+                    self.assertNotIn("warnings", recovered)
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads every file")
+    def test_configuration_files_that_cannot_be_read_are_error_rows(self):
+        with tempfile.TemporaryDirectory() as conf, mock.patch.dict(os.environ, {
+                "HIVE_CONF_DIR": conf, "SPARK_CONF_DIR": conf, "SPARK_HOME": "", "MASTER": "",
+                "HIVE_METASTORE_URIS": ""}):
+            for name in ("hive-site.xml", "spark-defaults.conf"):
+                Path(conf, name).write_text("spark.master yarn\n")
+                Path(conf, name).chmod(0)
+            out, code = call("environment_check", "--no-cache")
+            self.assertEqual(code, 0, out)
+            rows = {r[0]: (r[1], r[3]) for r in out["rows"]}
+            self.assertEqual(rows["hive_metastore"], (
+                "error", "cannot read %s/hive-site.xml: Permission denied" % conf))
+            for component in ("spark_master", "hudi_spark_extension"):
+                self.assertEqual(rows[component], (
+                    "error", "cannot read %s/spark-defaults.conf: Permission denied" % conf))
+            os.environ["MASTER"] = "yarn"
+            out, _ = call("environment_check", "--no-cache")
+            self.assertIn(["spark_master", "available", None, "yarn"], out["rows"])
+
+    def test_the_other_metastore_addresses_are_probed(self):
+        with contextlib.closing(socket.create_server(("127.0.0.1", 0))) as listener:
+            port = listener.getsockname()[1]
+            out, _ = call("environment_check", "--no-cache", "--metastore-uri",
+                          "thrift://127.0.0.1:1,thrift://127.0.0.1:%d" % port)
+        self.assertIn(["hive_metastore", "available", None,
+                       "127.0.0.1:%d from --metastore-uri" % port], out["rows"])
 
 
 class FakeCatalog:
@@ -378,6 +449,11 @@ class EnvironmentCheckSafetyTest(unittest.TestCase):
                 out, code = call("environment_check")
                 self.assertEqual(code, 0, out)
                 self.assertNotIn("SEKRET", json.dumps(out))
+            with mock.patch.object(env, "tcp_reachable", return_value=True), \
+                    mock.patch.object(env, "java_rows", return_value=[]), \
+                    mock.patch.object(env, "spark_rows", return_value=[]):
+                call("environment_check")
+            self.assertIn("127.0.0.1:1", (folder / "environment.json").read_text())
             self.assertNotIn("SEKRET", (folder / "environment.json").read_text())
         self.assertIsNone(env.load_cache(Path("/nonexistent"), "k", 10))
         with tempfile.TemporaryDirectory() as folder:

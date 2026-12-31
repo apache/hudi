@@ -82,7 +82,10 @@ uv run "$HUDI/environment_check.py" [--path "$path"] [--metastore-uri thrift://h
 `hive_metastore`, `glue`, and with `--path`, `table_storage`.
 
 **Reading it.** The result is cached for 12 hours per user and configuration; a warning says
-when it came from the cache. Pass `--refresh` after the user changes the environment. A
+when it came from the cache. A result with an `unreachable` or `error` row is not cached, so the
+next run probes again. An `error` row for `hive_metastore`, `spark_master` or
+`hudi_spark_extension` can mean that `hive-site.xml` or `spark-defaults.conf` cannot be read by
+this user; its `detail` names the file. Pass `--refresh` after the user changes the environment. A
 detected Spark is one of the options of the Spark choice; this tool does not choose. `glue`
 `available` means a credential source and a region are configured. The credentials are not
 resolved (no credential process runs) and an instance or container role is not probed, so
@@ -143,7 +146,10 @@ Pasted text goes on standard input, never as an argument. `--format` (`propertie
 `source_format`, `line`, `effective`, `redacted`: one row per entry, in input order.
 
 **Reading it.** Use rows with `effective: true`; when a key is set twice, a warning names the
-lines and the last one wins, as in Spark and in Java properties. `redacted: true` means the
+lines and the last one wins, as in Spark and in Java properties. In Flink SQL the last one wins
+within its own `WITH` clause: when the text has several, a warning gives the line where the
+options of each start, so match the rows to their table by `line`. Commented-out options are
+left out. `redacted: true` means the
 value was changed before it was shown: all of it is `***` when the key names a secret or a
 credential (such as `basic.auth.user.info`), or a credential inside it was replaced by `***`
 (as in `https://***@host`). A warning lists lines that were not understood,
