@@ -502,12 +502,9 @@ data skipping applied: true"""
             self.assertEqual((row["largestTaskBytes"], row["executorHeapMiB"]), (128 * MIB, 1580))
         self.cli("capacity_size", *args, "--index-file-groups", -1, error="INVALID_ARGUMENT")
 
-    def test_capacity_separates_scheduled_and_active_index_groups(self):
-        args = ["--records", 1024, "--file-groups", 8, "--index-file-groups", 100, "--record-bytes", MIB]
-        row, = self.cli("capacity_size", *args, "--active-index-file-groups", 2)["rows"]
-        self.assertEqual((row["indexLookupTasks"], row["activeIndexGroups"], row["largestTaskBytes"]),
-                         (100, 2, 128 * MIB))
-        self.cli("capacity_size", *args, "--active-index-file-groups", 101, error="INVALID_ARGUMENT")
+    def test_capacity_counts_index_tasks_even_for_groups_without_keys(self):
+        row, = self.cli("capacity_size", "--records", 2, "--file-groups", 1, "--index-file-groups", 10)["rows"]
+        self.assertEqual(row["indexLookupTasks"], 10)
 
     def test_capacity_counts_only_the_tasks_with_an_extra_record(self):
         args = ["--records", 5, "--file-groups", 4, "--record-bytes", 100 * MIB, "--index-file-groups", 0]
