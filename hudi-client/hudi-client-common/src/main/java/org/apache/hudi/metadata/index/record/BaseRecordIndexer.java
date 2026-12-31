@@ -277,6 +277,8 @@ public abstract class BaseRecordIndexer extends BaseIndexer {
         checkState(fileSlice.getBaseFile().isPresent() && !fileSlice.hasLogFiles(),
             "File group " + fileId + " in partition " + partition + " needs a base file and no log files to key its rows by "
                 + "position, because the table has no record key");
+        checkState(!fileSlice.getDeletionVector().isPresent(), "File group " + fileId + " in partition " + partition
+            + " has a deletion vector, which is not applied to rows keyed by position, because the table has no record key");
         StoragePath dataFilePath = fileSlice.getBaseFile().get().getStoragePath();
         HoodieStorage storage = metaClient.getStorage();
         ClosableIterator<String> recordKeys = HoodieIOFactory.getIOFactory(storage)
@@ -295,6 +297,8 @@ public abstract class BaseRecordIndexer extends BaseIndexer {
           .withHoodieTableMetaClient(metaClient)
           .withBaseFileOption(fileSlice.getBaseFile())
           .withLogFiles(fileSlice.getLogFiles())
+          .withDeletionVector(fileSlice.isDeletionVectorResolved() ? fileSlice.getDeletionVector() : null)
+          .withDeletionVectorSupport(fileSlice.getDeletionVector().isPresent() ? metaClient.getTableFormat().getDeletionVectorSupport().orElse(null) : null)
           .withPartitionPath(fileSlice.getPartitionPath())
           .withLatestCommitTime(instantTime.get())
           .withDataSchema(dataSchema)

@@ -23,6 +23,7 @@ import org.apache.hudi.common.engine.EngineType;
 import org.apache.hudi.common.engine.HoodieEngineContext;
 import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.model.WriteOperationType;
+import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableVersion;
 import org.apache.hudi.common.table.timeline.HoodieActiveTimeline;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
@@ -79,6 +80,10 @@ public class ScheduleCompactionActionExecutor<T, I, K, O> extends BaseTableServi
       // which breaks the delete-only, positionally consistent log layout this mode maintains
       throw new HoodieNotSupportedException("Log compaction is not supported when "
           + HoodieWriteConfig.WRITE_UPDATES_AS_DELETES_AND_INSERTS.key() + " is enabled");
+    }
+    if (operationType == WriteOperationType.LOG_COMPACT && table.getMetaClient().getTableConfig().isDeletionVectorsEnabled()) {
+      throw new HoodieNotSupportedException("Log compaction is not supported when "
+          + HoodieTableConfig.DELETION_VECTORS_ENABLE.key() + " is enabled");
     }
     initPlanGenerator(context, config, table);
   }

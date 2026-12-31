@@ -26,6 +26,7 @@ import org.apache.hudi.common.model.ClusteringOperation;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.model.WriteOperationType;
 import org.apache.hudi.common.schema.HoodieSchema;
+import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.timeline.versioning.TimelineLayoutVersion;
 import org.apache.hudi.common.util.collection.ClosableIterator;
@@ -33,6 +34,7 @@ import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.configuration.FlinkOptions;
 import org.apache.hudi.core.io.storage.HoodieFileReaderFactory;
 import org.apache.hudi.core.io.storage.HoodieIOFactory;
+import org.apache.hudi.exception.HoodieNotSupportedException;
 import org.apache.hudi.io.MergeUtils;
 import org.apache.hudi.sink.bulk.BulkInsertWriterHelper;
 import org.apache.hudi.sink.utils.NonThrownExecutor;
@@ -136,6 +138,32 @@ class TestClusteringOperator {
     }
 
     verify(writeClient).close();
+  }
+
+  @Test
+  void testClusteringFailsOnTableWithDeletionVectors() throws Exception {
+    Configuration conf = TestConfigurations.getDefaultConf(tempDir.getAbsolutePath());
+    HoodieFlinkWriteClient writeClient = mock(HoodieFlinkWriteClient.class);
+    HoodieFlinkTable table = mockNativeTable();
+    table.getMetaClient().getTableConfig().setValue(HoodieTableConfig.DELETION_VECTORS_ENABLE, "true");
+    when(writeClient.getHoodieTable()).thenReturn(table);
+    ClusteringOperator operator = new ClusteringOperator(conf, TestConfigurations.ROW_TYPE);
+
+    try (MockedStatic<FlinkWriteClients> writeClients = mockStatic(FlinkWriteClients.class);
+         MockedConstruction<BulkInsertWriterHelper> writerHelpers = mockConstruction(BulkInsertWriterHelper.class);
+         OneInputStreamOperatorTestHarness<ClusteringPlanEvent, ClusteringCommitEvent> harness =
+             new OneInputStreamOperatorTestHarness<>(operator, 1, 1, 0)) {
+      writeClients.when(() -> FlinkWriteClients.createWriteClient(
+          any(Configuration.class), any(RuntimeContext.class))).thenReturn(writeClient);
+
+      harness.open();
+      HoodieNotSupportedException failure = assertThrows(HoodieNotSupportedException.class,
+          () -> harness.processElement(new StreamRecord<>(event("001"))));
+
+      assertTrue(failure.getMessage().contains("Flink clustering does not apply deletion vectors"), failure.getMessage());
+      assertTrue(writerHelpers.constructed().isEmpty(), "Clustering must fail before it opens a writer");
+      assertTrue(harness.getOutput().isEmpty(), "Clustering must not report a commit");
+    }
   }
 
   @Test
@@ -302,14 +330,12 @@ class TestClusteringOperator {
     Configuration conf = TestConfigurations.getDefaultConf(tempDir.getAbsolutePath());
     HoodieFlinkWriteClient writeClient = mock(HoodieFlinkWriteClient.class);
     HoodieFlinkTable table = mockNativeTable();
-    HoodieTableMetaClient metaClient = mock(HoodieTableMetaClient.class);
+    HoodieTableMetaClient metaClient = table.getMetaClient();
     HoodieWriteConfig writeConfig = mock(HoodieWriteConfig.class);
     org.apache.hudi.common.table.read.HoodieRecordReader<RowData> recordReader =
         mock(org.apache.hudi.common.table.read.HoodieRecordReader.class);
     RowData row = mock(RowData.class);
     when(writeClient.getHoodieTable()).thenReturn(table);
-    when(metaClient.getTableFormat()).thenReturn(new NativeTableFormat(TimelineLayoutVersion.CURR_LAYOUT_VERSION));
-    when(table.getMetaClient()).thenReturn(metaClient);
     when(recordReader.getClosableIterator()).thenReturn(
         ClosableIterator.wrap(Collections.singletonList(row).iterator()));
 
@@ -499,11 +525,13 @@ class TestClusteringOperator {
   }
 
   /**
-   * A mocked table whose meta client loads the native table format, which the operator checks when it opens.
+   * A mocked table whose meta client loads the native table format, which the operator checks when it opens, and a
+   * table config without deletion vectors, which it checks when it clusters.
    */
   private static HoodieFlinkTable mockNativeTable() {
     HoodieFlinkTable table = mock(HoodieFlinkTable.class);
     HoodieTableMetaClient metaClient = mock(HoodieTableMetaClient.class);
+    when(metaClient.getTableConfig()).thenReturn(new HoodieTableConfig());
     when(metaClient.getTableFormat()).thenReturn(new NativeTableFormat(TimelineLayoutVersion.CURR_LAYOUT_VERSION));
     when(table.getMetaClient()).thenReturn(metaClient);
     return table;

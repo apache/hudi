@@ -19,6 +19,11 @@
 
 package org.apache.hudi.common.table.read;
 
+import org.apache.hudi.common.DeletedPositions;
+import org.apache.hudi.common.DeletionVectorRef;
+import org.apache.hudi.common.DeletionVectorSupport;
+import org.apache.hudi.common.DeletionVectorWriter;
+import org.apache.hudi.common.ResolvedDeletionVectors;
 import org.apache.hudi.common.avro.HoodieAvroUtils;
 import org.apache.hudi.common.config.HoodieCommonConfig;
 import org.apache.hudi.common.config.HoodieMemoryConfig;
@@ -42,10 +47,14 @@ import org.apache.hudi.common.model.SerializableIndexedRecord;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.schema.HoodieSchemaField;
 import org.apache.hudi.common.schema.HoodieSchemaType;
+import org.apache.hudi.common.schema.HoodieSchemaUtils;
+import org.apache.hudi.common.schema.internal.InternalSchema;
+import org.apache.hudi.common.schema.internal.convert.InternalSchemaConverter;
 import org.apache.hudi.common.serialization.DefaultSerializer;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.TableSchemaResolver;
+import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.view.FileSystemViewManager;
 import org.apache.hudi.common.table.view.FileSystemViewStorageConfig;
 import org.apache.hudi.common.table.view.HoodieTableFileSystemView;
@@ -59,14 +68,19 @@ import org.apache.hudi.common.util.OrderingValues;
 import org.apache.hudi.common.util.collection.ClosableIterator;
 import org.apache.hudi.common.util.collection.ExternalSpillableMap;
 import org.apache.hudi.common.util.collection.Pair;
+import org.apache.hudi.exception.HoodieException;
+import org.apache.hudi.exception.HoodieNotSupportedException;
 import org.apache.hudi.keygen.constant.KeyGeneratorOptions;
+import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StorageConfiguration;
+import org.apache.hudi.storage.StoragePath;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.avro.Schema;
 import org.apache.avro.generic.GenericData;
 import org.apache.avro.generic.GenericRecord;
 import org.apache.avro.generic.IndexedRecord;
+import org.apache.parquet.hadoop.ParquetInputFormat;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -74,6 +88,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.io.Serializable;
@@ -85,13 +100,18 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
+import java.util.stream.LongStream;
 import java.util.stream.Stream;
 
 import static org.apache.hudi.common.model.HoodieRecordMerger.PAYLOAD_BASED_MERGE_STRATEGY_UUID;
@@ -104,10 +124,14 @@ import static org.apache.hudi.common.table.HoodieTableConfig.RECORD_MERGE_STRATE
 import static org.apache.hudi.common.testutils.HoodieTestDataGenerator.TRIP_EXAMPLE_SCHEMA;
 import static org.apache.hudi.common.testutils.HoodieTestUtils.getLogFileListFromFileSlice;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.params.provider.Arguments.arguments;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
 
 /**
  * Tests {@link HoodieFileGroupReader} with different engines
@@ -787,6 +811,462 @@ public abstract class TestHoodieFileGroupReaderBase<T> {
         .collect(Collectors.toList());
     validateOutputFromFileGroupReaderWithExistingRecords(getStorageConf(), basePath.toString(), true, 1, RecordMergeMode.EVENT_TIME_ORDERING,
         expectedRecords, expectedUnMergedRecords);
+  }
+
+  /**
+   * Reads each file group with a deletion vector over positions of its base file, and checks that exactly the rows at
+   * those positions are skipped, with and without log files to merge, and that the row index the reader adds to skip
+   * them is not returned, also under schema-on-read. A reader without a Parquet row index applies the deletion vector if
+   * it returns every row of the file in order, and refuses it otherwise.
+   */
+  @ParameterizedTest
+  @MethodSource("deletionVectorCases")
+  void testReadFileGroupWithDeletionVector(boolean withLogFiles, boolean shouldUseRecordPosition, boolean withInternalSchema) throws Exception {
+    Map<String, String> writeConfigs = new HashMap<>(getCommonConfigs(RecordMergeMode.COMMIT_TIME_ORDERING, true));
+    try (HoodieTestDataGenerator dataGen = new HoodieTestDataGenerator(0xDEEF)) {
+      commitToTable(dataGen.generateInserts("001", 100), INSERT.value(), true, writeConfigs);
+      if (withLogFiles) {
+        commitToTable(dataGen.generateUniqueUpdates("002", 50), UPSERT.value(), false, writeConfigs);
+      }
+    }
+    HoodieTableMetaClient metaClient = HoodieTestUtils.createMetaClient(getStorageConf(), getBasePath());
+    HoodieSchema schema = new TableSchemaResolver(metaClient).getTableSchema();
+    HoodieSchema projectedSchema = HoodieSchemaUtils.generateProjectionSchema(schema,
+        Arrays.asList(KEY_FIELD_NAME, PARTITION_FIELD_NAME, ORDERING_FIELD_NAME, RIDER_FIELD_NAME));
+    TypedProperties props = buildProperties(metaClient, RecordMergeMode.COMMIT_TIME_ORDERING);
+    Option<InternalSchema> internalSchema = withInternalSchema ? Option.of(InternalSchemaConverter.convert(schema)) : Option.empty();
+    HoodieReaderContext<T> context = getHoodieReaderContext(getBasePath(), schema, getStorageConf(), metaClient);
+    boolean supportsRowIndex = context.getRecordContext().supportsParquetRowIndex();
+    List<FileSlice> fileSlices = getFileSlicesToRead(getStorageConf(), getBasePath(), metaClient, true, withLogFiles ? 1 : 0);
+    for (FileSlice fileSlice : fileSlices) {
+      FileSlice baseFileOnly = new FileSlice(fileSlice.getFileGroupId(), fileSlice.getBaseInstantTime(), fileSlice.getBaseFile().get(), Collections.emptyList());
+      List<HoodieTestDataGenerator.RecordIdentifier> baseFileRows = readWithDeletionVector(metaClient, schema, projectedSchema, props, baseFileOnly, Option.empty(), false);
+      Set<Long> deletedPositions = new HashSet<>(Arrays.asList(0L, 2L, (long) baseFileRows.size() / 2, (long) baseFileRows.size() - 1));
+      if (withLogFiles) {
+        // Rows with and without a log update, whichever the other positions hold
+        Set<String> keysInLog = getLogRecordKeys(metaClient, schema, projectedSchema, props, fileSlice);
+        for (boolean inLog : new boolean[] {true, false}) {
+          deletedPositions.add(LongStream.range(0, baseFileRows.size())
+              .filter(position -> keysInLog.contains(baseFileRows.get((int) position).getRecordKey()) == inLog).findFirst().getAsLong());
+        }
+      }
+      Set<String> deletedKeys = new HashSet<>();
+      deletedPositions.forEach(position -> deletedKeys.add(baseFileRows.get(position.intValue()).getRecordKey()));
+      Option<DeletionVectorRef> ref = Option.of(new TestDeletionVectorRef(deletedPositions, false));
+      if (!supportsRowIndex) {
+        // The ordinal of a row is not its position when the read starts within the file
+        IllegalArgumentException partOfFile = assertThrows(IllegalArgumentException.class, () -> deletionVectorReaderBuilder(
+            getHoodieReaderContext(getBasePath(), schema, getStorageConf(), metaClient), metaClient, schema, projectedSchema, props,
+            baseFileOnly.getBaseFile(), baseFileOnly, ref, new TestDeletionVectorSupport(), false, Option.empty()).withStart(4L).build());
+        assertTrue(partOfFile.getMessage().contains("Parquet row index"), partOfFile.getMessage());
+        // Nor when a filter in the configuration skips rows
+        for (String filterKey : new String[] {ParquetInputFormat.FILTER_PREDICATE, ParquetInputFormat.UNBOUND_RECORD_FILTER}) {
+          StorageConfiguration<?> withFilter = getStorageConf().newInstance();
+          withFilter.set(filterKey, "filter");
+          IllegalArgumentException filtered = assertThrows(IllegalArgumentException.class, () -> newDeletionVectorReader(
+              getHoodieReaderContext(getBasePath(), schema, withFilter, metaClient), metaClient, schema, projectedSchema, props,
+              baseFileOnly.getBaseFile(), baseFileOnly, ref, new TestDeletionVectorSupport(), false, Option.empty()));
+          assertTrue(filtered.getMessage().contains("Parquet row index"), filtered.getMessage());
+        }
+      }
+      if (!supportsRowIndex && !context.returnsAllRowsInFileOrder()) {
+        IllegalArgumentException noRowIndex = assertThrows(IllegalArgumentException.class,
+            () -> readWithDeletionVector(metaClient, schema, projectedSchema, props, fileSlice, ref, shouldUseRecordPosition, internalSchema));
+        assertTrue(noRowIndex.getMessage().contains("Parquet row index"), noRowIndex.getMessage());
+        continue;
+      }
+
+      List<HoodieTestDataGenerator.RecordIdentifier> actual = readWithDeletionVector(metaClient, schema, projectedSchema, props, fileSlice, ref, shouldUseRecordPosition,
+          internalSchema);
+      // The batch read applies the deletion vector through the row read rather than read the base file as raw batches
+      assertEquals(actual, readBatchesWithDeletionVector(metaClient, schema, projectedSchema, props, fileSlice, ref, shouldUseRecordPosition));
+      // The deletion vector is read before the base file is opened, so a failed read leaves no open file behind
+      FileSlice withMissingBaseFile = new FileSlice(fileSlice.getFileGroupId(), fileSlice.getBaseInstantTime(),
+          new HoodieBaseFile(getBasePath() + "/missing/" + fileSlice.getBaseFile().get().getFileName()), fileSlice.getLogFiles().collect(Collectors.toList()));
+      HoodieException failedRead = assertThrows(HoodieException.class, () -> {
+        try (HoodieFileGroupReader<T> reader = newDeletionVectorReader(metaClient, schema, projectedSchema, props, withMissingBaseFile.getBaseFile(),
+            withMissingBaseFile, ref, new FailingDeletionVectorSupport(), shouldUseRecordPosition);
+             ClosableIterator<T> iterator = reader.getClosableIterator()) {
+          iterator.hasNext();
+        }
+      });
+      assertEquals(FailingDeletionVectorSupport.MESSAGE, failedRead.getMessage());
+      // A caller that merges the log records into base rows itself would not skip the deleted rows
+      try (HoodieFileGroupReader<T> reader = newDeletionVectorReader(metaClient, schema, projectedSchema, props, fileSlice.getBaseFile(), fileSlice, ref,
+          new TestDeletionVectorSupport(), shouldUseRecordPosition)) {
+        IllegalArgumentException logRecords = assertThrows(IllegalArgumentException.class, reader::getLogRecordsByPositionOrKey);
+        assertTrue(logRecords.getMessage().contains("deletion vector"), logRecords.getMessage());
+      }
+      if (withLogFiles) {
+        // A key the log updates is merged into nothing once its base row is skipped, so the log version comes back
+        Set<String> updatedKeys = getLogRecordKeys(metaClient, schema, projectedSchema, props, fileSlice);
+        assertTrue(deletedKeys.stream().anyMatch(key -> !updatedKeys.contains(key)), "A deleted row without a log update checks the skip");
+        assertTrue(deletedKeys.stream().anyMatch(updatedKeys::contains), "A deleted row with a log update checks the merge");
+        List<HoodieTestDataGenerator.RecordIdentifier> expected = readWithDeletionVector(metaClient, schema, projectedSchema, props, fileSlice, Option.empty(), false)
+            .stream()
+            .filter(row -> !deletedKeys.contains(row.getRecordKey()) || updatedKeys.contains(row.getRecordKey()))
+            .collect(Collectors.toList());
+        assertEquals(new HashSet<>(expected), new HashSet<>(actual));
+        assertEquals(expected.size(), actual.size());
+      } else {
+        List<HoodieTestDataGenerator.RecordIdentifier> expected = new ArrayList<>();
+        for (int i = 0; i < baseFileRows.size(); i++) {
+          if (!deletedPositions.contains((long) i)) {
+            expected.add(baseFileRows.get(i));
+          }
+        }
+        assertEquals(expected, actual);
+      }
+      Map<Long, String> keysByPosition = new HashMap<>();
+      LongStream.range(0, baseFileRows.size()).filter(position -> !deletedPositions.contains(position))
+          .forEach(position -> keysByPosition.put(position, baseFileRows.get((int) position).getRecordKey()));
+      assertEquals(keysByPosition, keysByCountedPosition(metaClient, schema, projectedSchema, props, fileSlice, ref, shouldUseRecordPosition));
+    }
+  }
+
+  /**
+   * Returns the record key of each base file row the reader returns, merged with the log files, by its position counted
+   * from the rows returned and the rows the reader reports to have skipped before it.
+   */
+  private Map<Long, String> keysByCountedPosition(HoodieTableMetaClient metaClient, HoodieSchema dataSchema, HoodieSchema requestedSchema, TypedProperties props,
+                                                  FileSlice fileSlice, Option<DeletionVectorRef> deletionVector, boolean shouldUseRecordPosition) throws IOException {
+    HoodieReaderContext<T> readerContext = getHoodieReaderContext(getBasePath(), dataSchema, getStorageConf(), metaClient);
+    AtomicLong nextPosition = new AtomicLong();
+    AtomicBoolean onlyInLog = new AtomicBoolean();
+    BaseFileUpdateCallback<T> callback = mock(BaseFileUpdateCallback.class);
+    doAnswer(invocation -> nextPosition.getAndIncrement()).when(callback).onDeletedByDeletionVector();
+    doAnswer(invocation -> {
+      onlyInLog.set(true);
+      return null;
+    }).when(callback).onInsert(any(), any());
+    Map<Long, String> keysByPosition = new HashMap<>();
+    try (HoodieFileGroupReader<T> reader = deletionVectorReaderBuilder(getHoodieReaderContext(getBasePath(), dataSchema, getStorageConf(), metaClient), metaClient,
+        dataSchema, requestedSchema, props, fileSlice.getBaseFile(), fileSlice, deletionVector, new TestDeletionVectorSupport(), shouldUseRecordPosition, Option.empty())
+        .withFileGroupUpdateCallback(Option.of(callback)).build();
+         ClosableIterator<T> iterator = reader.getClosableIterator()) {
+      while (iterator.hasNext()) {
+        T record = iterator.next();
+        if (!onlyInLog.getAndSet(false)) {
+          keysByPosition.put(nextPosition.getAndIncrement(), convertEngineRecords(Collections.singletonList(record), requestedSchema, readerContext,
+              Collections.singletonList(ORDERING_FIELD_NAME)).get(0).getRecordKey());
+        }
+      }
+    }
+    return keysByPosition;
+  }
+
+  private static Stream<Arguments> deletionVectorCases() {
+    return Stream.of(arguments(false, false, false), arguments(true, false, false), arguments(true, true, false), arguments(false, false, true));
+  }
+
+  /**
+   * A deletion vector that deletes every row of the base file skips the base file without reading the deletion vector
+   * or opening the file, on any reader, and the log records of the file group are still returned.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void testReadFileGroupWithDeletionVectorDeletingAllRows(boolean withLogFiles) throws Exception {
+    Map<String, String> writeConfigs = new HashMap<>(getCommonConfigs(RecordMergeMode.COMMIT_TIME_ORDERING, true));
+    try (HoodieTestDataGenerator dataGen = new HoodieTestDataGenerator(0xDEEF)) {
+      commitToTable(dataGen.generateInserts("001", 100), INSERT.value(), true, writeConfigs);
+      if (withLogFiles) {
+        commitToTable(dataGen.generateUniqueUpdates("002", 50), UPSERT.value(), false, writeConfigs);
+      }
+    }
+    HoodieTableMetaClient metaClient = HoodieTestUtils.createMetaClient(getStorageConf(), getBasePath());
+    HoodieSchema schema = new TableSchemaResolver(metaClient).getTableSchema();
+    TypedProperties props = buildProperties(metaClient, RecordMergeMode.COMMIT_TIME_ORDERING);
+    for (FileSlice fileSlice : getFileSlicesToRead(getStorageConf(), getBasePath(), metaClient, true, withLogFiles ? 1 : 0)) {
+      HoodieBaseFile missingBaseFile = new HoodieBaseFile(getBasePath() + "/missing/" + fileSlice.getBaseFile().get().getFileName());
+      FileSlice withMissingBaseFile = new FileSlice(fileSlice.getFileGroupId(), fileSlice.getBaseInstantTime(), missingBaseFile,
+          fileSlice.getLogFiles().collect(Collectors.toList()));
+      Set<String> logKeys = withLogFiles ? getLogRecordKeys(metaClient, schema, schema, props, fileSlice) : Collections.emptySet();
+      List<HoodieTestDataGenerator.RecordIdentifier> actual = readWithDeletionVector(metaClient, schema, schema, props, withMissingBaseFile,
+          Option.of(new TestDeletionVectorRef(Collections.emptySet(), true)), false);
+      assertEquals(logKeys, actual.stream().map(HoodieTestDataGenerator.RecordIdentifier::getRecordKey).collect(Collectors.toSet()));
+      assertEquals(logKeys.size(), actual.size());
+    }
+  }
+
+  /**
+   * A deletion vector the reader cannot apply fails the read instead of returning deleted rows: without the deletion
+   * vector support to read it, on a bootstrap base file, or without a Parquet row index to skip the deleted rows by.
+   */
+  @Test
+  void testRefuseDeletionVectorThatCannotBeApplied() throws Exception {
+    Map<String, String> writeConfigs = new HashMap<>(getCommonConfigs(RecordMergeMode.COMMIT_TIME_ORDERING, true));
+    // An ORC base file has no Parquet row index on any reader; an engine that writes only Parquet has no row index reader
+    boolean writesOrc = supportedFileFormats.contains(HoodieFileFormat.ORC);
+    writeConfigs.put(HoodieTableConfig.BASE_FILE_FORMAT.key(), (writesOrc ? HoodieFileFormat.ORC : HoodieFileFormat.PARQUET).name());
+    try (HoodieTestDataGenerator dataGen = new HoodieTestDataGenerator(0xDEEF)) {
+      commitToTable(dataGen.generateInserts("001", 100), INSERT.value(), true, writeConfigs);
+    }
+    HoodieTableMetaClient metaClient = HoodieTestUtils.createMetaClient(getStorageConf(), getBasePath());
+    HoodieSchema schema = new TableSchemaResolver(metaClient).getTableSchema();
+    TypedProperties props = buildProperties(metaClient, RecordMergeMode.COMMIT_TIME_ORDERING);
+    FileSlice fileSlice = getFileSlicesToRead(getStorageConf(), getBasePath(), metaClient, true, 0).get(0);
+    Option<DeletionVectorRef> ref = Option.of(new TestDeletionVectorRef(Collections.singleton(1L), false));
+
+    IllegalArgumentException noBaseFile = assertThrows(IllegalArgumentException.class, () -> newDeletionVectorReader(
+        metaClient, schema, schema, props, Option.empty(), fileSlice, ref, new TestDeletionVectorSupport(), false));
+    assertTrue(noBaseFile.getMessage().contains("needs the base file"), noBaseFile.getMessage());
+
+    IllegalArgumentException noSupport = assertThrows(IllegalArgumentException.class, () -> newDeletionVectorReader(
+        metaClient, schema, schema, props, fileSlice.getBaseFile(), fileSlice, ref, null, false));
+    assertTrue(noSupport.getMessage().contains("deletion vector support"), noSupport.getMessage());
+
+    HoodieBaseFile bootstrapped = new HoodieBaseFile(fileSlice.getBaseFile().get());
+    bootstrapped.setBootstrapBaseFile(new BaseFile(fileSlice.getBaseFile().get().getPath()));
+    IllegalArgumentException bootstrap = assertThrows(IllegalArgumentException.class, () -> newDeletionVectorReader(
+        metaClient, schema, schema, props, Option.of(bootstrapped), fileSlice, ref, new TestDeletionVectorSupport(), false));
+    assertTrue(bootstrap.getMessage().contains("bootstrap base file"), bootstrap.getMessage());
+
+    IllegalArgumentException noRowIndex = assertThrows(IllegalArgumentException.class, () -> newDeletionVectorReader(
+        metaClient, schema, schema, props, fileSlice.getBaseFile(), fileSlice, ref, new TestDeletionVectorSupport(), false));
+    assertTrue(noRowIndex.getMessage().contains("Parquet row index"), noRowIndex.getMessage());
+  }
+
+  /**
+   * On a table with deletion vectors a slice whose deletion vector was not resolved is refused, as its deletes may live
+   * only there; a slice resolved to no deletion vector reads in full, as does an unresolved slice of any other table.
+   */
+  @Test
+  void testRefuseUnresolvedDeletionVectorOnTableWithDeletionVectors() throws Exception {
+    Map<String, String> writeConfigs = new HashMap<>(getCommonConfigs(RecordMergeMode.COMMIT_TIME_ORDERING, true));
+    try (HoodieTestDataGenerator dataGen = new HoodieTestDataGenerator(0xDEEF)) {
+      commitToTable(dataGen.generateInserts("001", 100), INSERT.value(), true, writeConfigs);
+    }
+    HoodieTableMetaClient metaClient = HoodieTestUtils.createMetaClient(getStorageConf(), getBasePath());
+    HoodieSchema schema = new TableSchemaResolver(metaClient).getTableSchema();
+    TypedProperties props = buildProperties(metaClient, RecordMergeMode.COMMIT_TIME_ORDERING);
+    FileSlice fileSlice = getFileSlicesToRead(getStorageConf(), getBasePath(), metaClient, true, 0).get(0);
+    List<HoodieTestDataGenerator.RecordIdentifier> allRows = readWithDeletionVector(metaClient, schema, schema, props, fileSlice, null, false);
+    assertFalse(allRows.isEmpty());
+
+    // The table format that holds the deletion vectors is not on the classpath here, so only the reader sees the property
+    metaClient.getTableConfig().setValue(HoodieTableConfig.DELETION_VECTORS_ENABLE, "true");
+    HoodieNotSupportedException unresolved = assertThrows(HoodieNotSupportedException.class, () -> newDeletionVectorReader(
+        metaClient, schema, schema, props, fileSlice.getBaseFile(), fileSlice, null, new TestDeletionVectorSupport(), false));
+    assertTrue(unresolved.getMessage().contains("without resolving its deletion vector"), unresolved.getMessage());
+    // A slice without a base file has no deletion vector to resolve
+    newDeletionVectorReader(metaClient, schema, schema, props, Option.empty(), fileSlice, null, new TestDeletionVectorSupport(), false).close();
+    assertEquals(allRows, readWithDeletionVector(metaClient, schema, schema, props, fileSlice, Option.empty(), false));
+  }
+
+  private List<HoodieTestDataGenerator.RecordIdentifier> readWithDeletionVector(HoodieTableMetaClient metaClient, HoodieSchema dataSchema, HoodieSchema requestedSchema,
+                                                                                TypedProperties props, FileSlice fileSlice, Option<DeletionVectorRef> deletionVector,
+                                                                                boolean shouldUseRecordPosition) throws IOException {
+    return readWithDeletionVector(metaClient, dataSchema, requestedSchema, props, fileSlice, deletionVector, shouldUseRecordPosition, Option.empty());
+  }
+
+  private List<HoodieTestDataGenerator.RecordIdentifier> readWithDeletionVector(HoodieTableMetaClient metaClient, HoodieSchema dataSchema, HoodieSchema requestedSchema,
+                                                                                TypedProperties props, FileSlice fileSlice, Option<DeletionVectorRef> deletionVector,
+                                                                                boolean shouldUseRecordPosition, Option<InternalSchema> internalSchema) throws IOException {
+    HoodieReaderContext<T> readerContext = getHoodieReaderContext(getBasePath(), dataSchema, getStorageConf(), metaClient);
+    List<HoodieTestDataGenerator.RecordIdentifier> rows = new ArrayList<>();
+    try (HoodieFileGroupReader<T> reader = newDeletionVectorReader(getHoodieReaderContext(getBasePath(), dataSchema, getStorageConf(), metaClient), metaClient,
+        dataSchema, requestedSchema, props, fileSlice.getBaseFile(), fileSlice, deletionVector, new TestDeletionVectorSupport(), shouldUseRecordPosition,
+        internalSchema);
+         ClosableIterator<T> iterator = reader.getClosableIterator()) {
+      while (iterator.hasNext()) {
+        T record = iterator.next();
+        if (deletionVector != null && deletionVector.isPresent()) {
+          assertEquals(requestedSchema.getFields().size(), getFieldCount(record), "The row index read to skip deleted rows is not returned");
+        }
+        // Converted at once, as an engine can reuse the record object for the next record
+        rows.addAll(convertEngineRecords(Collections.singletonList(record), requestedSchema, readerContext, Collections.singletonList(ORDERING_FIELD_NAME)));
+      }
+    }
+    return rows;
+  }
+
+  private List<HoodieTestDataGenerator.RecordIdentifier> readBatchesWithDeletionVector(HoodieTableMetaClient metaClient, HoodieSchema dataSchema,
+                                                                                       HoodieSchema requestedSchema, TypedProperties props, FileSlice fileSlice,
+                                                                                       Option<DeletionVectorRef> deletionVector,
+                                                                                       boolean shouldUseRecordPosition) throws IOException {
+    HoodieReaderContext<T> readerContext = getHoodieReaderContext(getBasePath(), dataSchema, getStorageConf(), metaClient);
+    readerContext.setBatchSupport(Option.of(new RowListBatchSupport<>()));
+    List<HoodieTestDataGenerator.RecordIdentifier> rows = new ArrayList<>();
+    try (HoodieFileGroupReader<T> reader = newDeletionVectorReader(readerContext, metaClient, dataSchema, requestedSchema, props, fileSlice.getBaseFile(),
+        fileSlice, deletionVector, new TestDeletionVectorSupport(), shouldUseRecordPosition, Option.empty());
+         ClosableIterator<List<T>> batches = reader.getClosableBatchIterator()) {
+      while (batches.hasNext()) {
+        rows.addAll(convertEngineRecords(batches.next(), requestedSchema, readerContext, Collections.singletonList(ORDERING_FIELD_NAME)));
+      }
+    }
+    return rows;
+  }
+
+  private Set<String> getLogRecordKeys(HoodieTableMetaClient metaClient, HoodieSchema dataSchema, HoodieSchema requestedSchema, TypedProperties props,
+                                       FileSlice fileSlice) throws IOException {
+    FileSlice logsOnly = new FileSlice(fileSlice.getFileGroupId(), fileSlice.getBaseInstantTime(), null, fileSlice.getLogFiles().collect(Collectors.toList()));
+    return readWithDeletionVector(metaClient, dataSchema, requestedSchema, props, logsOnly, Option.empty(), false).stream()
+        .map(HoodieTestDataGenerator.RecordIdentifier::getRecordKey).collect(Collectors.toSet());
+  }
+
+  private HoodieFileGroupReader<T> newDeletionVectorReader(HoodieTableMetaClient metaClient, HoodieSchema dataSchema, HoodieSchema requestedSchema,
+                                                           TypedProperties props, Option<HoodieBaseFile> baseFile, FileSlice fileSlice,
+                                                           Option<DeletionVectorRef> deletionVector, DeletionVectorSupport deletionVectorSupport,
+                                                           boolean shouldUseRecordPosition) {
+    return newDeletionVectorReader(getHoodieReaderContext(getBasePath(), dataSchema, getStorageConf(), metaClient), metaClient, dataSchema, requestedSchema,
+        props, baseFile, fileSlice, deletionVector, deletionVectorSupport, shouldUseRecordPosition, Option.empty());
+  }
+
+  private HoodieFileGroupReader<T> newDeletionVectorReader(HoodieReaderContext<T> readerContext, HoodieTableMetaClient metaClient, HoodieSchema dataSchema,
+                                                           HoodieSchema requestedSchema, TypedProperties props, Option<HoodieBaseFile> baseFile,
+                                                           FileSlice fileSlice, Option<DeletionVectorRef> deletionVector,
+                                                           DeletionVectorSupport deletionVectorSupport, boolean shouldUseRecordPosition,
+                                                           Option<InternalSchema> internalSchema) {
+    return deletionVectorReaderBuilder(readerContext, metaClient, dataSchema, requestedSchema, props, baseFile, fileSlice, deletionVector, deletionVectorSupport,
+        shouldUseRecordPosition, internalSchema).build();
+  }
+
+  private HoodieFileGroupReader.HoodieFileGroupReaderBuilder<T> deletionVectorReaderBuilder(
+      HoodieReaderContext<T> readerContext, HoodieTableMetaClient metaClient, HoodieSchema dataSchema,
+      HoodieSchema requestedSchema, TypedProperties props, Option<HoodieBaseFile> baseFile,
+      FileSlice fileSlice, Option<DeletionVectorRef> deletionVector,
+      DeletionVectorSupport deletionVectorSupport, boolean shouldUseRecordPosition,
+      Option<InternalSchema> internalSchema) {
+    return HoodieFileGroupReader.<T>builder()
+        .withReaderContext(readerContext)
+        .withInternalSchemaOpt(internalSchema)
+        .withHoodieTableMetaClient(metaClient)
+        .withLatestCommitTime(metaClient.getActiveTimeline().lastInstant().get().requestedTime())
+        .withBaseFileOption(baseFile)
+        .withLogFiles(fileSlice.getLogFiles())
+        .withPartitionPath(fileSlice.getPartitionPath())
+        .withDataSchema(dataSchema)
+        .withRequestedSchema(requestedSchema)
+        .withProps(props)
+        .withLength(fileSlice.getTotalFileSize())
+        .withShouldUseRecordPosition(shouldUseRecordPosition)
+        .withDeletionVector(deletionVector)
+        .withDeletionVectorSupport(deletionVectorSupport);
+  }
+
+  /**
+   * Returns the number of fields of a record the reader returned.
+   */
+  protected abstract int getFieldCount(T record);
+
+  /**
+   * Batches that are lists of sealed rows. Reading a base file as batches fails, so a read that reaches it fails.
+   */
+  private static final class RowListBatchSupport<T> implements BatchSupport<T, List<T>> {
+    @Override
+    public ClosableIterator<List<T>> readBaseFile(HoodieBaseFile baseFile, HoodieSchema readSchema, boolean applyFilters) {
+      throw new IllegalStateException("The base file is read as raw batches: " + baseFile.getPath());
+    }
+
+    @Override
+    public int numRows(List<T> batch) {
+      return batch.size();
+    }
+
+    @Override
+    public boolean isNullAt(List<T> batch, int column, int row) {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public long getLong(List<T> batch, int column, int row) {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public Object getEngineKey(List<T> batch, int column, int row) {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public Object toEngineKey(String recordKey) {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public T getRow(List<T> batch, int row) {
+      return batch.get(row);
+    }
+
+    @Override
+    public List<T> select(List<T> batch, int numOutputColumns, int numReadColumns, int[] rowIds, int numRows) {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public List<T> toBatch(List<T> rows) {
+      return rows;
+    }
+  }
+
+  /**
+   * Deletion vector support whose read of a deletion vector fails.
+   */
+  private static final class FailingDeletionVectorSupport implements DeletionVectorSupport {
+    private static final String MESSAGE = "The deletion vector could not be read";
+
+    @Override
+    public ResolvedDeletionVectors resolve(String partition, Collection<HoodieBaseFile> baseFiles, HoodieInstant instant) {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public DeletedPositions read(HoodieStorage storage, DeletionVectorRef ref) {
+      throw new HoodieException(MESSAGE);
+    }
+
+    @Override
+    public DeletionVectorWriter newWriter(HoodieStorage storage, StoragePath dvFile) {
+      throw new UnsupportedOperationException("The file group reader does not write deletion vectors");
+    }
+  }
+
+  /**
+   * A deletion vector that holds its deleted positions in memory.
+   */
+  private static class TestDeletionVectorRef implements DeletionVectorRef {
+    private final TreeSet<Long> positions;
+    private final boolean deletesAllRows;
+
+    TestDeletionVectorRef(Set<Long> positions, boolean deletesAllRows) {
+      this.positions = new TreeSet<>(positions);
+      this.deletesAllRows = deletesAllRows;
+    }
+
+    @Override
+    public boolean deletesAllRows() {
+      return deletesAllRows;
+    }
+  }
+
+  /**
+   * Reads the positions of a {@link TestDeletionVectorRef}, and fails to read one that deletes all rows, which the
+   * reader must not read.
+   */
+  private static class TestDeletionVectorSupport implements DeletionVectorSupport {
+    @Override
+    public ResolvedDeletionVectors resolve(String partition, Collection<HoodieBaseFile> baseFiles, HoodieInstant instant) {
+      throw new UnsupportedOperationException("The file group reader does not resolve deletion vectors");
+    }
+
+    @Override
+    public DeletedPositions read(HoodieStorage storage, DeletionVectorRef ref) {
+      TestDeletionVectorRef testRef = (TestDeletionVectorRef) ref;
+      if (testRef.deletesAllRows()) {
+        throw new IllegalStateException("A deletion vector that deletes all rows is not read");
+      }
+      return new DeletedPositions() {
+        @Override
+        public boolean isDeleted(long position) {
+          return testRef.positions.contains(position);
+        }
+      };
+    }
+
+    @Override
+    public DeletionVectorWriter newWriter(HoodieStorage storage, StoragePath dvFile) {
+      throw new UnsupportedOperationException("The file group reader does not write deletion vectors");
+    }
   }
 
   @ParameterizedTest

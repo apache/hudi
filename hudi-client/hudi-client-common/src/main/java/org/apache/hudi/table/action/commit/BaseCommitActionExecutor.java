@@ -23,9 +23,12 @@ import org.apache.hudi.avro.model.HoodieClusteringPlan;
 import org.apache.hudi.client.WriteStatus;
 import org.apache.hudi.client.transaction.TransactionManager;
 import org.apache.hudi.client.transaction.TransactionUtils;
+import org.apache.hudi.common.ResolvedDeletionVectors;
 import org.apache.hudi.common.data.HoodieData;
 import org.apache.hudi.common.engine.HoodieEngineContext;
 import org.apache.hudi.common.engine.TaskContextSupplier;
+import org.apache.hudi.common.model.FileSlice;
+import org.apache.hudi.common.model.HoodieBaseFile;
 import org.apache.hudi.common.model.HoodieCommitMetadata;
 import org.apache.hudi.common.model.HoodieFileGroupId;
 import org.apache.hudi.common.model.HoodieKey;
@@ -50,9 +53,11 @@ import org.apache.hudi.common.util.ReflectionUtils;
 import org.apache.hudi.common.util.StringUtils;
 import org.apache.hudi.common.util.ValidationUtils;
 import org.apache.hudi.common.util.collection.Pair;
+import org.apache.hudi.config.HoodieCompactionConfig;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.exception.HoodieClusteringException;
 import org.apache.hudi.exception.HoodieCommitException;
+import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieIOException;
 import org.apache.hudi.exception.HoodieNotSupportedException;
 import org.apache.hudi.metadata.HoodieMetadataWriteUtils;
@@ -61,6 +66,7 @@ import org.apache.hudi.table.WorkloadProfile;
 import org.apache.hudi.table.WorkloadStat;
 import org.apache.hudi.table.action.BaseActionExecutor;
 import org.apache.hudi.table.action.HoodieWriteMetadata;
+import org.apache.hudi.table.action.TableServiceDeletionVectors;
 import org.apache.hudi.table.action.cluster.strategy.ClusteringExecutionStrategy;
 
 import lombok.extern.slf4j.Slf4j;
@@ -89,6 +95,8 @@ public abstract class BaseCommitActionExecutor<T, I, K, O, R>
   protected Option<TransactionManager> txnManagerOption;
   protected Option<Pair<HoodieInstant, Map<String, String>>> lastCompletedTxn = Option.empty();
   protected Set<String> pendingInflightAndRequestedInstants = Collections.emptySet();
+  // Of the base files the write deletes from, see resolveDeletionVectors
+  protected Option<ResolvedDeletionVectors> deletionVectors = Option.empty();
 
   public BaseCommitActionExecutor(HoodieEngineContext context, HoodieWriteConfig config,
                                   HoodieTable<T, I, K, O> table, String instantTime, WriteOperationType operationType,
@@ -151,6 +159,37 @@ public abstract class BaseCommitActionExecutor<T, I, K, O, R>
         }
       }
     }
+  }
+
+  /**
+   * Resolves the deletion vectors of the base files of the file groups the write deletes from, on a table that keeps
+   * its deletes in deletion vectors. The append handles of the write then replace them.
+   *
+   * @throws HoodieNotSupportedException if such a file group has log files, as a table that had them before deletion
+   *                                     vectors were enabled can: a deletion vector does not delete the rows in them
+   */
+  protected void resolveDeletionVectors(WorkloadProfile profile) {
+    if (!table.getMetaClient().getTableConfig().isDeletionVectorsEnabled() || table.isMetadataTable()) {
+      return;
+    }
+    Map<String, List<HoodieBaseFile>> baseFiles = profile.getPartitionPaths().stream().collect(Collectors.toMap(partitionPath -> partitionPath,
+        partitionPath -> profile.getWorkloadStat(partitionPath).getUpdateLocationToCount().keySet().stream()
+            .map(fileId -> getBaseFileToDeleteFrom(partitionPath, fileId))
+            .collect(Collectors.toList())));
+    deletionVectors = TableServiceDeletionVectors.resolve(table.getMetaClient(), baseFiles);
+  }
+
+  private HoodieBaseFile getBaseFileToDeleteFrom(String partitionPath, String fileId) {
+    Option<FileSlice> fileSlice = table.getSliceView().getLatestFileSlice(partitionPath, fileId);
+    // Change data files hold no rows of the table, and a compaction can leave one next to its base file
+    if (fileSlice.isPresent() && fileSlice.get().getLogFiles().anyMatch(logFile -> !logFile.isCDC())) {
+      throw new HoodieNotSupportedException("Cannot update or delete records of file group " + fileId + " of partition " + partitionPath
+          + " with deletion vectors, since it has log files. Roll back instant " + instantTime + ", compact the table on its own with Spark, "
+          + "for example with the run_compaction procedure and " + HoodieCompactionConfig.INLINE_COMPACT_NUM_DELTA_COMMITS.key()
+          + " set to 1, and retry the write.");
+    }
+    return fileSlice.flatMap(FileSlice::getBaseFile).orElseThrow(() -> new HoodieException(
+        "File group " + fileId + " of partition " + partitionPath + " has no base file to delete rows from"));
   }
 
   /**
@@ -330,11 +369,11 @@ public abstract class BaseCommitActionExecutor<T, I, K, O, R>
     } catch (Exception ex) {
       throw new HoodieSchemaException(ex);
     }
-    HoodieWriteMetadata<HoodieData<WriteStatus>> writeMetadata = (
+    ClusteringExecutionStrategy<T, HoodieData<HoodieRecord<T>>, HoodieData<HoodieKey>, HoodieData<WriteStatus>> strategy =
         (ClusteringExecutionStrategy<T, HoodieData<HoodieRecord<T>>, HoodieData<HoodieKey>, HoodieData<WriteStatus>>)
             ReflectionUtils.loadClass(config.getClusteringExecutionStrategyClass(),
-                new Class<?>[] {HoodieTable.class, HoodieEngineContext.class, HoodieWriteConfig.class}, table, context, config))
-        .performClustering(clusteringPlan, schema.get(), instantTime);
+                new Class<?>[] {HoodieTable.class, HoodieEngineContext.class, HoodieWriteConfig.class}, table, context, config);
+    HoodieWriteMetadata<HoodieData<WriteStatus>> writeMetadata = strategy.performClustering(clusteringPlan, schema.get(), instantTime);
     HoodieData<WriteStatus> writeStatusList = writeMetadata.getWriteStatuses();
     HoodieData<WriteStatus> statuses = updateIndex(writeStatusList, writeMetadata);
     statuses.persist(config.getString(WRITE_STATUS_STORAGE_LEVEL_VALUE), context, HoodieData.HoodieDataCacheKey.of(config.getBasePath(), instantTime));
@@ -344,6 +383,7 @@ public abstract class BaseCommitActionExecutor<T, I, K, O, R>
     log.debug("Create place holder commit metadata for clustering with instant time {}", instantTime);
     HoodieCommitMetadata commitMetadata = CommitUtils.buildMetadata(Collections.emptyList(), Collections.emptyMap(),
         extraMetadata, operationType, schema.get().toString(), getCommitActionType());
+    strategy.getDeletionVectorStateId().ifPresent(commitMetadata::setDeletionVectorStateId);
     writeMetadata.setCommitMetadata(Option.of(commitMetadata));
 
     return writeMetadata;

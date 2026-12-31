@@ -69,7 +69,7 @@ public class HoodieTablePreCommitFileSystemView {
     
     // get new files written by current inflight commit
     Map<String, HoodieBaseFile> newFilesWrittenForPartition = filesWritten.stream()
-        .filter(file -> partitionStr.equals(file.getPartitionPath()))
+        .filter(file -> partitionStr.equals(file.getPartitionPath()) && file.getPath() != null)
         .collect(Collectors.toMap(HoodieWriteStat::getFileId, writeStat -> 
             new HoodieBaseFile(new StoragePath(tableMetaClient.getBasePath(), writeStat.getPath()).toString(), writeStat.getFileId(), preCommitInstantTime, null)));
 
