@@ -19,7 +19,7 @@
 # Tool: metadata | Formats: Hudi | Backends: python | Benefits from Spark: no
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["hudi>=0.7.0"]
+# dependencies = ["hudi==0.7.0"]
 # ///
 """The totals of one commit: records and bytes written, inserts, updates, deletes, write errors
 and the time its writers recorded.
@@ -51,7 +51,7 @@ RUNTIME_FIELDS = ("totalScanTime", "totalCreateTime", "totalUpsertTime")
 def parser():
     p = lt.Parser(prog="commit_write_stats.py", description=__doc__.split("\n\n")[0])
     p.add_path()
-    p.add_argument("--commit", required=True, type=ts.instant_arg,
+    p.add_argument("--commit", required=True, type=lt.instant_time,
                    help="The completed commit's instant time.")
     ts.add_include_archived(p)
     return p

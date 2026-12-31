@@ -35,6 +35,8 @@ import lakehouse_tool as lt
 ARCHIVE_OPTION = "hoodie.internal.timeline.archived.enabled"
 WRITE_ACTIONS = ("commit", "deltacommit", "replacecommit")
 ACTIVE, ARCHIVED = "active", "archived"
+# Partitions that one warning names.
+MAX_NAMED_PARTITIONS = 20
 # The previous commit that a write statistic records for a new file group.
 NULL_COMMIT = "null"
 
@@ -288,6 +290,22 @@ def empty_warning(entry):
 def write_stats(metadata):
     """``partition path -> [write stat]`` of commit metadata (empty for an empty commit)."""
     return (metadata or {}).get("partitionToWriteStats") or {}
+
+
+def replaced_only_warning(entry, metadata, wanted=None):
+    """A warning that names the partitions where the commit replaced files and wrote none, or
+    None. Dropping a partition, or overwriting a table with data for fewer partitions, leaves
+    them without a write statistic. ``wanted``: a partition to look at alone."""
+    written = write_stats(metadata)
+    names = sorted(p for p, ids in ((metadata or {}).get("partitionToReplaceFileIds") or {}).items()
+                   if ids and p not in written and wanted in (None, p.strip("/")))
+    if not names:
+        return None
+    more = len(names) - MAX_NAMED_PARTITIONS
+    return ("Commit %s (%s) replaced files and wrote none in %d partition(s), which have no row: "
+            "%s%s." % (entry.instant, metadata.get("operationType") or entry.action, len(names),
+                       ", ".join("'%s'" % n for n in names[:MAX_NAMED_PARTITIONS]),
+                       " and %d more" % more if more > 0 else ""))
 
 
 def all_stats(partition_to_stats):

@@ -463,6 +463,38 @@ class CommitShowPartitionsTest(ToolCase):
         self.assertEqual(out["rows"], [])
         self.assertTrue(out["warnings"])
 
+    def test_partitions_with_files_replaced_and_none_written_are_named(self):
+        overwrite = commit_metadata(
+            "INSERT_OVERWRITE_TABLE", stat("p=a", "f9", writes=1, inserts=1),
+            replaced={"p=a": ["f1"], "p=b": ["f2"], "p=c": []})
+        dropped = commit_metadata("DELETE_PARTITION",
+                                  replaced={"p=%02d" % i: ["f"] for i in range(22)})
+        dropped["partitionToWriteStats"] = None
+        self.tables["/t/replace"] = FakeSpec(
+            active=[FakeInstant(T1, "replacecommit", "", T1),
+                    FakeInstant(T2, "replacecommit", "", T2)],
+            contents={(T1, "replacecommit", ""): overwrite, (T2, "replacecommit", ""): dropped})
+        path = ("--path", "/t/replace")
+        one = ("Commit %s (INSERT_OVERWRITE_TABLE) replaced files and wrote none in 1 "
+               "partition(s), which have no row: 'p=b'." % T1)
+        many = ("Commit %s (DELETE_PARTITION) replaced files and wrote none in 22 partition(s), "
+                "which have no row: %s and 2 more."
+                % (T2, ", ".join("'p=%02d'" % i for i in range(20))))
+        out = self.ok("commit_showpartitions", *path, "--commit", T1)
+        self.assertEqual(([r[2] for r in out["rows"]], out["warnings"]), (["p=a"], [one]))
+        for tool in ("commit_showpartitions", "commit_showfiles"):
+            with self.subTest(tool):
+                out = self.ok(tool, *path, "--commit", T2)
+                self.assertEqual((out["rows"], out["warnings"]), ([], [many]))
+        out = self.ok("commit_showpartitions", *path, "--latest", "2", "--by-partition")
+        self.assertEqual(out["warnings"][:2], [many, one])
+        for tool in ("commit_showpartitions", "commit_showfiles"):
+            with self.subTest(tool, partition=True):
+                out = self.ok(tool, *path, "--commit", T1, "--partition", "/p=b")
+                self.assertEqual((out["rows"], out["warnings"][0]), ([], one))
+                out = self.ok(tool, *path, "--commit", T1, "--partition", "p=a")
+                self.assertNotIn("warnings", out)
+
     def test_archived_commit_needs_the_flag(self):
         self.error("commit_showpartitions", "INSTANT_NOT_FOUND", "--path", "/t/cow", "--commit",
                    A1)
@@ -618,6 +650,41 @@ class WriteAmplificationTest(ToolCase):
         self.assertTrue(out["warnings"])
         out = self.ok("write_amplification", "--path", "/t/mor", "--include-deltacommits")
         self.assertEqual(out["rows"][0][5], 2.0)
+
+    def test_updates_that_a_compaction_merges_count_once_in_the_total(self):
+        def spec(*commits):
+            return FakeSpec(
+                table_type="MERGE_ON_READ",
+                active=[FakeInstant(t, action, "", t) for t, action, *_ in commits],
+                contents={(t, action, ""): commit_metadata(
+                    op, stat("p", "f", prev=A1, writes=writes, updates=updates, nbytes=writes))
+                    for t, action, op, writes, updates in commits})
+        self.tables["/t/mor"] = spec((T1, "deltacommit", "UPSERT", 100, 100),
+                                     (T2, "deltacommit", "LOG_COMPACT", 100, 100),
+                                     (T3, "commit", "COMPACT", 10000, 100),
+                                     (T4, "replacecommit", "CLUSTER", 50, 0))
+        path = ("--path", "/t/mor")
+        out = self.ok("write_amplification", *path, "--include-deltacommits")
+        self.assertEqual([r[2] for r in out["rows"]], [0, 100, 100, 100, 100])
+        self.assertEqual(out["rows"][-1], ["Total", None, 100, 10250, 10250, 102.5, 103])
+        self.assertNotIn("warnings", out)
+        # without the flag the compaction is the only one to count them
+        out = self.ok("write_amplification", *path)
+        self.assertEqual(out["rows"][-1][2:4], [100, 10050])
+        self.assertNotIn("warnings", out)
+        for narrowed in (["--start", T1], ["--start", T3], ["--limit", "2"]):
+            with self.subTest(narrowed):
+                out = self.ok("write_amplification", *path, "--include-deltacommits", *narrowed)
+                self.assertIn("may have merged delta commits that are not listed",
+                              out["warnings"][0])
+        self.assertIsNone(out["rows"][-1][5], "no update is listed")
+        out = self.ok("write_amplification", *path, "--include-deltacommits", "--limit", "1")
+        self.assertNotIn("warnings", out, "no compaction is listed")
+        # the delta commits before the first compaction are archived
+        self.tables["/t/mor"] = spec((T3, "commit", "COMPACT", 10000, 100),
+                                     (T4, "deltacommit", "UPSERT", 10, 10))
+        out = self.ok("write_amplification", *path, "--include-deltacommits")
+        self.assertEqual(len(out["warnings"]), 1)
 
     def test_factor_rounds_as_stats_wa(self):
         import write_amplification as wa

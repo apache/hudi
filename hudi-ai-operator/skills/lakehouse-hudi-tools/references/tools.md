@@ -293,7 +293,11 @@ uv run "$HUDI/commit_showfiles.py" --path "$path" --commit "$instant" [--partiti
 `total_records_inserted`, `total_records_updated`, `total_records_deleted`,
 `total_bytes_written`, `total_errors`, `file_size`.
 
-**Reading it.** A `previous_commit` of `"null"`, the string, marks a new file group.
+**Reading it.** For a base file, `previous_commit` is the previous version of the file group, or
+`"null"`, the string, for a new one. For a log file of a delta commit do not read it as history:
+on table version 8 or later without CDC it is the delta commit itself, and it is never `"null"`,
+even for a new file group. A commit that replaced files and wrote none in a partition, such as a
+dropped partition, has no row for it; a warning names it.
 `INSTANT_NOT_FOUND` says whether the instant is still pending or is not there; an older commit
 needs `--include-archived`. `TABLE_NOT_READABLE` means that the commit's metadata cannot be read.
 A warning says when the commit wrote nothing in `--partition`.
@@ -316,7 +320,10 @@ per partition instead, those written by most commits first: `partition`, `commit
 
 **Reading it.** Use `--latest N --by-partition` for "which partitions do recent commits touch"; a
 warning names the commits it covers. `total_records_updated` counts updates in existing file
-groups only, as the procedure does. One commit that cannot be read fails the call with
+groups only, as the procedure does. A new file group that starts with a log file counts under
+`total_files_updated`, also as in the procedure. A partition where a commit replaced files and
+wrote none has no row: `DELETE_PARTITION` drops one, `INSERT OVERWRITE` of a table can empty one.
+A warning names them, so read it before saying which partitions were touched. One commit that cannot be read fails the call with
 `TABLE_NOT_READABLE`: leave it out and call again. `INSTANT_NOT_FOUND` is as in
 `commit_showfiles.py`.
 
@@ -356,6 +363,10 @@ uv run "$HUDI/write_amplification.py" --path "$path" [--include-deltacommits] [-
 
 **Reading it.** The factor is null, not zero, when a commit updated nothing; such a commit's
 records still count in `Total`. Delta commits are left out unless `--include-deltacommits` is
-passed, so on a merge-on-read table the default shows compactions and clusterings only. `--limit`
+passed, so on a merge-on-read table the default shows compactions and clusterings only. With it,
+an update is counted by its delta commit and again by the compaction that merges it, so `Total`
+leaves out the updates of compactions and log compactions and keeps their records and bytes: it
+is then not the sum of the `total_upserted` column. A warning says when delta commits that a
+listed compaction merged may be missing, as with `--start` or `--limit`. `--limit`
 counts commits: the `Total` row is extra and covers only the commits listed. One commit that
 cannot be read fails the call with `TABLE_NOT_READABLE`; narrow it with `--start` and `--end`.

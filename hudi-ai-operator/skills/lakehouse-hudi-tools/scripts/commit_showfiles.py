@@ -19,14 +19,17 @@
 # Tool: metadata | Formats: Hudi | Backends: python | Benefits from Spark: no
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["hudi>=0.7.0"]
+# dependencies = ["hudi==0.7.0"]
 # ///
 """For one commit, the files it wrote in each partition.
 
 One row per write statistic of the commit, ordered by partition and then file id: the file
-written, its size, the records written, inserted, updated and deleted, and the previous version
-of the file group (``previous_commit`` is the string ``"null"`` for a new file group, as the
-commit metadata stores it, not a JSON null).
+written, its size, the records written, inserted, updated and deleted, and ``previous_commit``
+as the commit metadata stores it. For a base file that is the previous version of the file
+group, or the string ``"null"``, not a JSON null, for a new file group. For a log file of a
+delta commit it is not the file group's history: on table version 8 or later without CDC it is
+the delta commit itself, otherwise the base instant of the file slice, and for a new file group
+the delta commit, never ``"null"``.
 
 Replaces hudi-cli ``commit showfiles``; matches the Spark SQL procedure ``show_commit_files``,
 which lists the same rows in the order of a Java hash map.
@@ -46,7 +49,7 @@ COLUMNS = ["action", "partition", "file_id", "path", "previous_commit", "previou
 def parser():
     p = lt.Parser(prog="commit_showfiles.py", description=__doc__.split("\n\n")[0])
     p.add_path()
-    p.add_argument("--commit", required=True, type=ts.instant_arg,
+    p.add_argument("--commit", required=True, type=lt.instant_time,
                    help="The completed commit's instant time.")
     p.add_argument("--partition", default=None,
                    help="Keep this partition only ('' for a table with no partitions).")
@@ -76,6 +79,10 @@ def execute(args):
     metadata = ts.read_metadata(timeline, entry)
     rows = file_rows(entry.action, metadata)
     warnings = [] if metadata is not None else [ts.empty_warning(entry)]
+    replaced = ts.replaced_only_warning(entry, metadata, args.partition and
+                                        args.partition.strip("/"))
+    if replaced:
+        warnings.append(replaced)
     if args.partition is not None:
         wanted = args.partition.strip("/")
         rows = [r for r in rows if r[1].strip("/") == wanted]

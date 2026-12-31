@@ -19,7 +19,7 @@
 # Tool: metadata | Formats: Hudi | Backends: python | Benefits from Spark: no
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["hudi>=0.7.0"]
+# dependencies = ["hudi==0.7.0"]
 # ///
 """Write amplification per commit: records and bytes written against records updated.
 
@@ -33,6 +33,10 @@ As the Spark SQL procedure ``stats_wa``, only commit and replace commit instants
 (``getCommitAndReplaceTimeline``): on a merge-on-read table those are compactions and
 clusterings, and its delta commits are left out unless --include-deltacommits is passed. The
 procedure formats the factor as a string and gives "0" with no updates.
+
+With --include-deltacommits an update that went to a log file is counted by its delta commit and
+again by the compaction, or log compaction, that merges it. The ``Total`` then leaves out the
+updates of those two, and keeps their records and bytes, so that it gives what each update cost.
 
 Replaces hudi-cli ``stats wa``; matches ``stats_wa``.
 """
@@ -48,6 +52,8 @@ COMMAND = "write_amplification"
 COLUMNS = ["instant", "action", "total_upserted", "total_written", "total_bytes_written",
            "write_amplification_factor", "bytes_per_upserted_record"]
 TOTAL_ROW = "Total"
+# Operations that write again the updates of the delta commits they merge.
+MERGING_OPERATIONS = ("COMPACT", "LOG_COMPACT")
 
 
 def parser():
@@ -86,6 +92,18 @@ def row(instant, action, upserted, written, written_bytes):
             per_record(written_bytes, upserted)]
 
 
+def unlisted_updates_warning(entries, merging, narrowed):
+    """A warning when a listed compaction may have merged delta commits that are not listed: the
+    Total then has its records without those updates. ``narrowed``: older commits were left out."""
+    writes = [e.instant for e in entries if e.action == "deltacommit" and e not in merging]
+    if not merging or (not narrowed and writes
+                       and min(writes) < min(e.instant for e in merging)):
+        return None
+    return ("The compactions listed may have merged delta commits that are not listed: the Total "
+            "has the records of those compactions without the updates, so its factor can be too "
+            "high. List the whole timeline, with --include-archived, for a complete Total.")
+
+
 def execute(args):
     ts.check_window(args.start, args.end)
     table = ts.open_table(args.path, archived=args.include_archived)
@@ -97,7 +115,7 @@ def execute(args):
     total = len(entries)
     if args.limit is not None:
         entries = entries[:args.limit]
-    rows, sums, empty = [], [0, 0, 0], []
+    rows, sums, empty, merging = [], [0, 0, 0], [], []
     for entry in entries:
         metadata = ts.read_metadata(timeline, entry)
         if metadata is None:
@@ -105,8 +123,16 @@ def execute(args):
         totals = ts.commit_totals(metadata)
         values = [totals["updates"], totals["records"], totals["bytes"]]
         rows.append(row(entry.instant, entry.action, *values))
+        if args.include_deltacommits and \
+                (metadata or {}).get("operationType") in MERGING_OPERATIONS:
+            merging.append(entry)
+            values[0] = 0  # its delta commits have counted these updates
         sums = [a + b for a, b in zip(sums, values)]
     warnings = empty
+    unlisted = unlisted_updates_warning(entries, merging,
+                                        args.start is not None or total > len(entries))
+    if unlisted:
+        warnings.append(unlisted)
     if not entries:
         warnings.append("No completed commit or replace commit to measure%s."
                         % ("" if args.include_deltacommits else
