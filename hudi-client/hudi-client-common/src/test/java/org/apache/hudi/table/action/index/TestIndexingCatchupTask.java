@@ -45,6 +45,7 @@ import org.apache.hudi.table.HoodieTable;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mock;
 import org.mockito.MockedStatic;
@@ -67,6 +68,7 @@ import static org.junit.jupiter.api.Assertions.fail;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -285,30 +287,37 @@ public class TestIndexingCatchupTask {
   }
 
   @Test
-  public void testRunUpdatesCleanRestoreAndRollbackActions() throws IOException {
+  public void testRunUpdatesCleanAndRollbackActions() throws IOException {
     HoodieInstant clean = INSTANT_GENERATOR.createNewInstant(HoodieInstant.State.COMPLETED, HoodieTimeline.CLEAN_ACTION, "002");
-    HoodieInstant restore = INSTANT_GENERATOR.createNewInstant(HoodieInstant.State.COMPLETED, HoodieTimeline.RESTORE_ACTION, "003");
     HoodieInstant rollback = INSTANT_GENERATOR.createNewInstant(HoodieInstant.State.COMPLETED, HoodieTimeline.ROLLBACK_ACTION, "004");
     stubNoCompletedMetadataInstant();
     HoodieCleanMetadata cleanMetadata = mock(HoodieCleanMetadata.class);
-    HoodieRestoreMetadata restoreMetadata = mock(HoodieRestoreMetadata.class);
     HoodieRollbackMetadata rollbackMetadata = mock(HoodieRollbackMetadata.class);
     HoodieActiveTimeline activeTimeline = mock(HoodieActiveTimeline.class);
     when(metaClient.getActiveTimeline()).thenReturn(activeTimeline);
-    when(activeTimeline.readRestoreMetadata(restore)).thenReturn(restoreMetadata);
     when(activeTimeline.readRollbackMetadata(rollback)).thenReturn(rollbackMetadata);
 
     try (MockedStatic<CleanerUtils> cleanerUtils = mockStatic(CleanerUtils.class)) {
       cleanerUtils.when(() -> CleanerUtils.getCleanerMetadata(metaClient, clean)).thenReturn(cleanMetadata);
-      runningTask(clean, restore, rollback).run();
+      runningTask(clean, rollback).run();
     }
 
     verify(metadataWriter).update(cleanMetadata, "002");
-    verify(metadataWriter).update(restoreMetadata, "003");
     verify(metadataWriter).update(rollbackMetadata, "004");
     verify(transactionManager).endStateChange(Option.of(clean));
-    verify(transactionManager).endStateChange(Option.of(restore));
     verify(transactionManager).endStateChange(Option.of(rollback));
+  }
+
+  @ParameterizedTest
+  @EnumSource(value = HoodieInstant.State.class, names = {"REQUESTED", "INFLIGHT", "COMPLETED"})
+  public void testRunRejectsOverlappingRestoreWithoutReplaying(HoodieInstant.State restoreState) {
+    HoodieInstant restore = INSTANT_GENERATOR.createNewInstant(restoreState, HoodieTimeline.RESTORE_ACTION, "003");
+    RunningIndexingCatchupTask task = new RunningIndexingCatchupTask(
+        metadataWriter, Collections.singletonList(restore), Collections.singleton("003"), metaClient, metadataMetaClient,
+        transactionManager, "001", engineContext, table, heartbeatClient);
+
+    assertThrows(HoodieIndexException.class, task::run);
+    verify(metadataWriter, never()).update(any(HoodieRestoreMetadata.class), any());
   }
 
   /**

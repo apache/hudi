@@ -29,7 +29,7 @@ import org.apache.hudi.common.testutils.{HoodieTestDataGenerator, HoodieTestUtil
 import org.apache.hudi.common.testutils.HoodieTestDataGenerator.recordsToStrings
 import org.apache.hudi.config.{HoodieClusteringConfig, HoodieCompactionConfig, HoodieWriteConfig}
 import org.apache.hudi.hadoop.fs.HadoopFSUtils
-import org.apache.hudi.metadata.{HoodieIndexVersion, SecondaryIndexKeyUtils}
+import org.apache.hudi.metadata.{HoodieIndexVersion, HoodieTableMetadata, MetadataPartitionType, SecondaryIndexKeyUtils}
 import org.apache.hudi.metadata.HoodieMetadataPayload.SECONDARY_INDEX_RECORD_KEY_SEPARATOR
 import org.apache.hudi.metadata.HoodieTableMetadataUtil.PARTITION_NAME_SECONDARY_INDEX
 import org.apache.hudi.storage.StoragePath
@@ -1273,6 +1273,124 @@ class TestSecondaryIndex extends HoodieSparkSqlTestBase with ExclusiveSuite {
           Seq(1, "a1", 10, 100, 1000),
           Seq(2, "a2", 20, 200, 1001)
         )
+      }
+    }
+  }
+
+  test("Test Create Secondary Index after Savepoint Restore") {
+    withTempDir { tmp =>
+      Seq(false, true).foreach { withPendingClean =>
+        val tableName = generateTableName
+        val basePath = s"${tmp.getCanonicalPath}/$tableName"
+        withSQLConf("hoodie.clean.automatic" -> "false") {
+          spark.sql(
+            s"""
+               |create table $tableName (
+               |  id string,
+               |  city string,
+               |  ts bigint,
+               |  p string
+               |) using hudi
+               | partitioned by (p)
+               | tblproperties (
+               |  type = 'cow',
+               |  primaryKey = 'id',
+               |  preCombineField = 'ts',
+               |  'hoodie.metadata.global.record.level.index.enable' = 'true'
+               | )
+               | location '$basePath'
+             """.stripMargin)
+
+          spark.sql(s"insert into $tableName values ('a', 'oslo', 1, 'x'), ('b', 'rome', 1, 'y')")
+          spark.sql(s"update $tableName set ts = 2 where id = 'a'")
+
+          val metaClient = HoodieTableMetaClient.builder()
+            .setBasePath(basePath)
+            .setConf(HoodieTestUtils.getDefaultStorageConf)
+            .build()
+
+          if (withPendingClean) {
+            spark.sql(s"update $tableName set ts = 3 where id = 'a'")
+            spark.sql(s"call run_clean(table => '$tableName', retain_commits => 1)")
+            // Remove the completed clean instant to simulate a clean job killed before completion.
+            val completedCleans = metaClient.reloadActiveTimeline().getCleanerTimeline
+              .filterCompletedInstants().getInstants.asScala
+            assertTrue(completedCleans.nonEmpty)
+            completedCleans.foreach(metaClient.getActiveTimeline.deleteInstantFileIfExists)
+            spark.sql(s"update $tableName set ts = 4 where id = 'b'")
+          }
+
+          val savepointCommit = metaClient.reloadActiveTimeline().getCommitsTimeline
+            .filterCompletedInstants().lastInstant().get().requestedTime()
+          spark.sql(s"call create_savepoint(table => '$tableName', commit_time => '$savepointCommit')")
+          spark.sql(s"update $tableName set city = 'lima' where id = 'b'")
+          spark.sql(s"call rollback_to_savepoint(table => '$tableName', instant_time => '$savepointCommit')")
+
+          if (withPendingClean) {
+            spark.sql(s"insert into $tableName values ('c', 'kyiv', 5, 'z')")
+          }
+
+          val mdtMetaClient = HoodieTableMetaClient.builder()
+            .setBasePath(HoodieTableMetadata.getMetadataTableBasePath(basePath))
+            .setConf(HoodieTestUtils.getDefaultStorageConf)
+            .build()
+          val mdtRestoresBeforeIndex = mdtMetaClient.reloadActiveTimeline()
+            .getRestoreTimeline.filterCompletedInstants().countInstants()
+          assertEquals(1, mdtRestoresBeforeIndex)
+
+          spark.sql(s"create index idx_city on $tableName (city)")
+
+          // Catch-up must not replay the already-applied restore into the metadata table.
+          assertEquals(mdtRestoresBeforeIndex,
+            mdtMetaClient.reloadActiveTimeline().getRestoreTimeline.filterCompletedInstants().countInstants())
+
+          metaClient.reloadTableConfig()
+          val completedPartitions = metaClient.getTableConfig.getMetadataPartitions
+          assertTrue(completedPartitions.contains("secondary_index_idx_city"))
+          assertTrue(completedPartitions.contains(MetadataPartitionType.PARTITION_STATS.getPartitionPath))
+
+          val expectedKeys = if (withPendingClean) {
+            Set(
+              s"oslo${SECONDARY_INDEX_RECORD_KEY_SEPARATOR}a",
+              s"rome${SECONDARY_INDEX_RECORD_KEY_SEPARATOR}b",
+              s"kyiv${SECONDARY_INDEX_RECORD_KEY_SEPARATOR}c")
+          } else {
+            Set(
+              s"oslo${SECONDARY_INDEX_RECORD_KEY_SEPARATOR}a",
+              s"rome${SECONDARY_INDEX_RECORD_KEY_SEPARATOR}b")
+          }
+          val actualKeys = spark.sql(s"select key from hudi_metadata('$basePath') where type = 7")
+            .collect().map(_.getString(0)).toSet
+          assertEquals(expectedKeys, actualKeys)
+
+          val expectedRows = if (withPendingClean) {
+            Seq(("a", "oslo"), ("b", "rome"), ("c", "kyiv"))
+          } else {
+            Seq(("a", "oslo"), ("b", "rome"))
+          }
+          Seq("true", "false").foreach { metadataEnabled =>
+            val rows = spark.read.format("hudi")
+              .option(HoodieMetadataConfig.ENABLE.key, metadataEnabled)
+              .option(DataSourceReadOptions.ENABLE_DATA_SKIPPING.key, "false")
+              .load(basePath)
+              .collect()
+              .map(r => (r.getAs[String]("id"), r.getAs[String]("city")))
+              .sortBy(_._1)
+              .toSeq
+            assertEquals(expectedRows, rows, s"Mismatch with hoodie.metadata.enable=$metadataEnabled")
+          }
+
+          withSQLConf(DataSourceReadOptions.ENABLE_DATA_SKIPPING.key -> "true") {
+            checkAnswer(s"select id, city from $tableName where city = 'rome'")(Seq("b", "rome"))
+            if (withPendingClean) {
+              checkAnswer(s"select id, city from $tableName where city = 'kyiv'")(Seq("c", "kyiv"))
+            }
+          }
+
+          // Subsequent writes must succeed against the newly created secondary index.
+          spark.sql(s"update $tableName set ts = 9 where id = 'a'")
+          checkAnswer(s"select id, city, ts from $tableName where id = 'a'")(Seq("a", "oslo", 9L))
+        }
       }
     }
   }

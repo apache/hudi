@@ -20,7 +20,6 @@
 package org.apache.hudi.table.action.index;
 
 import org.apache.hudi.avro.model.HoodieCleanMetadata;
-import org.apache.hudi.avro.model.HoodieRestoreMetadata;
 import org.apache.hudi.avro.model.HoodieRollbackMetadata;
 import org.apache.hudi.client.heartbeat.HoodieHeartbeatClient;
 import org.apache.hudi.client.transaction.TransactionManager;
@@ -91,6 +90,12 @@ public abstract class AbstractIndexingCatchupTask implements IndexingCatchupTask
   @Override
   public void run() {
     for (HoodieInstant instant : instantsToIndex) {
+      // Restores completed before index building are filtered out by RunIndexActionExecutor; any restore
+      // reaching catch-up overlapped with the build and must not be replayed into the metadata table.
+      if (RESTORE_ACTION.equals(instant.getAction())) {
+        throw new HoodieIndexException(String.format(
+            "Restore instant %s overlapped with index building; aborting catch-up so indexing can be restarted.", instant));
+      }
       // Already caught up to this instant, or no heartbeat, or heartbeat expired for this instant
       if (awaitInstantCaughtUp(instant)) {
         continue;
@@ -117,10 +122,6 @@ public abstract class AbstractIndexingCatchupTask implements IndexingCatchupTask
             case CLEAN_ACTION:
               HoodieCleanMetadata cleanMetadata = CleanerUtils.getCleanerMetadata(metaClient, instant);
               metadataWriter.update(cleanMetadata, instant.requestedTime());
-              break;
-            case RESTORE_ACTION:
-              HoodieRestoreMetadata restoreMetadata = metaClient.getActiveTimeline().readRestoreMetadata(instant);
-              metadataWriter.update(restoreMetadata, instant.requestedTime());
               break;
             case ROLLBACK_ACTION:
               HoodieRollbackMetadata rollbackMetadata = metaClient.getActiveTimeline().readRollbackMetadata(instant);

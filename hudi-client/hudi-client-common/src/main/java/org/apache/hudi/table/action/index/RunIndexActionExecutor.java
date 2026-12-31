@@ -27,7 +27,9 @@ import org.apache.hudi.client.transaction.TransactionManager;
 import org.apache.hudi.common.engine.HoodieEngineContext;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
+import org.apache.hudi.common.table.timeline.HoodieActiveTimeline;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
+import org.apache.hudi.common.table.timeline.HoodieTimeline;
 import org.apache.hudi.common.util.CollectionUtils;
 import org.apache.hudi.common.util.HoodieTimer;
 import org.apache.hudi.common.util.Option;
@@ -46,6 +48,7 @@ import lombok.extern.slf4j.Slf4j;
 import java.io.IOException;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
@@ -115,6 +118,9 @@ public class RunIndexActionExecutor<T, I, K, O> extends BaseActionExecutor<T, I,
       throw new HoodieIndexException("Failed to read the index plan for instant: " + indexInstant);
     }
     List<HoodieIndexPartitionInfo> indexPartitionInfos = indexPlan.getIndexPartitionInfos();
+    Set<String> requestedPartitions = indexPartitionInfos == null
+        ? Collections.emptySet()
+        : indexPartitionInfos.stream().map(HoodieIndexPartitionInfo::getMetadataPartitionPath).collect(Collectors.toSet());
     try {
       if (indexPartitionInfos == null || indexPartitionInfos.isEmpty()) {
         throw new HoodieIndexException(String.format("No partitions to index for instant: %s", instantTime));
@@ -127,12 +133,15 @@ public class RunIndexActionExecutor<T, I, K, O> extends BaseActionExecutor<T, I,
       }
       // ensure the metadata partitions for the requested indexes are not already available (or inflight)
       Set<String> indexesInflightOrCompleted = getInflightAndCompletedMetadataPartitions(table.getMetaClient().getTableConfig());
-      Set<String> requestedPartitions = indexPartitionInfos.stream()
-          .map(HoodieIndexPartitionInfo::getMetadataPartitionPath).collect(Collectors.toSet());
-      requestedPartitions.retainAll(indexesInflightOrCompleted);
-      if (!firstTimeInitializingMetadataTable && !requestedPartitions.isEmpty()) {
-        throw new HoodieIndexException(String.format("Following partitions already exist or inflight: %s", requestedPartitions));
+      Set<String> existingPartitions = new HashSet<>(requestedPartitions);
+      existingPartitions.retainAll(indexesInflightOrCompleted);
+      if (!firstTimeInitializingMetadataTable && !existingPartitions.isEmpty()) {
+        throw new HoodieIndexException(String.format("Following partitions already exist or inflight: %s", existingPartitions));
       }
+
+      // Snapshot completed restores before reading table state so catch-up skips already-applied restores
+      // and aborts if a new restore overlaps index building.
+      Set<String> completedRestoresBeforeBuild = captureCompletedRestoresBeforeBuild(!firstTimeInitializingMetadataTable);
 
       // transition requested indexInstant to inflight
       table.getActiveTimeline().transitionIndexRequestedToInflight(indexInstant);
@@ -150,7 +159,7 @@ public class RunIndexActionExecutor<T, I, K, O> extends BaseActionExecutor<T, I,
           metrics.ifPresent(m -> m.updateMetrics(HoodieMetadataMetrics.INITIALIZE_STR, timer.endTimer()));
 
           // get remaining instants to catchup
-          List<HoodieInstant> instantsToCatchup = getInstantsToCatchup(indexUptoInstant);
+          List<HoodieInstant> instantsToCatchup = getInstantsToCatchup(indexUptoInstant, completedRestoresBeforeBuild);
           log.info("Total remaining instants to index: {}", instantsToCatchup.size());
 
           // reconcile with metadata table timeline
@@ -172,6 +181,8 @@ public class RunIndexActionExecutor<T, I, K, O> extends BaseActionExecutor<T, I,
                   currentCaughtupInstant,
                   Collections.emptyMap()))
               .collect(Collectors.toList());
+        } catch (OverlappingRestoreException e) {
+          throw e;
         } catch (Exception e) {
           throw new HoodieMetadataException("Failed to index partition " + Arrays.toString(indexPartitionInfos.stream()
               .map(HoodieIndexPartitionInfo::getMetadataPartitionPath).collect(Collectors.toList()).toArray()), e);
@@ -198,27 +209,36 @@ public class RunIndexActionExecutor<T, I, K, O> extends BaseActionExecutor<T, I,
 
       HoodieIndexCommitMetadata indexCommitMetadata = HoodieIndexCommitMetadata.newBuilder()
           .setVersion(LATEST_INDEX_COMMIT_METADATA_VERSION).setIndexPartitionInfos(finalIndexPartitionInfos).build();
-      updateTableConfigAndTimeline(indexInstant, finalIndexPartitionInfos, indexCommitMetadata);
+      updateTableConfigAndTimeline(indexInstant, finalIndexPartitionInfos, indexCommitMetadata, completedRestoresBeforeBuild);
       return Option.of(indexCommitMetadata);
+    } catch (OverlappingRestoreException e) {
+      abort(indexInstant, requestedPartitions, true);
+      throw new HoodieIndexException(e.getMessage());
     } catch (IOException e) {
       // abort gracefully
-      abort(indexInstant, indexPartitionInfos.stream().map(HoodieIndexPartitionInfo::getMetadataPartitionPath).collect(Collectors.toSet()));
+      abort(indexInstant, requestedPartitions, false);
       throw new HoodieIndexException(String.format("Unable to index instant: %s", indexInstant));
     }
   }
 
-  private void abort(HoodieInstant indexInstant, Set<String> requestedPartitions) {
-    Set<String> inflightPartitions = getInflightMetadataPartitions(table.getMetaClient().getTableConfig());
-    Set<String> completedPartitions = table.getMetaClient().getTableConfig().getMetadataPartitions();
-    // update table config
-    requestedPartitions.forEach(partition -> {
-      inflightPartitions.remove(partition);
-      completedPartitions.remove(partition);
-    });
-    table.getMetaClient().getTableConfig().setValue(TABLE_METADATA_PARTITIONS_INFLIGHT.key(), String.join(",", inflightPartitions));
-    table.getMetaClient().getTableConfig().setValue(TABLE_METADATA_PARTITIONS.key(), String.join(",", completedPartitions));
-    HoodieTableConfig.update(table.getStorage(),
-        table.getMetaClient().getMetaPath(), table.getMetaClient().getTableConfig().getProps());
+  private void abort(HoodieInstant indexInstant, Set<String> requestedPartitions, boolean deleteRequestedInstant) {
+    try {
+      txnManager.beginStateChange(Option.of(indexInstant), Option.empty());
+      table.getMetaClient().reloadTableConfig();
+      Set<String> inflightPartitions = getInflightMetadataPartitions(table.getMetaClient().getTableConfig());
+      Set<String> completedPartitions = table.getMetaClient().getTableConfig().getMetadataPartitions();
+      // update table config
+      requestedPartitions.forEach(partition -> {
+        inflightPartitions.remove(partition);
+        completedPartitions.remove(partition);
+      });
+      table.getMetaClient().getTableConfig().setValue(TABLE_METADATA_PARTITIONS_INFLIGHT.key(), String.join(",", inflightPartitions));
+      table.getMetaClient().getTableConfig().setValue(TABLE_METADATA_PARTITIONS.key(), String.join(",", completedPartitions));
+      HoodieTableConfig.update(table.getStorage(),
+          table.getMetaClient().getMetaPath(), table.getMetaClient().getTableConfig().getProps());
+    } finally {
+      txnManager.endStateChange(Option.of(indexInstant));
+    }
 
     // delete metadata partition
     requestedPartitions.forEach(partition -> {
@@ -228,14 +248,53 @@ public class RunIndexActionExecutor<T, I, K, O> extends BaseActionExecutor<T, I,
     });
 
     // delete inflight instant
-    table.getMetaClient().reloadActiveTimeline().deleteInstantFileIfExists(instantGenerator.getIndexInflightInstant(indexInstant.requestedTime()));
+    HoodieActiveTimeline activeTimeline = table.getMetaClient().reloadActiveTimeline();
+    activeTimeline.deleteInstantFileIfExists(instantGenerator.getIndexInflightInstant(indexInstant.requestedTime()));
+    if (deleteRequestedInstant) {
+      activeTimeline.deleteInstantFileIfExists(instantGenerator.getIndexRequestedInstant(indexInstant.requestedTime()));
+    }
   }
 
-  private List<HoodieInstant> getInstantsToCatchup(String indexUptoInstant) {
+  private Set<String> captureCompletedRestoresBeforeBuild(boolean includeArchivedTimeline) {
+    HoodieActiveTimeline activeTimeline = table.getMetaClient().reloadActiveTimeline();
+    HoodieTimeline activeRestoreTimeline = activeTimeline.getRestoreTimeline();
+    HoodieTimeline pendingRestores = activeRestoreTimeline.filterInflightsAndRequested();
+    if (!pendingRestores.empty()) {
+      throw new HoodieIndexException(String.format(
+          "Cannot run indexing while restore is in progress. Pending restores: %s",
+          pendingRestores.getInstantsAsStream().map(HoodieInstant::requestedTime).collect(Collectors.toList())));
+    }
+    Set<String> completedRestores = activeRestoreTimeline.filterCompletedInstants()
+        .getInstantsAsStream()
+        .map(HoodieInstant::requestedTime)
+        .collect(Collectors.toSet());
+    if (includeArchivedTimeline) {
+      table.getMetaClient().getArchivedTimeline().getInstantsAsStream()
+          .filter(i -> RESTORE_ACTION.equals(i.getAction()) && i.isCompleted())
+          .map(HoodieInstant::requestedTime)
+          .forEach(completedRestores::add);
+    }
+    return completedRestores;
+  }
+
+  private void validateNoOverlappingRestore(Set<String> completedRestoresBeforeBuild, HoodieActiveTimeline activeTimeline) {
+    List<HoodieInstant> overlappingRestores = activeTimeline.getRestoreTimeline().getInstantsAsStream()
+        .filter(i -> !i.isCompleted() || !completedRestoresBeforeBuild.contains(i.requestedTime()))
+        .collect(Collectors.toList());
+    if (!overlappingRestores.isEmpty()) {
+      throw new OverlappingRestoreException(String.format(
+          "Restore %s overlapped with index building for instant %s; aborting so indexing can be restarted.",
+          overlappingRestores, instantTime));
+    }
+  }
+
+  private List<HoodieInstant> getInstantsToCatchup(String indexUptoInstant, Set<String> completedRestoresBeforeBuild) {
     // since only write timeline was considered while scheduling index, which gives us the indexUpto instant
     // here we consider other valid actions to pick catchupStart instant
     Set<String> validActions = CollectionUtils.createSet(CLEAN_ACTION, RESTORE_ACTION, ROLLBACK_ACTION);
-    Option<HoodieInstant> catchupStartInstant = table.getMetaClient().reloadActiveTimeline()
+    HoodieActiveTimeline activeTimeline = table.getMetaClient().reloadActiveTimeline();
+    validateNoOverlappingRestore(completedRestoresBeforeBuild, activeTimeline);
+    Option<HoodieInstant> catchupStartInstant = activeTimeline
         .getTimelineOfActions(validActions)
         .filterInflightsAndRequested()
         .findInstantsBefore(indexUptoInstant)
@@ -247,7 +306,11 @@ public class RunIndexActionExecutor<T, I, K, O> extends BaseActionExecutor<T, I,
     } else {
       instantsToIndex = getRemainingArchivedAndActiveInstantsSince(indexUptoInstant, table.getMetaClient());
     }
-    return instantsToIndex;
+    // Restores completed before index building started were already applied to the metadata table.
+    // Replaying them would roll back the newly built index and commits completed after the restore.
+    return instantsToIndex.stream()
+        .filter(i -> !(RESTORE_ACTION.equals(i.getAction()) && i.isCompleted() && completedRestoresBeforeBuild.contains(i.requestedTime())))
+        .collect(Collectors.toList());
   }
 
   private HoodieInstant validateAndGetIndexInstant() {
@@ -266,10 +329,13 @@ public class RunIndexActionExecutor<T, I, K, O> extends BaseActionExecutor<T, I,
 
   private void updateTableConfigAndTimeline(HoodieInstant indexInstant,
                                             List<HoodieIndexPartitionInfo> finalIndexPartitionInfos,
-                                            HoodieIndexCommitMetadata indexCommitMetadata) throws IOException {
+                                            HoodieIndexCommitMetadata indexCommitMetadata,
+                                            Set<String> completedRestoresBeforeBuild) throws IOException {
     try {
       // update the table config and timeline in a lock as there could be another indexer running
       txnManager.beginStateChange(Option.of(indexInstant), Option.empty());
+      validateNoOverlappingRestore(completedRestoresBeforeBuild, table.getMetaClient().reloadActiveTimeline());
+      table.getMetaClient().reloadTableConfig();
       updateMetadataPartitionsTableConfig(table.getMetaClient(),
           finalIndexPartitionInfos.stream().map(HoodieIndexPartitionInfo::getMetadataPartitionPath).collect(Collectors.toSet()));
       table.getActiveTimeline().saveAsComplete(false, instantGenerator.createNewInstant(HoodieInstant.State.INFLIGHT, INDEXING_ACTION, indexInstant.requestedTime()),
@@ -328,5 +394,11 @@ public class RunIndexActionExecutor<T, I, K, O> extends BaseActionExecutor<T, I,
     metadataPartitions.forEach(metadataPartition -> {
       metaClient.getTableConfig().setMetadataPartitionState(metaClient, metadataPartition, true);
     });
+  }
+
+  private static final class OverlappingRestoreException extends HoodieIndexException {
+    private OverlappingRestoreException(String message) {
+      super(message);
+    }
   }
 }
