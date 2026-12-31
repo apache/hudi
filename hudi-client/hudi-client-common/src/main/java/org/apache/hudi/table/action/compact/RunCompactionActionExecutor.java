@@ -96,13 +96,13 @@ public class RunCompactionActionExecutor<T> extends
         configCopy.setSchema(schemaPair.getRight().get());
       }
 
+      HoodieCommitMetadata metadata = new HoodieCommitMetadata(false);
       HoodieData<WriteStatus> statuses = compactor.compact(
-          context, operationType, compactionPlan, table, configCopy, instantTime);
+          context, operationType, compactionPlan, table, configCopy, instantTime, metadata);
 
       compactor.maybePersist(statuses, context, config, instantTime);
       context.setJobStatus(this.getClass().getSimpleName(), "Preparing compaction metadata: " + config.getTableName());
 
-      HoodieCommitMetadata metadata = new HoodieCommitMetadata(false);
       metadata.addMetadata(HoodieCommitMetadata.SCHEMA_KEY, config.getSchema());
       if (schemaPair.getLeft().isPresent()) {
         metadata.addMetadata(SerDeHelper.LATEST_SCHEMA, schemaPair.getLeft().get());

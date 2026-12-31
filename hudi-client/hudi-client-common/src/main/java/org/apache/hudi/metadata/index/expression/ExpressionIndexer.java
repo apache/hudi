@@ -109,7 +109,8 @@ public class ExpressionIndexer extends BaseIndexer {
     fileSlices.forEach(fsp -> {
       // Keep the bootstrap source file of a METADATA_ONLY bootstrap skeleton base file, which holds the data columns
       fsp.getFileSlice().getBaseFile().ifPresent(baseFile -> filesToIndex.add(FileInfoAndPartition.of(
-          fsp.getPartitionPath(), baseFile.getPath(), baseFile.getFileSize(), baseFile.getBootstrapBaseFile())));
+          fsp.getPartitionPath(), baseFile.getPath(), baseFile.getFileSize(), baseFile.getBootstrapBaseFile(),
+          fsp.getFileSlice().isDeletionVectorResolved() ? fsp.getFileSlice().getDeletionVector() : null)));
       fsp.getFileSlice().getLogFiles()
           .forEach(hoodieLogFile
               -> filesToIndex.add(FileInfoAndPartition.of(fsp.getPartitionPath(), hoodieLogFile.getPath().toString(), hoodieLogFile.getFileSize())));
@@ -178,7 +179,7 @@ public class ExpressionIndexer extends BaseIndexer {
 
     // Step 1: Generate partition, file path and size descriptors from the newly created files in the commit metadata
     List<FileInfoAndPartition> filesToIndex = getFilesToIndex(commitMetadata);
-    int parallelism = Math.min(filesToIndex.size(), dataTableWriteConfig.getMetadataConfig().getExpressionIndexParallelism());
+    int parallelism = Math.max(Math.min(filesToIndex.size(), dataTableWriteConfig.getMetadataConfig().getExpressionIndexParallelism()), 1);
     HoodieSchema tableSchema;
     try {
       tableSchema = new TableSchemaResolver(dataTableMetaClient).getTableSchema();
@@ -199,13 +200,21 @@ public class ExpressionIndexer extends BaseIndexer {
         tableSchema, readerSchema, engineContext.getStorageConf(), instantTime, partitionRecordsFunctionOpt);
   }
 
+  /**
+   * Returns the files the commit wrote. A base file among them has no deletion vector: the table format does not know it
+   * yet, and a compaction or clustering that wrote it already left out the rows the deletion vectors it read delete.
+   * A write that added no file, such as one that only deleted rows through a deletion vector, has no path.
+   */
   private List<FileInfoAndPartition> getFilesToIndex(HoodieCommitMetadata commitMetadata) {
     List<FileInfoAndPartition> filesToIndex = new ArrayList<>();
-    commitMetadata.getPartitionToWriteStats().forEach((dataPartition, writeStats) -> writeStats.forEach(writeStat -> filesToIndex.add(
-        FileInfoAndPartition.of(
+    commitMetadata.getPartitionToWriteStats().forEach((dataPartition, writeStats) -> writeStats.stream()
+        .filter(writeStat -> writeStat.getPath() != null)
+        .forEach(writeStat -> filesToIndex.add(FileInfoAndPartition.of(
             writeStat.getPartitionPath(),
             new StoragePath(dataTableMetaClient.getBasePath(), writeStat.getPath()).toString(),
-            writeStat.getFileSizeInBytes()))));
+            writeStat.getFileSizeInBytes(),
+            Option.empty(),
+            Option.empty()))));
     return filesToIndex;
   }
 

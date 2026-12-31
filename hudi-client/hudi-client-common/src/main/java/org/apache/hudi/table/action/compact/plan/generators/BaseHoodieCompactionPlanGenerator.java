@@ -41,6 +41,7 @@ import org.apache.hudi.common.util.collection.Pair;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.table.HoodieTable;
 import org.apache.hudi.table.action.BaseTableServicePlanActionExecutor;
+import org.apache.hudi.table.action.TableServiceDeletionVectors;
 import org.apache.hudi.table.action.compact.CompactHelpers;
 
 import lombok.extern.slf4j.Slf4j;
@@ -127,10 +128,12 @@ public abstract class BaseHoodieCompactionPlanGenerator<T extends HoodieRecordPa
     log.info("Last completed instant time {} for table {}", lastCompletedInstantTime, hoodieTable.getConfig().getBasePath());
     Option<InstantRange> instantRange = CompactHelpers.getInstance().getInstantRange(metaClient);
 
+    Set<String> baseFilesWithDeletionVectors = getBaseFilesWithDeletionVectors(fileSystemView, partitionPaths);
     int parallelism = Math.min(partitionPaths.size(), writeConfig.getCompactionPlanParallelism());
     List<HoodieCompactionOperation> operations = engineContext.flatMap(partitionPaths, partitionPath -> fileSystemView
         .getLatestFileSlicesStateless(partitionPath)
-        .filter(slice -> filterFileSlice(slice, lastCompletedInstantTime, fgIdsInPendingCompactionAndClustering, instantRange))
+        .filter(slice -> filterFileSlice(slice, lastCompletedInstantTime, fgIdsInPendingCompactionAndClustering, instantRange)
+            || (hasDeletionVector(slice, baseFilesWithDeletionVectors) && !fgIdsInPendingCompactionAndClustering.contains(slice.getFileGroupId())))
         .map(s -> {
           // ==============================================================
           // IMPORTANT
@@ -146,7 +149,8 @@ public abstract class BaseHoodieCompactionPlanGenerator<T extends HoodieRecordPa
           // for both OCC and NB-CC, this is in-correct.
           return s.filterLogFiles(logFile -> completionTimeQueryView.isCompletedBefore(compactionInstant, logFile.getDeltaCommitTime()));
         })
-        .filter(FileSlice::hasLogFiles) // compaction is not needed if there is no log file.
+        // compaction is not needed if there is no log file and no deletion vector
+        .filter(s -> s.hasLogFiles() || hasDeletionVector(s, baseFilesWithDeletionVectors))
         .map(s -> {
           List<HoodieLogFile> logFiles = s.getLogFiles().sorted(HoodieLogFile.getLogFileComparator()).collect(toList());
           totalLogFiles.add(logFiles.size());
@@ -169,7 +173,7 @@ public abstract class BaseHoodieCompactionPlanGenerator<T extends HoodieRecordPa
       return null;
     }
 
-    if (totalLogFiles.value() <= 0) {
+    if (totalLogFiles.value() <= 0 && baseFilesWithDeletionVectors.isEmpty()) {
       log.info("No log files are retrieved for {} for table {}", metaClient.getBasePath(), hoodieTable.getConfig().getBasePath());
       return null;
     }
@@ -202,6 +206,28 @@ public abstract class BaseHoodieCompactionPlanGenerator<T extends HoodieRecordPa
   protected boolean filterFileSlice(FileSlice fileSlice, String lastCompletedInstantTime,
                                     Set<HoodieFileGroupId> pendingFileGroupIds, Option<InstantRange> instantRange) {
     return fileSlice.getLogFiles().count() > 0 && !pendingFileGroupIds.contains(fileSlice.getFileGroupId());
+  }
+
+  /**
+   * The base files with a deletion vector as of the instant that completed last, which compaction rewrites without
+   * the rows they delete even when their slices have no log file. Only a table whose deletes may live only in deletion
+   * vectors has such slices: on any other table the deletes are also in the log files.
+   */
+  private Set<String> getBaseFilesWithDeletionVectors(SyncableFileSystemView fileSystemView, List<String> partitionPaths) {
+    HoodieTableMetaClient metaClient = hoodieTable.getMetaClient();
+    if (!metaClient.getTableConfig().isDeletionVectorsEnabled()) {
+      return Collections.emptySet();
+    }
+    Map<String, List<HoodieBaseFile>> baseFilesByPartition = partitionPaths.stream().collect(Collectors.toMap(
+        partitionPath -> partitionPath, partitionPath -> fileSystemView.getLatestBaseFiles(partitionPath).collect(toList())));
+    return TableServiceDeletionVectors.resolve(metaClient, baseFilesByPartition)
+        .map(resolved -> resolved.getRefs().entrySet().stream().filter(entry -> entry.getValue().isPresent())
+            .map(Map.Entry::getKey).collect(Collectors.toSet()))
+        .orElse(Collections.emptySet());
+  }
+
+  private static boolean hasDeletionVector(FileSlice fileSlice, Set<String> baseFilesWithDeletionVectors) {
+    return fileSlice.getBaseFile().map(baseFile -> baseFilesWithDeletionVectors.contains(baseFile.getPath())).orElse(false);
   }
 
   protected Map<String, String> getStrategyParams() {

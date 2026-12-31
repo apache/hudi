@@ -37,6 +37,7 @@ import org.apache.hudi.common.function.SerializableBiFunction;
 import org.apache.hudi.common.function.SerializableFunction;
 import org.apache.hudi.common.model.ActionType;
 import org.apache.hudi.common.model.FileSlice;
+import org.apache.hudi.common.model.HoodieBaseFile;
 import org.apache.hudi.common.model.HoodieCommitMetadata;
 import org.apache.hudi.common.model.HoodieFailedWritesCleaningPolicy;
 import org.apache.hudi.common.model.HoodieFileFormat;
@@ -90,6 +91,7 @@ import org.apache.hudi.storage.StorageConfiguration;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.storage.StoragePathInfo;
 import org.apache.hudi.table.BulkInsertPartitioner;
+import org.apache.hudi.table.action.TableServiceDeletionVectors;
 
 import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
@@ -553,11 +555,31 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
         List<FileSliceAndPartition> fileSlices = new ArrayList<>();
         partitions.forEach(partition -> fsView.getLatestMergedFileSlicesBeforeOrOn(partition, latestInstant)
             .forEach(fileSlice -> fileSlices.add(FileSliceAndPartition.of(partition, fileSlice))));
-        return fileSlices;
+        return attachDeletionVectors(fileSlices);
       } catch (IOException e) {
         throw new HoodieIOException("Cannot get the latest merged file slices", e);
       }
     });
+  }
+
+  /**
+   * Attaches the deletion vectors of the base files, all from completed commits, to the file slices the indexes are
+   * initialized from, so the indexes leave out the rows they delete. The slices are returned as they are unless the
+   * table keeps its deletes only in deletion vectors.
+   */
+  private List<FileSliceAndPartition> attachDeletionVectors(List<FileSliceAndPartition> fileSlices) {
+    if (!dataMetaClient.getTableConfig().isDeletionVectorsEnabled()) {
+      return fileSlices;
+    }
+    Map<String, List<HoodieBaseFile>> baseFilesByPartition = fileSlices.stream()
+        .filter(slice -> slice.getFileSlice().getBaseFile().isPresent())
+        .collect(Collectors.groupingBy(FileSliceAndPartition::getPartitionPath,
+            Collectors.mapping(slice -> slice.getFileSlice().getBaseFile().get(), Collectors.toList())));
+    return TableServiceDeletionVectors.resolve(dataMetaClient, baseFilesByPartition)
+        .map(resolved -> fileSlices.stream()
+            .map(slice -> FileSliceAndPartition.of(slice.getPartitionPath(), resolved.attachTo(Collections.singletonList(slice.getFileSlice())).get(0)))
+            .collect(Collectors.toList()))
+        .orElse(fileSlices);
   }
 
   private Set<String> getPendingDataInstants(HoodieTableMetaClient dataMetaClient) {

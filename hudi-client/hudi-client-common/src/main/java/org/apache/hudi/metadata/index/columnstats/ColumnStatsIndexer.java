@@ -176,7 +176,10 @@ public class ColumnStatsIndexer extends BaseIndexer {
       HoodieMetadataConfig metadataConfig,
       Option<HoodieRecord.HoodieRecordType> recordTypeOpt) {
     List<HoodieWriteStat> allWriteStats = commitMetadata.getPartitionToWriteStats().values().stream()
-        .flatMap(Collection::stream).collect(Collectors.toList());
+        .flatMap(Collection::stream)
+        // A write that added no file, such as one that only deleted rows through a deletion vector, has no path
+        .filter(writeStat -> writeStat.getPath() != null)
+        .collect(Collectors.toList());
 
     if (allWriteStats.isEmpty()) {
       return engineContext.emptyHoodieData();

@@ -177,8 +177,10 @@ public class FilesIndexer extends BaseIndexer {
               for (HoodieWriteStat stat : writeStats) {
                 String pathWithPartition = stat.getPath();
                 if (pathWithPartition == null) {
-                  // Empty partition
-                  log.warn("Unable to find path in write stat to update metadata table {}", stat);
+                  // Empty partition, or a write that added no file, such as one that only deleted rows through a deletion vector
+                  if (stat.getNumWrites() > 0) {
+                    log.warn("Unable to find path in write stat to update metadata table {}", stat);
+                  }
                   continue;
                 }
 

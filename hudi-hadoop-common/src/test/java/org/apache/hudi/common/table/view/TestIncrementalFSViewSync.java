@@ -383,6 +383,31 @@ public class TestIncrementalFSViewSync extends HoodieCommonTestHarness {
         .collect(Collectors.groupingBy(Pair::getKey, Collectors.mapping(Pair::getValue, Collectors.toList())));
   }
 
+  @Test
+  void testSyncDeltaCommitWithoutNewFile() throws IOException {
+    SyncableFileSystemView view = getFileSystemView(metaClient);
+    testMultipleWriteSteps(view, Collections.singletonList("11"));
+
+    HoodieCommitMetadata metadata = new HoodieCommitMetadata();
+    PARTITIONS.forEach(partition -> {
+      HoodieWriteStat noFileAdded = new HoodieWriteStat();
+      noFileAdded.setPartitionPath(partition);
+      noFileAdded.setFileId(FILE_IDS_PER_PARTITION.get(0));
+      metadata.addWriteStat(partition, noFileAdded);
+    });
+    HoodieInstant inflight = INSTANT_GENERATOR.createNewInstant(State.INFLIGHT, HoodieTimeline.DELTA_COMMIT_ACTION, "12");
+    metaClient.getActiveTimeline().createNewInstant(inflight);
+    metaClient.getActiveTimeline().saveAsComplete(inflight, Option.of(metadata));
+    view.sync();
+
+    assertEquals("12", view.getLastInstant().get().requestedTime());
+    metaClient.reloadActiveTimeline();
+    SyncableFileSystemView newView = getFileSystemView(metaClient);
+    areViewsConsistent(view, newView, FILE_IDS_PER_PARTITION.size() * PARTITIONS.size());
+    newView.close();
+    view.close();
+  }
+
   private HoodieInstant getHoodieReplaceInstant(String timestamp) {
     return INSTANT_GENERATOR.createNewInstant(State.COMPLETED, HoodieTimeline.REPLACE_COMMIT_ACTION, timestamp);
   }

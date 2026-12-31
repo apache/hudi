@@ -494,6 +494,9 @@ public class SecondaryIndexRecordGenerationUtils {
       ValidationUtils.checkState(fileSlice.getBaseFile().isPresent() && !fileSlice.hasLogFiles(),
           "File group " + fileSlice.getFileId() + " in partition " + fileSlice.getPartitionPath() + " needs a base file and no log files "
               + "to key its rows by position, because the table has no record key");
+      // the reader skips the rows a deletion vector deletes, so the rows it returns are no longer counted from their positions
+      ValidationUtils.checkState(!fileSlice.getDeletionVector().isPresent(), "File group " + fileSlice.getFileId() + " in partition "
+          + fileSlice.getPartitionPath() + " has a deletion vector, which is not applied to rows keyed by position, because the table has no record key");
     }
     Option<String> relativeFilePath = generateRecordKeys
         ? Option.of(FSUtils.getRelativePartitionPath(metaClient.getBasePath(), fileSlice.getBaseFile().get().getStoragePath()))
@@ -502,6 +505,8 @@ public class SecondaryIndexRecordGenerationUtils {
         .withReaderContext(readerContext)
         .withBaseFileOption(fileSlice.getBaseFile())
         .withLogFiles(fileSlice.getLogFiles())
+        .withDeletionVector(fileSlice.isDeletionVectorResolved() ? fileSlice.getDeletionVector() : null)
+        .withDeletionVectorSupport(fileSlice.getDeletionVector().isPresent() ? metaClient.getTableFormat().getDeletionVectorSupport().orElse(null) : null)
         .withPartitionPath(fileSlice.getPartitionPath())
         .withHoodieTableMetaClient(metaClient)
         .withProps(props)
