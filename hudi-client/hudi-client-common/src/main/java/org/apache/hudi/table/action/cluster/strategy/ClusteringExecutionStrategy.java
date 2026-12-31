@@ -18,16 +18,20 @@
 
 package org.apache.hudi.table.action.cluster.strategy;
 
+import org.apache.hudi.avro.model.HoodieClusteringGroup;
 import org.apache.hudi.avro.model.HoodieClusteringPlan;
+import org.apache.hudi.avro.model.HoodieSliceInfo;
 import org.apache.hudi.common.FormatMetaColumn;
 import org.apache.hudi.common.config.TypedProperties;
 import org.apache.hudi.common.engine.HoodieEngineContext;
 import org.apache.hudi.common.engine.HoodieReaderContext;
 import org.apache.hudi.common.engine.ReaderContextFactory;
+import org.apache.hudi.common.fs.FSUtils;
 import org.apache.hudi.common.model.BaseFile;
 import org.apache.hudi.common.model.ClusteringOperation;
 import org.apache.hudi.common.model.FileSlice;
 import org.apache.hudi.common.model.HoodieBaseFile;
+import org.apache.hudi.common.model.HoodieFileFormat;
 import org.apache.hudi.common.model.HoodieLogFile;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.model.HoodieRecord.HoodieRecordType;
@@ -35,6 +39,7 @@ import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.schema.HoodieSchemaUtils;
 import org.apache.hudi.common.schema.internal.InternalSchema;
 import org.apache.hudi.common.schema.internal.utils.SerDeHelper;
+import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.read.FormatMetaColumnHandler;
 import org.apache.hudi.common.table.read.HoodieFileGroupReader;
@@ -54,6 +59,7 @@ import lombok.Getter;
 import java.io.IOException;
 import java.io.Serializable;
 import java.util.List;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 import static org.apache.hudi.common.config.HoodieCommonConfig.DISK_MAP_BITCASK_COMPRESSION_ENABLED;
@@ -198,5 +204,27 @@ public abstract class ClusteringExecutionStrategy<T, I, K, O> implements Seriali
         .withFormatMetaColumnHandler(FormatMetaColumnHandler.create(readerContext.getRecordContext(),
             metaClient.getTableFormat().getFormatMetaColumns(), metaClient, fileSlice.getBaseFile(), instantTime))
         .build();
+  }
+
+  /**
+   * Resolves the output base file format for a clustering group when multi-format is enabled and the writer
+   * did not explicitly specify {@link HoodieWriteConfig#BASE_FILE_FORMAT}. If all base files in the group share
+   * a single format, that format is preserved; otherwise returns empty to fall back to the resolved write format.
+   */
+  protected Option<HoodieFileFormat> resolveGroupBaseFileFormat(HoodieClusteringGroup clusteringGroup) {
+    HoodieTableConfig tableConfig = getHoodieTable().getMetaClient().getTableConfig();
+    if (!tableConfig.isMultipleBaseFileFormatsEnabled()
+        || getWriteConfig().contains(HoodieWriteConfig.BASE_FILE_FORMAT)) {
+      return Option.empty();
+    }
+    Set<HoodieFileFormat> formats = clusteringGroup.getSlices().stream()
+        .map(HoodieSliceInfo::getDataFilePath)
+        .filter(path -> !StringUtils.isNullOrEmpty(path))
+        .map(path -> HoodieFileFormat.fromFileExtension(FSUtils.getFileExtension(path)))
+        .collect(Collectors.toSet());
+    if (formats.size() == 1) {
+      return Option.of(formats.iterator().next());
+    }
+    return Option.empty();
   }
 }

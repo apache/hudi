@@ -116,11 +116,10 @@ class TestCommonClientUtils {
 
   /**
    * Every base file format needs a case in the getLogBlockType switch; a missing one only surfaces as a
-   * HoodieException on the inline log write path (write version below TEN), which is how VORTEX shipped (#19252).
+   * HoodieException on the inline log write path (write version below TEN).
    */
-  // TODO(#19252): drop the VORTEX exclusion once the VORTEX case lands in getLogBlockType.
   @ParameterizedTest
-  @EnumSource(value = HoodieFileFormat.class, mode = EnumSource.Mode.EXCLUDE, names = {"HOODIE_LOG", "VORTEX"})
+  @EnumSource(value = HoodieFileFormat.class, mode = EnumSource.Mode.EXCLUDE, names = {"HOODIE_LOG"})
   void testGetLogBlockTypeMapsEveryBaseFileFormat(HoodieFileFormat format) {
     HoodieWriteConfig writeConfig = mock(HoodieWriteConfig.class);
     HoodieTableConfig tableConfig = mock(HoodieTableConfig.class);
@@ -128,6 +127,64 @@ class TestCommonClientUtils {
     when(tableConfig.getBaseFileFormat()).thenReturn(format);
 
     assertEquals(expectedLogBlockType(format), CommonClientUtils.getLogBlockType(writeConfig, tableConfig));
+  }
+
+  @Test
+  void testGetBaseFileFormatMultiFormatUsesTableDefaultWhenWriteFormatUnset() {
+    HoodieWriteConfig writeConfig = HoodieWriteConfig.newBuilder().withPath("/tmp/test").build();
+    HoodieTableConfig tableConfig = mock(HoodieTableConfig.class);
+    when(tableConfig.isMultipleBaseFileFormatsEnabled()).thenReturn(true);
+    when(tableConfig.getBaseFileFormat()).thenReturn(HoodieFileFormat.ORC);
+
+    assertEquals(HoodieFileFormat.ORC, CommonClientUtils.getBaseFileFormat(writeConfig, tableConfig));
+  }
+
+  @ParameterizedTest
+  @EnumSource(value = HoodieFileFormat.class, names = {"PARQUET", "ORC", "LANCE", "VORTEX"})
+  void testGetBaseFileFormatMultiFormatRespectsExplicitWriteFormat(HoodieFileFormat explicitFormat) {
+    HoodieWriteConfig writeConfig = HoodieWriteConfig.newBuilder()
+        .withPath("/tmp/test")
+        .withProps(java.util.Collections.singletonMap(HoodieWriteConfig.BASE_FILE_FORMAT.key(), explicitFormat.name()))
+        .build();
+    HoodieTableConfig tableConfig = mock(HoodieTableConfig.class);
+    when(tableConfig.isMultipleBaseFileFormatsEnabled()).thenReturn(true);
+    when(tableConfig.getBaseFileFormat()).thenReturn(HoodieFileFormat.PARQUET);
+
+    assertEquals(explicitFormat, CommonClientUtils.getBaseFileFormat(writeConfig, tableConfig));
+  }
+
+  @Test
+  void testGetBaseFileFormatMultiFormatDisabledIgnoresWriteFormat() {
+    HoodieWriteConfig writeConfig = HoodieWriteConfig.newBuilder()
+        .withPath("/tmp/test")
+        .withProps(java.util.Collections.singletonMap(HoodieWriteConfig.BASE_FILE_FORMAT.key(), HoodieFileFormat.ORC.name()))
+        .build();
+    HoodieTableConfig tableConfig = mock(HoodieTableConfig.class);
+    when(tableConfig.isMultipleBaseFileFormatsEnabled()).thenReturn(false);
+    when(tableConfig.getBaseFileFormat()).thenReturn(HoodieFileFormat.PARQUET);
+
+    assertEquals(HoodieFileFormat.PARQUET, CommonClientUtils.getBaseFileFormat(writeConfig, tableConfig));
+  }
+
+  @Test
+  void testGetBaseFileFormatRejectsHFileWhenMultiFormatEnabled() {
+    HoodieWriteConfig writeConfigWithHFile = HoodieWriteConfig.newBuilder()
+        .withPath("/tmp/test")
+        .withProps(java.util.Collections.singletonMap(HoodieWriteConfig.BASE_FILE_FORMAT.key(), HoodieFileFormat.HFILE.name()))
+        .build();
+    HoodieTableConfig multiFormatTableConfig = mock(HoodieTableConfig.class);
+    when(multiFormatTableConfig.isMultipleBaseFileFormatsEnabled()).thenReturn(true);
+    when(multiFormatTableConfig.getBaseFileFormat()).thenReturn(HoodieFileFormat.PARQUET);
+
+    assertThrows(HoodieNotSupportedException.class,
+        () -> CommonClientUtils.getBaseFileFormat(writeConfigWithHFile, multiFormatTableConfig));
+
+    // When multi-format is disabled, HFILE table format remains allowed (e.g. metadata table).
+    HoodieTableConfig singleFormatHFileTable = mock(HoodieTableConfig.class);
+    when(singleFormatHFileTable.isMultipleBaseFileFormatsEnabled()).thenReturn(false);
+    when(singleFormatHFileTable.getBaseFileFormat()).thenReturn(HoodieFileFormat.HFILE);
+    assertEquals(HoodieFileFormat.HFILE, CommonClientUtils.getBaseFileFormat(
+        HoodieWriteConfig.newBuilder().withPath("/tmp/test").build(), singleFormatHFileTable));
   }
 
   private static HoodieLogBlock.HoodieLogBlockType expectedLogBlockType(HoodieFileFormat format) {

@@ -348,13 +348,15 @@ public class HoodieWriteConfig extends HoodieConfig {
       .withDocumentation("Controls the layout of the timeline. Version 0 relied on renames, Version 1 (default) models "
           + "the timeline as an immutable log relying only on atomic writes for object storage.");
 
-  public static final ConfigProperty<HoodieFileFormat> BASE_FILE_FORMAT = ConfigProperty
+  public static final ConfigProperty<String> BASE_FILE_FORMAT = ConfigProperty
       .key("hoodie.base.file.format")
-      .defaultValue(HoodieFileFormat.PARQUET)
-      .withValidValues(HoodieFileFormat.PARQUET.name(), HoodieFileFormat.ORC.name(), HoodieFileFormat.HFILE.name())
+      .noDefaultValue()
+      .withValidValues(HoodieFileFormat.PARQUET.name(), HoodieFileFormat.ORC.name(), HoodieFileFormat.HFILE.name(),
+          HoodieFileFormat.LANCE.name(), HoodieFileFormat.VORTEX.name())
       .withAlternatives("hoodie.table.ro.file.format")
       .markAdvanced()
-      .withDocumentation(HoodieFileFormat.class, "File format to store all the base file data.");
+      .withDocumentation(HoodieFileFormat.class, "File format to store all the base file data. "
+          + "When unset, falls back to " + HoodieTableConfig.BASE_FILE_FORMAT.key() + " (PARQUET by default).");
 
   public static final ConfigProperty<String> BASE_PATH = HoodieCommonConfig.BASE_PATH;
 
@@ -1550,7 +1552,8 @@ public class HoodieWriteConfig extends HoodieConfig {
   }
 
   public HoodieFileFormat getBaseFileFormat() {
-    return HoodieFileFormat.getValue(getStringOrDefault(BASE_FILE_FORMAT));
+    String baseFileFormat = getString(BASE_FILE_FORMAT);
+    return baseFileFormat != null ? HoodieFileFormat.getValue(baseFileFormat) : HoodieFileFormat.PARQUET;
   }
 
   public String getRecordMergeStrategyId() {
