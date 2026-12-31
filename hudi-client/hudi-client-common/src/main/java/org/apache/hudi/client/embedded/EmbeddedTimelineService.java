@@ -34,10 +34,8 @@ import lombok.extern.slf4j.Slf4j;
 
 import java.io.IOException;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -59,7 +57,8 @@ public class EmbeddedTimelineService {
   private final HoodieWriteConfig writeConfig;
   private TimelineService.Config serviceConfig;
   private final TimelineServiceIdentifier timelineServiceIdentifier;
-  private final Set<String> basePaths; // the set of base paths using this EmbeddedTimelineService
+  // the base paths using this EmbeddedTimelineService, with the number of clients using it for each
+  private final Map<String, Integer> basePaths;
 
   @Getter
   private transient FileSystemViewManager viewManager;
@@ -71,8 +70,8 @@ public class EmbeddedTimelineService {
     this.context = context;
     this.writeConfig = writeConfig;
     this.timelineServiceIdentifier = timelineServiceIdentifier;
-    this.basePaths = new HashSet<>();
-    this.basePaths.add(writeConfig.getBasePath());
+    this.basePaths = new HashMap<>();
+    this.basePaths.put(writeConfig.getBasePath(), 1);
     this.storageConf = context.getStorageConf();
     this.viewManager = createViewManager();
   }
@@ -226,29 +225,33 @@ public class EmbeddedTimelineService {
   }
 
   /**
-   * Adds a new base path to the set that are managed by this instance.
-   * @param basePath the new base path to add
+   * Registers one more client using this instance for the given base path.
+   * @param basePath the base path of the client
    */
   private void addBasePath(String basePath) {
-    basePaths.add(basePath);
+    basePaths.merge(basePath, 1, Integer::sum);
   }
 
   /**
    * Stops the embedded timeline service for the given base path. If a timeline service is managing multiple tables, it will only be shutdown once all tables have been stopped.
+   * If several clients use it for the same table, the table is only released once the last of them stops.
    * @param basePath For the table to stop the service for
    */
   public void stopForBasePath(String basePath) {
+    boolean basePathReleased;
+    boolean noBasePathLeft;
     synchronized (SERVICE_LOCK) {
-      basePaths.remove(basePath);
-      if (basePaths.isEmpty()) {
+      basePathReleased = basePaths.computeIfPresent(basePath, (path, count) -> count > 1 ? count - 1 : null) == null;
+      noBasePathLeft = basePaths.isEmpty();
+      if (noBasePathLeft) {
         RUNNING_SERVICES.remove(timelineServiceIdentifier);
       }
     }
-    if (this.server != null) {
+    if (basePathReleased && this.server != null) {
       this.server.unregisterBasePath(basePath);
     }
     // continue rest of shutdown outside of the synchronized block to avoid excess blocking
-    if (basePaths.isEmpty() && null != server) {
+    if (noBasePathLeft && null != server) {
       log.info("Closing Timeline server");
       try {
         this.server.close();

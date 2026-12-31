@@ -112,6 +112,49 @@ public class TestEmbeddedTimelineService extends HoodieCommonTestHarness {
   }
 
   @Test
+  public void embeddedTimelineServiceReusedForSameBasePathStaysUpUntilLastClientStops() throws Exception {
+    HoodieEngineContext engineContext = new HoodieLocalEngineContext(getDefaultStorageConf());
+    String basePath = tempDir.resolve("shared_table").toString();
+    HoodieWriteConfig writeConfig1 = HoodieWriteConfig.newBuilder()
+        .withPath(basePath)
+        .withEmbeddedTimelineServerEnabled(true)
+        .withEmbeddedTimelineServerReuseEnabled(true)
+        .build();
+    EmbeddedTimelineService.TimelineServiceCreator mockCreator = Mockito.mock(EmbeddedTimelineService.TimelineServiceCreator.class);
+    TimelineService mockService = Mockito.mock(TimelineService.class);
+    when(mockCreator.create(any(), any(), any())).thenReturn(mockService);
+    when(mockService.startService(anyString())).thenReturn(321);
+    EmbeddedTimelineService service1 = EmbeddedTimelineService.getOrStartEmbeddedTimelineService(engineContext, null, writeConfig1, mockCreator);
+
+    // a second writer of the same table in the same JVM, e.g. a batch write next to a streaming query
+    HoodieWriteConfig writeConfig2 = HoodieWriteConfig.newBuilder()
+        .withPath(basePath)
+        .withEmbeddedTimelineServerEnabled(true)
+        .withEmbeddedTimelineServerReuseEnabled(true)
+        .build();
+    EmbeddedTimelineService.TimelineServiceCreator mockCreator2 = Mockito.mock(EmbeddedTimelineService.TimelineServiceCreator.class);
+    EmbeddedTimelineService service2 = EmbeddedTimelineService.getOrStartEmbeddedTimelineService(engineContext, null, writeConfig2, mockCreator2);
+    assertSame(service1, service2);
+
+    // the first writer finishing must not stop the server or drop the table's view while the other still uses it
+    service2.stopForBasePath(basePath);
+    verify(mockService, never()).close();
+    verify(mockService, never()).unregisterBasePath(basePath);
+
+    // a third writer of the same table still gets the running server
+    EmbeddedTimelineService service3 = EmbeddedTimelineService.getOrStartEmbeddedTimelineService(engineContext, null, writeConfig2, mockCreator2);
+    assertSame(service1, service3);
+    verify(mockCreator2, never()).create(any(), any(), any());
+
+    service3.stopForBasePath(basePath);
+    verify(mockService, never()).close();
+
+    service1.stopForBasePath(basePath);
+    verify(mockService, times(1)).unregisterBasePath(basePath);
+    verify(mockService, times(1)).close();
+  }
+
+  @Test
   public void embeddedTimelineServiceCreatedForDifferentMetadataConfig() throws Exception {
     HoodieEngineContext engineContext = new HoodieLocalEngineContext(getDefaultStorageConf());
     HoodieWriteConfig writeConfig1 = HoodieWriteConfig.newBuilder()
