@@ -39,6 +39,7 @@ import org.junit.jupiter.api.Test;
 import java.util.List;
 import java.util.Map;
 
+import static org.apache.hudi.metadata.HoodieTableMetadataUtil.PARTITION_NAME_RECORD_INDEX;
 import static org.apache.hudi.testutils.Assertions.assertNoWriteErrors;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -329,6 +330,31 @@ public class TestRecordIndexSizingCheckWithSpark extends SparkClientFunctionalTe
   }
 
   @Test
+  public void recordIndexWithoutADefinitionUsesGlobalSizingDespitePartitionedWriterConfig() throws Exception {
+    // Older tables have global file groups but no record index definition.
+    writeGlobalRecordIndex();
+    metaClient.deleteIndexDefinition(PARTITION_NAME_RECORD_INDEX);
+    TypedProperties props = partitionedSizingProps(1, 1, SIXTEEN_KIB);
+    props.putAll(globalSizingProps(1, 64, SIXTEEN_KIB));
+    // Raise the ideal count without making any individual file group oversized.
+    props.setProperty(HoodieMetadataConfig.RECORD_INDEX_GROWTH_FACTOR_PROP.key(), "10.0");
+
+    HealthCheckResult result = runCheck(props, false);
+
+    assertEquals(HealthStatus.UNHEALTHY, result.getStatus(), result.getSummary());
+    Map<String, String> configs = result.getEffectiveConfigs();
+    assertEquals("global", configs.get("observed.index.layout"));
+    assertEquals("global (no record index definition)", configs.get("observed.index.layout.source"));
+    assertEquals("64", configs.get(HoodieMetadataConfig.GLOBAL_RECORD_LEVEL_INDEX_MAX_FILE_GROUP_COUNT_PROP.key()));
+    assertEquals("whole index (global record index)", configs.get("effective.count.comparison"));
+    assertTrue(Integer.parseInt(configs.get("effective.min.healthy.file.group.count")) > GLOBAL_FILE_GROUPS);
+    assertTrue(Long.parseLong(configs.get("observed.largest.file.group.bytes"))
+        <= Long.parseLong(configs.get("effective.max.healthy.file.group.bytes")));
+    assertTrue(result.getFindings().stream().anyMatch(f ->
+        f.contains(HoodieMetadataConfig.RECORD_LEVEL_INDEX_ENABLE_PROP.key() + "=true")), result.getFindings().toString());
+  }
+
+  @Test
   public void partitionedConfigOnAGlobalIndexAsksForTheGlobalSizingKeys() throws Exception {
     // given a global index, but a writer configuration that says the index is partitioned, with a
     // maximum file-group size the index is already past
@@ -381,6 +407,7 @@ public class TestRecordIndexSizingCheckWithSpark extends SparkClientFunctionalTe
     assertEquals(HealthStatus.HEALTHY, result.getStatus(), result.getSummary());
     Map<String, String> configs = result.getEffectiveConfigs();
     assertEquals("partitioned", configs.get("observed.index.layout"));
+    assertEquals("index definition on storage", configs.get("observed.index.layout.source"));
     assertEquals(String.valueOf(DATA_PARTITIONS), configs.get("observed.data.partition.count"));
     assertEquals(String.valueOf(DATA_PARTITIONS * FILE_GROUPS_PER_DATA_PARTITION), configs.get("observed.file.group.count"));
     assertEquals("1", configs.get("observed.worst.data.partition.file.group.count"));
