@@ -437,14 +437,16 @@ PyArrow, with the credentials it finds.
 
 **Returns** one row per file written: `relative_path`, `size_bytes`, `source` (`storage` for a file
 copied as it is, `hudi-rs` for the JSON of an instant). `--export-json` writes
-`instants/<instant>.<action>.<state>.json` for the active and archived timelines.
+`instants/<instant>.<action>.<state>.json` for the active and archived timelines, read from the
+files copied.
 
 **Reading it.** The copy holds `.hoodie` without the metadata table and without `.hoodie/.temp`,
 the markers of writes in progress; `--include-metadata-table` adds the metadata table's timeline.
 Point the other tools at `--dest` to read it. Warnings give the number of files and bytes, the
 links and special files left out, and a table that `hudi-rs` cannot open, which is copied as it
-is. `TABLE_NOT_READABLE` saying that the table changed means a writer removed a file during the
-copy: run it again. When it says that a file cannot be copied, follow the remedy it gives.
+is. `TABLE_NOT_READABLE` saying that the table or its archived timeline changed means a writer
+removed a file, or archived instants, during the copy: run it again. A warning that the archived
+timeline is damaged means that the table itself lacks the manifest its `_version_` file names. When it says that a file cannot be copied, follow the remedy it gives.
 Instants added after the copy began can be missing from it. `TABLE_NOT_READABLE` also refuses a `.hoodie` that is a link, and `--export-json`
 when `.hoodie` holds links. `INVALID_ARGUMENT` covers a `--dest` in use and a timeline larger than
 `--max-bytes` (1 GiB by default). A failed copy keeps nothing. Without `--export-json` the copy

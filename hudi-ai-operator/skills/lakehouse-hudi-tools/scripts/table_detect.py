@@ -30,7 +30,6 @@ is checked here; the Iceberg tools read the rest.
 """
 
 import argparse
-import re
 import sys
 
 import catalog_client as cc
@@ -50,8 +49,7 @@ def iceberg_metadata_present(path):
         return None
     try:
         if "://" in path:
-            # Hadoop's names for S3, which pyarrow does not know
-            filesystem, root = pafs.FileSystem.from_uri(re.sub(r"(?i)^s3[an]://", "s3://", path))
+            filesystem, root = pafs.FileSystem.from_uri(lt.pyarrow_uri(path))
         else:
             filesystem, root = pafs.LocalFileSystem(), path
         infos = filesystem.get_file_info(pafs.FileSelector(root.rstrip("/") + "/metadata",

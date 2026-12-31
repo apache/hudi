@@ -19,7 +19,7 @@
 # Tool: metadata | Formats: Hudi | Backends: python | Benefits from Spark: no
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["hudi>=0.7.0", "pyarrow"]
+# dependencies = ["hudi==0.7.0", "pyarrow"]
 # ///
 """Copy the timeline of a table, without its data, to a local folder.
 
@@ -30,7 +30,7 @@ whose files are index data. --include-metadata-table adds the metadata table's o
 folder (its timeline and properties), still without its data. The copy can be examined offline,
 for example with the other tools pointed at it, or attached to a report.
 
---export-json also writes each instant's contents, as hudi-rs reads them, to
+--export-json also writes each instant's contents, as hudi-rs reads them from the copy, to
 ``instants/<instant>.<action>.<state>.json`` under the folder: the active and archived
 timelines, every action unless --action narrows it. This covers hudi-cli ``export instants``,
 which writes the archived instants of some actions as JSON to a local folder, and the Spark SQL
@@ -43,7 +43,8 @@ unsupported version, a damaged timeline) is still copied, with a warning; --expo
 hudi-rs to open it.
 
 When a writer removes a listed file during the copy, the copy fails and keeps nothing: run it
-again. Instants added after the listing can be missing from the copy.
+again. It also fails when a writer archived instants during the copy, so that the archived
+timeline copied is not whole. Instants added after the listing can be missing from the copy.
 
 One row per file written. Nothing is written to the table.
 """
@@ -95,7 +96,7 @@ def storage(path):
                            "pyarrow") from None
     try:
         if "://" in path:
-            fs, root = pafs.FileSystem.from_uri(path)
+            fs, root = pafs.FileSystem.from_uri(lt.pyarrow_uri(path))
         else:
             fs, root = pafs.LocalFileSystem(), os.path.abspath(path)
     except Exception as exc:  # noqa: BLE001 - only the type is shown, the text can hold secrets
@@ -354,7 +355,8 @@ class Copy:
 
 
 def copy_file(fs, source, copy, name):
-    with fs.open_input_stream(source) as src:
+    # by default a name such as x.gz would be decompressed
+    with fs.open_input_stream(source, compression=None) as src:
         with writing(name):
             out = copy.open(name, "xb")
         try:
@@ -368,10 +370,45 @@ def copy_file(fs, source, copy, name):
         return os.path.getsize(out.name)
 
 
-def export_json(table, copy, actions, budget):
+def check_complete(copy):
+    if not copy.complete():
+        raise lt.ToolError("INVALID_ARGUMENT", "--dest %s, or files in it, were removed or "
+                           "replaced during the copy." % copy.dest,
+                           "Run the copy again, to a folder of its own.")
+
+
+def check_archive_versions(fs, root, copy, files):
+    """Warnings about the archived timelines copied. Each has a _version_ file that names its
+    latest manifest. A writer that archives after the listing adds a manifest and rewrites that
+    file, and the copy then lacks the manifest: TABLE_NOT_READABLE. When the table lacks it too,
+    the copy is as the table is, with a warning."""
+    copied, warnings = {relative for relative, _ in files}, []
+    for relative in sorted(copied):
+        folder, _, name = relative.rpartition("/")
+        if name != "_version_":
+            continue
+        with open(os.path.join(copy.dest, relative), "rb") as version:
+            number = version.read(CHUNK).strip()
+        if not number.isdigit():
+            continue  # Hudi then takes the latest manifest there is
+        manifest = "%s/manifest_%d" % (folder, int(number))
+        if manifest in copied:
+            continue
+        from pyarrow import fs as pafs
+        if fs.get_file_info(root + "/" + manifest).type == pafs.FileType.NotFound:
+            warnings.append("%s names %s, which the table does not have: its archived timeline is "
+                            "damaged." % (relative, manifest))
+            continue
+        raise lt.ToolError(
+            "TABLE_NOT_READABLE", "The archived timeline changed during the copy (%s is new); "
+            "nothing was kept." % manifest, "A writer archived instants: run the copy again.")
+    return warnings
+
+
+def export_json(copy, actions, budget):
     """One JSON file per instant of the active and archived timelines, within ``budget``
-    bytes."""
-    timeline = ts.timeline_of(table)
+    bytes. The instants are read from the copy, which a writer to the table does not change."""
+    timeline = ts.timeline_of(ts.open_table(copy.dest, archived=True))
     entries = ts.list_entries(timeline, actions=actions)
     entries += [e for e in ts.archived_entries(timeline, completed_only=False)
                 if not actions or e.action in actions]
@@ -524,14 +561,18 @@ def execute(args):
                     "Check read access to the table. A file that a writer archived or cleaned "
                     "during the copy is gone: run the copy again.") from None
             rows.append([relative, size, "storage"])
+        try:
+            notes += check_archive_versions(fs, root, copy, files)
+        except OSError as exc:
+            raise lt.ToolError("TABLE_NOT_READABLE", "Cannot check the archived timeline that was "
+                               "copied (%s); nothing was kept." % type(exc).__name__,
+                               "Check read access to the table, and run the copy again.") from None
+        check_complete(copy)
         if args.export_json:
-            json_rows, exported, export_warnings = export_json(table, copy, args.action,
+            json_rows, exported, export_warnings = export_json(copy, args.action,
                                                                args.max_bytes - total)
             rows += json_rows
-        if not copy.complete():
-            raise lt.ToolError("INVALID_ARGUMENT", "--dest %s, or files in it, were removed or "
-                               "replaced during the copy." % dest,
-                               "Run the copy again, to a folder of its own.")
+        check_complete(copy)
     except BaseException:
         copy.remove()
         raise

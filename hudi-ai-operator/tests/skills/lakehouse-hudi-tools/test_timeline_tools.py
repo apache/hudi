@@ -24,6 +24,7 @@ integration tests compare the same tools with the Spark SQL procedures on Spark-
 """
 
 import contextlib
+import gzip
 import importlib
 import io
 import json
@@ -148,13 +149,12 @@ class FakeHudi:
 
     def __init__(self, tables):
         self.tables = tables
+        self.copied = None  # the table that a path outside `tables` is a copy of
         fake = self
 
         class HudiTable:
             def __init__(self, path, options=None):
-                if path not in fake.tables:
-                    raise HudiTableNotFoundError("Table not found: " + path)
-                self.spec = fake.tables[path]
+                self.spec = fake.find(path)
                 self.options = options or {}
 
             def hudi_options(self):
@@ -177,10 +177,16 @@ class FakeHudi:
 
         self.HudiTable = HudiTable
 
-    def read_table_version(self, path, options=None):
+    def find(self, path):
+        if path not in self.tables and self.copied and \
+                os.path.isfile(os.path.join(path, ".hoodie", "hoodie.properties")):
+            return self.tables[self.copied]
         if path not in self.tables:
             raise HudiTableNotFoundError("Table not found: " + path)
-        return self.tables[path].version
+        return self.tables[path]
+
+    def read_table_version(self, path, options=None):
+        return self.find(path).version
 
 
 def stat(partition, file_id, prev="null", writes=0, inserts=0, updates=0, deletes=0, nbytes=0,
@@ -986,6 +992,7 @@ class TimelineCopyTest(ToolCase):
             target.write_text(text)
         spec = sample_table(8)
         self.tables[str(self.table)] = spec
+        self.hudi.copied = str(self.table)
         self.tables[str(self.table / ".hoodie" / "metadata")] = FakeSpec(version=8)
 
     def test_copies_the_timeline_without_data(self):
@@ -998,6 +1005,70 @@ class TimelineCopyTest(ToolCase):
                          "hoodie.table.version=8\n")
         self.assertFalse((dest / "p=a").exists())
         self.assertFalse((dest / ".hoodie/metadata").exists())
+
+    def archive(self, version, *manifests, folder=".hoodie/timeline/history"):
+        folder = self.table / folder
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "_version_").write_text(version)
+        for number in manifests:
+            (folder / ("manifest_%d" % number)).write_text("m")
+
+    def test_an_archived_timeline_that_moves_on_during_the_copy(self):
+        import timeline_copy as tc
+        listed = tc.timeline_files
+        for folder in (".hoodie/timeline/history", ".hoodie/metadata/.hoodie/timeline/history"):
+            self.archive("1", 1, folder=folder)
+
+            def then_archive(*args, folder=folder):
+                files = listed(*args)
+                self.archive("2", 2, folder=folder)
+                return files
+            argv = ("timeline_copy", "--path", str(self.table), "--include-metadata-table",
+                    "--dest", str(self.root / "copy"))
+            with self.subTest(folder):
+                with mock.patch.object(tc, "timeline_files", then_archive):
+                    err = self.error(argv[0], "TABLE_NOT_READABLE", *argv[1:])
+                self.assertIn(folder + "/manifest_2 is new", err["message"])
+                self.assertIn("run the copy again", err["remedy"])
+                self.assertFalse((self.root / "copy").exists())
+                self.ok(*argv)
+                shutil.rmtree(str(self.root / "copy"))
+
+    def test_an_archived_timeline_that_was_damaged_is_copied_as_it_is(self):
+        for number, (version, warned) in enumerate((("7", True), ("1\n", False), ("", False),
+                                                    ("x", False), ("\u00b2", False))):
+            self.archive(version)
+            with self.subTest(version):
+                out = self.ok("timeline_copy", "--path", str(self.table), "--dest",
+                              str(self.root / ("copy%d" % number)))
+                self.assertEqual(any("manifest_7, which the table does not have" in w
+                                     for w in out["warnings"]), warned)
+
+    def test_the_json_is_read_from_the_copy(self):
+        dest = self.root / "copy"
+        opened = []
+        real = ts.open_table
+        with mock.patch.object(ts, "open_table",
+                               lambda path, **kw: opened.append(path) or real(path, **kw)):
+            self.ok("timeline_copy", "--path", str(self.table), "--dest", str(dest),
+                    "--export-json")
+        self.assertEqual(opened, [str(self.table), str(dest)])
+
+    def test_a_compressed_file_is_copied_as_it_is(self):
+        packed = gzip.compress(b"text")
+        (self.table / ".hoodie" / "old.gz").write_bytes(packed)
+        self.ok("timeline_copy", "--path", str(self.table), "--dest", str(self.root / "copy"))
+        self.assertEqual((self.root / "copy" / ".hoodie" / "old.gz").read_bytes(), packed)
+
+    def test_hadoop_names_for_s3(self):
+        import timeline_copy as tc
+        from pyarrow import fs as pafs
+        opened = []
+        with mock.patch.object(pafs, "FileSystem", mock.Mock(
+                from_uri=lambda uri: opened.append(uri) or (None, "b/t"))):
+            for scheme in ("s3a", "S3N", "s3", "gs"):
+                self.assertEqual(tc.storage(scheme + "://b/t")[1:], ("b/t", None))
+        self.assertEqual(opened, ["s3://b/t", "s3://b/t", "s3://b/t", "gs://b/t"])
 
     def test_metadata_table_timeline_and_json(self):
         dest = self.root / "copy"

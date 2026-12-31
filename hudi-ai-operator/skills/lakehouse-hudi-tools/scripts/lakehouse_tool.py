@@ -747,6 +747,11 @@ def is_secret_key(key):
     return _SHORT_SECRETS.search(key) is not None or _SECRET_WORDS.search(key) is not None
 
 
+def pyarrow_uri(path):
+    """The path with Hadoop's names for S3, which PyArrow does not know, replaced by s3."""
+    return re.sub(r"(?i)^s3[an]://", "s3://", path)
+
+
 def hudi_module():
     """The ``hudi`` package (hudi-rs), or ``CAPABILITY_NOT_AVAILABLE``."""
     try:
