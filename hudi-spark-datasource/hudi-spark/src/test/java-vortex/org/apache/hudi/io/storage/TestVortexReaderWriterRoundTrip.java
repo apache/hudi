@@ -20,13 +20,18 @@ package org.apache.hudi.io.storage;
 
 import org.apache.hudi.HoodieSchemaConversionUtils;
 import org.apache.hudi.client.SparkTaskContextSupplier;
+import org.apache.hudi.common.model.HoodieKey;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.testutils.HoodieTestUtils;
+import org.apache.hudi.common.util.Option;
+import org.apache.hudi.common.util.VortexUtils;
 import org.apache.hudi.common.util.collection.ClosableIterator;
+import org.apache.hudi.io.memory.HoodieArrowAllocator;
 import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StoragePath;
 
+import org.apache.arrow.memory.BufferAllocator;
 import org.apache.spark.sql.catalyst.InternalRow;
 import org.apache.spark.sql.catalyst.expressions.GenericInternalRow;
 import org.apache.spark.sql.types.DataTypes;
@@ -37,8 +42,14 @@ import org.junit.jupiter.api.condition.DisabledIfSystemProperty;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.File;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -136,6 +147,59 @@ public class TestVortexReaderWriterRoundTrip {
         }
         assertEquals(3, count, "projected rows");
       }
+    }
+  }
+
+  @Test
+  public void testVortexUtilsKeyIteratorClosesReader() throws Exception {
+    SparkTaskContextSupplier taskContextSupplier = new SparkTaskContextSupplier();
+    StructType schema = new StructType()
+        .add(HoodieRecord.COMMIT_TIME_METADATA_FIELD, DataTypes.StringType, false)
+        .add(HoodieRecord.COMMIT_SEQNO_METADATA_FIELD, DataTypes.StringType, false)
+        .add(HoodieRecord.RECORD_KEY_METADATA_FIELD, DataTypes.StringType, false)
+        .add(HoodieRecord.PARTITION_PATH_METADATA_FIELD, DataTypes.StringType, false)
+        .add(HoodieRecord.FILENAME_METADATA_FIELD, DataTypes.StringType, false)
+        .add("value", DataTypes.IntegerType, false);
+
+    VortexUtils vortexUtils = new VortexUtils();
+    try (HoodieStorage storage = HoodieTestUtils.getStorage(tempDir.getAbsolutePath())) {
+      for (int i = 0; i < 5; i++) {
+        String fileName = "test_key_iterator_close_" + i + ".vortex";
+        StoragePath path = new StoragePath(tempDir.getAbsolutePath() + "/" + fileName);
+        try (HoodieSparkVortexWriter writer = HoodieSparkVortexWriter.builder()
+            .file(path)
+            .sparkSchema(schema)
+            .instantTime("20251201120000000")
+            .taskContextSupplier(taskContextSupplier)
+            .storage(storage)
+            .populateMetaFields(true)
+            .build()) {
+          for (int rowIdx = 0; rowIdx < 2; rowIdx++) {
+            writer.writeRowWithMetadata(new HoodieKey("key" + rowIdx, "p"),
+                new GenericInternalRow(new Object[] {null, null, null, null, null, rowIdx}));
+          }
+        }
+
+        List<HoodieKey> keys = new ArrayList<>();
+        try (ClosableIterator<HoodieKey> iterator =
+                 vortexUtils.getHoodieKeyIterator(storage, path, Option.empty(), Option.of("p"))) {
+          assertFalse(openChildAllocatorsFor(fileName).isEmpty());
+          while (iterator.hasNext()) {
+            keys.add(iterator.next());
+          }
+        }
+        assertEquals(Arrays.asList(new HoodieKey("key0", "p"), new HoodieKey("key1", "p")), keys);
+        assertEquals(Collections.emptyList(), openChildAllocatorsFor(fileName));
+      }
+    }
+  }
+
+  private static List<String> openChildAllocatorsFor(String fileName) {
+    try (BufferAllocator probe = HoodieArrowAllocator.newChildAllocator("probe", 0)) {
+      return probe.getParentAllocator().getChildAllocators().stream()
+          .map(BufferAllocator::getName)
+          .filter(name -> name.contains(fileName))
+          .collect(Collectors.toList());
     }
   }
 }
