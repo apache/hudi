@@ -32,7 +32,8 @@ changed; the only network calls are a TCP connect to a configured Spark Connect 
 metastore, and reading the table version. AWS credentials are looked for, never resolved: no
 credential process is run and no instance metadata is asked.
 The result is cached in the user's cache directory and reused until it is older than
---max-age or --refresh is passed. What to do with Spark when it matters is decided elsewhere.
+--max-age or --refresh is passed; one with an unreachable or error row is not cached. What to do
+with Spark when it matters is decided elsewhere.
 """
 
 import contextlib
@@ -51,6 +52,7 @@ import time
 from pathlib import Path
 from urllib.parse import urlparse
 
+import catalog_client as cc
 import lakehouse_tool as lt
 
 COLUMNS = ["component", "status", "version", "detail"]
@@ -130,18 +132,22 @@ def java_rows():
 
 
 def spark_defaults(spark_home):
+    """The settings of spark-defaults.conf, and why it could not be read or None."""
     conf_dir = os.environ.get("SPARK_CONF_DIR") or (spark_home and os.path.join(spark_home, "conf"))
     props = {}
-    if conf_dir and os.path.isfile(os.path.join(conf_dir, "spark-defaults.conf")):
-        with open(os.path.join(conf_dir, "spark-defaults.conf"), encoding="utf-8",
-                  errors="replace") as handle:
-            for line in handle:
-                line = line.strip()
-                if line and not line.startswith("#"):
-                    parts = re.split(r"[\s=]+", line, maxsplit=1)
-                    if len(parts) == 2:
-                        props[parts[0]] = parts[1].strip()
-    return props
+    path = conf_dir and os.path.join(conf_dir, "spark-defaults.conf")
+    if path and os.path.isfile(path):
+        try:
+            text = Path(path).read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            return props, "cannot read %s: %s" % (path, exc.strerror)
+        for line in text.splitlines():
+            line = line.strip()
+            if line and not line.startswith("#"):
+                parts = re.split(r"[\s=]+", line, maxsplit=1)
+                if len(parts) == 2:
+                    props[parts[0]] = parts[1].strip()
+    return props, None
 
 
 def spark_rows():
@@ -171,16 +177,19 @@ def spark_rows():
                         "SPARK_REMOTE %s:%s" % (host or "?", port)))
     else:
         rows.append(row("spark_connect", "not_configured", None, "SPARK_REMOTE is not set"))
-    defaults = spark_defaults(spark_home)
+    defaults, problem = spark_defaults(spark_home)
     master = os.environ.get("MASTER") or defaults.get("spark.master")
-    rows.append(row("spark_master", "available" if master else "not_configured", None,
-                    master or "no spark.master in spark-defaults.conf and no MASTER; "
-                    "spark-submit defaults to local[*]"))
-    rows.append(hudi_extension_row(spark_home, defaults))
+    if problem and not master:
+        rows.append(row("spark_master", "error", None, problem))
+    else:
+        rows.append(row("spark_master", "available" if master else "not_configured", None,
+                        master or "no spark.master in spark-defaults.conf and no MASTER; "
+                        "spark-submit defaults to local[*]"))
+    rows.append(hudi_extension_row(spark_home, defaults, problem))
     return rows
 
 
-def hudi_extension_row(spark_home, defaults):
+def hudi_extension_row(spark_home, defaults, problem):
     found = []
     jars = os.path.join(spark_home, "jars") if spark_home else None
     if jars and os.path.isdir(jars):
@@ -189,6 +198,8 @@ def hudi_extension_row(spark_home, defaults):
         found += ["%s: %s" % (key, item) for item in defaults.get(key, "").split(",")
                   if "hudi" in item.lower()]
     extension = "HoodieSparkSessionExtension" in defaults.get("spark.sql.extensions", "")
+    if problem:
+        return row("hudi_spark_extension", "error", None, "; ".join(found + [problem]))
     if not found:
         return row("hudi_spark_extension", "missing", None,
                    "no Hudi Spark bundle in SPARK_HOME/jars or spark-defaults.conf; pass it "
@@ -200,35 +211,36 @@ def hudi_extension_row(spark_home, defaults):
 
 
 def metastore_uri(explicit):
+    """``(uri, where it comes from, problem)``, as catalog_client.hive_site_uri."""
     if explicit:
-        return explicit, "--metastore-uri"
+        return explicit, "--metastore-uri", None
     if os.environ.get("HIVE_METASTORE_URIS"):
-        return os.environ["HIVE_METASTORE_URIS"], "HIVE_METASTORE_URIS"
-    spark_home = os.environ.get("SPARK_HOME")
-    for conf_dir in (os.environ.get("HIVE_CONF_DIR"),
-                     spark_home and os.path.join(spark_home, "conf")):
-        site = conf_dir and os.path.join(conf_dir, "hive-site.xml")
-        if site and os.path.isfile(site):
-            text = Path(site).read_text(encoding="utf-8", errors="replace")
-            match = re.search(r"<name>\s*hive\.metastore\.uris\s*</name>\s*<value>\s*([^<]+?)\s*"
-                              r"</value>", text)
-            if match:
-                return match.group(1), site
-    return None, None
+        return os.environ["HIVE_METASTORE_URIS"], "HIVE_METASTORE_URIS", None
+    return cc.hive_site_uri()
+
+
+def metastore_row(explicit):
+    """Whether one of the metastore's addresses, tried in turn as the catalog tools do, answers."""
+    uri, source, problem = metastore_uri(explicit)
+    if problem:
+        return row("hive_metastore", "error", None, problem)
+    if not uri:
+        return row("hive_metastore", "not_configured", None,
+                   "no --metastore-uri, HIVE_METASTORE_URIS or hive-site.xml")
+    try:
+        addresses = cc.metastore_addresses(uri)
+    except ValueError:
+        return row("hive_metastore", "unreachable", None,
+                   "the address from %s is not thrift://host:port" % source)
+    for host, port in addresses:
+        if tcp_reachable(host, port):
+            return row("hive_metastore", "available", None, "%s:%s from %s" % (host, port, source))
+    return row("hive_metastore", "unreachable", None, "%s from %s" % (
+        ", ".join("%s:%s" % address for address in addresses), source))
 
 
 def catalog_rows(args):
-    rows = []
-    uri, source = metastore_uri(args.metastore_uri)
-    if uri:
-        host, port = address(uri.split(",")[0].strip(), 9083)
-        reachable = bool(host) and tcp_reachable(host, port)
-        where = "%s:%s" % (host, port) if host else "?"
-        rows.append(row("hive_metastore", "available" if reachable else "unreachable", None,
-                        "%s from %s" % (where, source)))
-    else:
-        rows.append(row("hive_metastore", "not_configured", None,
-                        "no --metastore-uri, HIVE_METASTORE_URIS or hive-site.xml"))
+    rows = [metastore_row(args.metastore_uri)]
     try:
         import boto3
         session = boto3.Session()
@@ -367,6 +379,14 @@ def save_cache(path, key, rows):
         return "The result could not be cached: %s." % exc.strerror
 
 
+def drop_cache(path):
+    try:
+        path.unlink(missing_ok=True)
+        return None
+    except OSError as exc:
+        return "The earlier cached result could not be removed: %s." % exc.strerror
+
+
 def execute(args):
     path = cache_file()
     key = cache_key(args)
@@ -380,7 +400,10 @@ def execute(args):
     else:
         rows = probe(args)
         if not args.no_cache:
-            problem = save_cache(path, key, rows)
+            # A failure can be over by the next run, with nothing in the key to show it. An
+            # earlier success is dropped too: it no longer holds.
+            failed = any(r[1] in ("unreachable", "error") for r in rows)
+            problem = drop_cache(path) if failed else save_cache(path, key, rows)
             if problem:
                 warnings.append(problem)
     return lt.result(COLUMNS, rows, warnings=warnings)
