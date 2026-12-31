@@ -18,6 +18,7 @@
 
 package org.apache.hudi.common.model;
 
+import org.apache.hudi.common.DeletionVectorRef;
 import org.apache.hudi.common.config.HoodieConfig;
 import org.apache.hudi.common.config.HoodieStorageConfig;
 import org.apache.hudi.common.function.SerializableFunctionUnchecked;
@@ -69,6 +70,12 @@ public class FileSlice implements Serializable {
    */
   private final TreeSet<HoodieLogFile> logFiles;
 
+  /**
+   * Deletion vector of the base file, set only on the copies a caller of
+   * {@link org.apache.hudi.common.DeletionVectorSupport#resolve} attaches it to; null without one.
+   */
+  private DeletionVectorRef deletionVector;
+
   public FileSlice(FileSlice fileSlice) {
     this(fileSlice, true);
   }
@@ -77,6 +84,7 @@ public class FileSlice implements Serializable {
     this.baseInstantTime = fileSlice.baseInstantTime;
     this.baseFile = fileSlice.baseFile != null ? new HoodieBaseFile(fileSlice.baseFile) : null;
     this.fileGroupId = fileSlice.fileGroupId;
+    this.deletionVector = fileSlice.deletionVector;
     this.logFiles = new TreeSet<>(HoodieLogFile.getReverseLogFileComparator());
     if (includeLogFiles) {
       fileSlice.logFiles.forEach(lf -> this.logFiles.add(new HoodieLogFile(lf)));
@@ -121,7 +129,33 @@ public class FileSlice implements Serializable {
       // nothing filtered, returns this directly.
       return this;
     }
-    return new FileSlice(fileGroupId, baseInstantTime, baseFile, filtered);
+    FileSlice filteredSlice = new FileSlice(fileGroupId, baseInstantTime, baseFile, filtered);
+    filteredSlice.deletionVector = deletionVector;
+    return filteredSlice;
+  }
+
+  /**
+   * Returns a copy of this slice whose base file has the given deletion vector, or none when it is null.
+   */
+  public FileSlice withDeletionVector(DeletionVectorRef deletionVector) {
+    if (baseFile == null) {
+      throw new IllegalArgumentException("A deletion vector needs the base file it belongs to, which file slice " + fileGroupId + " does not have");
+    }
+    FileSlice copy = new FileSlice(this);
+    copy.deletionVector = deletionVector;
+    return copy;
+  }
+
+  public Option<DeletionVectorRef> getDeletionVector() {
+    return Option.ofNullable(deletionVector);
+  }
+
+  /**
+   * Whether the slice must be read through the file group reader rather than as its base file alone: it has log files
+   * to merge, a bootstrap base file to stitch, or a deletion vector to apply.
+   */
+  public boolean requiresFileGroupReader() {
+    return hasLogFiles() || hasBootstrapBase() || deletionVector != null;
   }
 
   public boolean hasBootstrapBase() {

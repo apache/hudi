@@ -54,6 +54,11 @@ public class TestHoodieFileGroupReaderOnJava extends HoodieFileGroupReaderOnJava
   }
 
   @Override
+  protected int getFieldCount(IndexedRecord record) {
+    return record.getSchema().getFields().size();
+  }
+
+  @Override
   public void assertRecordMatchesSchema(HoodieSchema schema, IndexedRecord record) {
     assertTrue(ConvertingGenericData.INSTANCE.validate(schema.toAvroSchema(), record));
   }

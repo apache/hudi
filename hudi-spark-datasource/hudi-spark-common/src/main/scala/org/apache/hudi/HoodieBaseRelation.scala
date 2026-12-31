@@ -40,7 +40,7 @@ import org.apache.hudi.common.util.HoodieStorageUtils
 import org.apache.hudi.common.util.StringUtils.isNullOrEmpty
 import org.apache.hudi.common.util.ValidationUtils.checkState
 import org.apache.hudi.config.HoodieBootstrapConfig.DATA_QUERIES_ONLY
-import org.apache.hudi.exception.HoodieException
+import org.apache.hudi.exception.{HoodieException, HoodieNotSupportedException}
 import org.apache.hudi.hadoop.fs.HadoopFSUtils
 import org.apache.hudi.hadoop.fs.HadoopFSUtils.convertToStoragePath
 import org.apache.hudi.io.storage.HoodieSparkIOFactory
@@ -678,6 +678,17 @@ abstract class HoodieBaseRelation(val sqlContext: SQLContext,
 object HoodieBaseRelation extends SparkAdapterSupport {
 
   private lazy val metaFieldNames = HoodieRecord.HOODIE_META_COLUMNS.asScala.toSet
+
+  /**
+   * Fails a read that returns base files as plain files when the table format stores deletes as deletion vectors, as
+   * only the file group reader applies them.
+   */
+  def refuseDeletionVectors(metaClient: HoodieTableMetaClient, read: String): Unit = {
+    if (metaClient.getTableFormat.getDeletionVectorSupport.isPresent) {
+      throw new HoodieNotSupportedException(
+        s"$read of table ${metaClient.getBasePath} reads plain files and cannot apply the deletion vectors of its table format")
+    }
+  }
 
   case class BaseFileReader(read: PartitionedFile => Iterator[InternalRow], val schema: StructType) {
     def apply(file: PartitionedFile): Iterator[InternalRow] = read.apply(file)

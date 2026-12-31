@@ -18,6 +18,7 @@
 
 package org.apache.hudi.core.read;
 
+import org.apache.hudi.common.DeletionVectorSupport;
 import org.apache.hudi.common.config.HoodieMemoryConfig;
 import org.apache.hudi.common.config.HoodieMetadataConfig;
 import org.apache.hudi.common.config.TypedProperties;
@@ -50,6 +51,7 @@ import org.apache.hudi.common.util.collection.ExternalSpillableMap.DiskMapType;
 import org.apache.hudi.common.util.collection.Pair;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieIOException;
+import org.apache.hudi.exception.HoodieNotSupportedException;
 import org.apache.hudi.metadata.HoodieTableMetadata;
 import org.apache.hudi.metadata.HoodieTableMetadataUtil;
 import org.apache.hudi.storage.StoragePath;
@@ -295,9 +297,57 @@ public abstract class BaseHoodieTableFileIndex implements AutoCloseable {
         && !shouldIncludePendingCommits
         && (metaClient.getTableConfig().getTableType() == HoodieTableType.COPY_ON_WRITE
             || queryType == HoodieTableQueryType.READ_OPTIMIZED)) {
-      return generatePartitionFileSlicesPostROTablePathFilter(partitions, allFiles);
+      return attachDeletionVectors(generatePartitionFileSlicesPostROTablePathFilter(partitions, allFiles), activeTimeline, queryInstant);
     }
-    return filterFiles(partitions, activeTimeline, allFiles, queryInstant);
+    return attachDeletionVectors(filterFiles(partitions, activeTimeline, allFiles, queryInstant), activeTimeline, queryInstant);
+  }
+
+  /**
+   * Whether the file slices this index lists carry the deletion vectors of their base files, when the table format
+   * stores deletes as deletion vectors. An index whose slices are read by a reader that applies deletion vectors
+   * returns true; an index that only lists files resolves none.
+   */
+  protected boolean shouldResolveDeletionVectors() {
+    return false;
+  }
+
+  /**
+   * Attaches to the file slices the deletion vectors of their base files as of the instant
+   * {@link DeletionVectorSupport#getResolveInstant} returns for the query instant.
+   */
+  private Map<PartitionPath, List<FileSlice>> attachDeletionVectors(Map<PartitionPath, List<FileSlice>> partitionToFileSlices,
+                                                                    HoodieTimeline activeTimeline,
+                                                                    Option<String> queryInstant) {
+    Option<DeletionVectorSupport> deletionVectorSupport = metaClient.getTableFormat().getDeletionVectorSupport();
+    if (!shouldResolveDeletionVectors() || !deletionVectorSupport.isPresent()) {
+      return partitionToFileSlices;
+    }
+    if (shouldIncludePendingCommits) {
+      // The table format has no deletion vector state for the base files of a pending commit
+      throw new HoodieNotSupportedException("Listing pending commits of table " + tableName + " cannot resolve its deletion vectors");
+    }
+    if (partitionToFileSlices.values().stream().flatMap(List::stream).noneMatch(fileSlice -> fileSlice.getBaseFile().isPresent())) {
+      return partitionToFileSlices;
+    }
+    if (!queryInstant.isPresent()) {
+      throw new HoodieException("Table " + tableName + " has no query instant to resolve the deletion vectors of its base files at");
+    }
+    Option<HoodieInstant> instant = DeletionVectorSupport.getResolveInstant(activeTimeline.filterCompletedInstants(), queryInstant.get());
+    Map<PartitionPath, List<FileSlice>> withDeletionVectors = new HashMap<>(partitionToFileSlices.size());
+    partitionToFileSlices.forEach((partitionPath, fileSlices) -> {
+      List<HoodieBaseFile> baseFiles = fileSlices.stream()
+          .map(FileSlice::getBaseFile).filter(Option::isPresent).map(Option::get).collect(Collectors.toList());
+      if (baseFiles.isEmpty()) {
+        withDeletionVectors.put(partitionPath, fileSlices);
+        return;
+      }
+      if (!instant.isPresent()) {
+        throw new HoodieException("No completed instant at or before " + queryInstant.get() + " to resolve the deletion vectors of table " + tableName);
+      }
+      withDeletionVectors.put(partitionPath,
+          deletionVectorSupport.get().resolve(partitionPath.path, baseFiles, instant.get()).attachTo(fileSlices));
+    });
+    return withDeletionVectors;
   }
 
   /**
