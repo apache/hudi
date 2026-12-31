@@ -27,7 +27,6 @@ they equal what the Spark SQL procedures report.
 
 import json
 import os
-import re
 from urllib.parse import unquote, urlsplit
 
 import lakehouse_tool as lt
@@ -39,6 +38,8 @@ ACTIONS = ("commit", "deltacommit", "replacecommit", "clean", "rollback", "resto
            "compaction", "logcompaction", "clustering")
 STATES = ("requested", "inflight", "completed")
 ACTIVE, ARCHIVED = "active", "archived"
+# Partitions that one warning names.
+MAX_NAMED_PARTITIONS = 20
 # The previous commit that a write statistic records for a new file group.
 NULL_COMMIT = "null"
 
@@ -96,21 +97,6 @@ def open_table(path, archived=False):
             "Use a hudi-rs release that reads table version %d, or the Spark SQL procedure."
             % version)
     return lt.open_hudi_table(path, {ARCHIVE_OPTION: "true"} if archived else None)
-
-
-# An instant time: 14 or 17 digits, and on table version 6 a metadata table's own instants
-# add a 3-digit suffix to the 17.
-INSTANT_TIME = re.compile(r"[0-9]{14}(?:[0-9]{3}(?:[0-9]{3})?)?")
-
-
-def instant_arg(value):
-    """An argparse type for an instant time as the timelines list it."""
-    if not INSTANT_TIME.fullmatch(value or ""):
-        raise ValueError("an instant time is 14, 17 or 20 digits")
-    return value
-
-
-instant_arg.__name__ = "instant time"
 
 
 def metadata_table_path(path):
@@ -363,6 +349,22 @@ def write_stats(metadata):
     return (metadata or {}).get("partitionToWriteStats") or {}
 
 
+def replaced_only_warning(entry, metadata, wanted=None):
+    """A warning that names the partitions where the commit replaced files and wrote none, or
+    None. Dropping a partition, or overwriting a table with data for fewer partitions, leaves
+    them without a write statistic. ``wanted``: a partition to look at alone."""
+    written = write_stats(metadata)
+    names = sorted(p for p, ids in ((metadata or {}).get("partitionToReplaceFileIds") or {}).items()
+                   if ids and p not in written and wanted in (None, p.strip("/")))
+    if not names:
+        return None
+    more = len(names) - MAX_NAMED_PARTITIONS
+    return ("Commit %s (%s) replaced files and wrote none in %d partition(s), which have no row: "
+            "%s%s." % (entry.instant, metadata.get("operationType") or entry.action, len(names),
+                       ", ".join("'%s'" % n for n in names[:MAX_NAMED_PARTITIONS]),
+                       " and %d more" % more if more > 0 else ""))
+
+
 def all_stats(partition_to_stats):
     return [s for stats in partition_to_stats.values() for s in (stats or [])]
 
@@ -448,9 +450,9 @@ def check_window(start, end):
 
 
 def add_window(parser):
-    parser.add_argument("--start", type=instant_arg, default=None,
+    parser.add_argument("--start", type=lt.instant_time, default=None,
                         help="Keep instants requested at or after this time.")
-    parser.add_argument("--end", type=instant_arg, default=None,
+    parser.add_argument("--end", type=lt.instant_time, default=None,
                         help="Keep instants requested at or before this time.")
 
 

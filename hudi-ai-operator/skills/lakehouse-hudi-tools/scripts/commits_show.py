@@ -19,7 +19,7 @@
 # Tool: metadata | Formats: Hudi | Backends: python | Benefits from Spark: no
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["hudi>=0.7.0"]
+# dependencies = ["hudi==0.7.0"]
 # ///
 """List the completed commits of a table, newest first, with what each one wrote.
 
@@ -34,7 +34,10 @@ window, by default from 10 days ago to 1 day ago, and leaves its start time out;
 reads the whole archive unless --start or --end is given, and includes both.
 
 With --compare-path, lists instead the completed commits that are on one of the two tables and
-not on the other, as hudi-cli ``commits compare`` and ``commits sync`` start from.
+not on the other. It always reads the active and the archived timeline of both, since one table
+may have archived commits that the other still has active. hudi-cli ``commits compare`` and the
+procedure ``commits_compare`` give, as one line of text, only the commits after the latest one
+of the table that is behind.
 """
 
 import sys
@@ -60,7 +63,8 @@ def parser():
     p.add_argument("--action", action="append", choices=ts.WRITE_ACTIONS,
                    help="Keep commits of this action; repeat for several.")
     p.add_argument("--compare-path", type=lt.table_path, default=None,
-                   help="Another table: list the commits that only one of the two has.")
+                   help="Another table: list the commits that only one of the two has, active or "
+                        "archived.")
     p.add_limit()
     return p
 
@@ -81,22 +85,26 @@ def commit_row(timeline, entry, warnings):
             totals["updates"], totals["deletes"], totals["errors"]]
 
 
-def commits(timeline, args):
+def commits(timeline, args, include_archived):
     return ts.list_entries(timeline, actions=args.action or list(ts.WRITE_ACTIONS),
-                           states=["completed"], include_archived=args.include_archived,
+                           states=["completed"], include_archived=include_archived,
                            archived_only=args.archived_only, start=args.start, end=args.end)
 
 
 def compare(args):
-    """Commits on one table and not the other, matched by requested time and action."""
-    archived = args.include_archived or args.archived_only
-    this = ts.open_table(args.path, archived=archived)
+    """Commits on one table and not the other, matched by requested time and action, over the
+    active and archived timelines of both."""
+    if args.archived_only:
+        raise lt.ToolError("INVALID_ARGUMENT", "--compare-path compares the active and archived "
+                           "timelines together, so --archived-only does not apply.",
+                           "Leave out --archived-only.")
+    this = ts.open_table(args.path, archived=True)
     try:
-        other = ts.open_table(args.compare_path, archived=archived)
+        other = ts.open_table(args.compare_path, archived=True)
     except lt.ToolError as exc:
         raise lt.ToolError(exc.code, "--compare-path: " + exc.message, exc.remedy) from None
-    mine = {(e.instant, e.action) for e in commits(ts.timeline_of(this), args)}
-    theirs = {(e.instant, e.action) for e in commits(ts.timeline_of(other), args)}
+    mine = {(e.instant, e.action) for e in commits(ts.timeline_of(this), args, True)}
+    theirs = {(e.instant, e.action) for e in commits(ts.timeline_of(other), args, True)}
     rows = [[instant, action, (instant, action) in mine, (instant, action) in theirs]
             for instant, action in sorted(mine ^ theirs, reverse=True)]
     warnings = ["The two tables have the same %d commits." % len(mine)] if not rows else None
@@ -113,7 +121,7 @@ def execute(args):
         return compare(args)
     table = ts.open_table(args.path, archived=args.include_archived or args.archived_only)
     timeline = ts.timeline_of(table)
-    entries = commits(timeline, args)
+    entries = commits(timeline, args, args.include_archived)
     total = len(entries)
     if args.limit is not None:
         entries = entries[:args.limit]  # newest first: older metadata need not be read

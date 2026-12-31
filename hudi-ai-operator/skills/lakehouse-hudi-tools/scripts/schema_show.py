@@ -21,7 +21,8 @@
 # requires-python = ">=3.10"
 # dependencies = ["hudi==0.7.0"]
 # ///
-"""Show the current schema of a Hudi table, as the latest commit records it.
+"""Show the current schema of a Hudi table, as the latest commit records it or, before the first
+commit, as the table was created with it.
 
 One row per field, nested fields included: struct members as parent.child, list elements as
 parent.element, map keys and values as parent.key and parent.value. Types are Arrow types, as
@@ -34,6 +35,7 @@ import sys
 import lakehouse_tool as lt
 
 COLUMNS = ["column", "type", "nullable", "depth", "parent", "is_partition_field", "from_instant"]
+CREATE_SCHEMA = "hoodie.table.create.schema"
 AVRO_COLUMNS = ["from_instant", "avro_schema"]
 
 
@@ -66,20 +68,23 @@ def flatten(field, parent, depth, partition_fields, instant, rows):
 def execute(args):
     table = lt.open_hudi_table(args.path)
     timeline = lt.hudi_call("reading the timeline", table.get_timeline)
-    instant = lt.hudi_call("finding the latest commit", timeline.get_latest_commit_timestamp)
+    instant = lt.latest_commit(timeline)
     identity = lt.table_identity(table)
-    if not instant:
-        raise lt.ToolError("INSTANT_NOT_FOUND", "The table has no completed commit, so no schema "
-                           "is recorded yet.", "Write to the table first, or check the path.")
+    rows, warnings = [], []
+    if instant is None:
+        if CREATE_SCHEMA not in lt.table_options(table):
+            raise lt.ToolError("INSTANT_NOT_FOUND", "The table has no completed commit and "
+                               "records no schema yet.",
+                               "Write to the table first, or check the path.")
+        warnings.append("The table has no completed commit; this is the schema it was created "
+                        "with (%s)." % CREATE_SCHEMA)
     if args.avro:
-        getter = timeline.get_latest_avro_schema
-        avro = lt.hudi_call("reading the latest schema", getter)
-        return lt.result(AVRO_COLUMNS, [[instant, avro]], table=identity)
+        avro = lt.hudi_call("reading the latest schema", table.get_schema_in_avro_str)
+        return lt.result(AVRO_COLUMNS, [[instant, avro]], table=identity, warnings=warnings)
     getter = table.get_schema_with_meta_fields if args.with_meta_fields else table.get_schema
     schema = lt.hudi_call("reading the latest schema", getter)
     partition_schema = lt.hudi_call("reading the partition schema", table.get_partition_schema)
     partition_fields = set(partition_schema.names)
-    rows, warnings = [], []
     for field in schema:
         flatten(field, None, 0, partition_fields, instant, rows)
     if any(f.name.startswith("_hoodie_") and not f.nullable for f in schema):
@@ -94,7 +99,7 @@ def parser():
     p.add_argument("--with-meta-fields", action="store_true",
                    help="Include the _hoodie_ meta columns.")
     p.add_argument("--avro", action="store_true",
-                   help="Return the Avro schema text of the latest commit instead.")
+                   help="Return the Avro schema text instead.")
     p.add_limit()
     return p
 

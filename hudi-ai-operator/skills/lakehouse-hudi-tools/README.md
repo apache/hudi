@@ -168,8 +168,8 @@ if __name__ == "__main__":
 
 | Tool | Returns | Replaces |
 |---|---|---|
+| `commits_show.py` | Totals of each completed commit; `--compare-path` lists the commits only one of two tables has | `commits show`, `commits showarchived`, `commits compare`; `show_commits`, `show_archived_commits`, `commits_compare` |
 | `timeline_inspect.py` | Instants of the active, archived or metadata-table timeline; one instant's contents (`--instant`); the history of a file group or partition (`--file-group`, `--trace-partition`); the slice holding a file (`--file`); every archived entry (`--archive-entries`); completed commits with empty metadata (`--empty-metadata`) | `timeline show`, `metadata timeline show`, `commits show_inflights`, `show archived commits`, `diff file`, `diff partition`, `repair show empty commit metadata`; `show_timeline`, `show_inflight_commits` |
-| `commits_show.py` | Totals of each completed commit; `--compare-path` lists the commits only one of two tables has | `commits show`, `commits showarchived`, `commits compare`; `show_commits`, `show_archived_commits` |
 | `commit_showpartitions.py` | Totals per partition of one or more commits | `commit showpartitions`; `show_commit_partitions` |
 | `commit_showfiles.py` | One row per file a commit wrote | `commit showfiles`; `show_commit_files` |
 | `commit_write_stats.py` | The totals of one commit, with average record size and writer time | `commit show_write_stats`; `show_commit_write_stats` |

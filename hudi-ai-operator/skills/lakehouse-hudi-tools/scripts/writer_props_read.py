@@ -26,7 +26,8 @@
 Reads a properties or spark-defaults file, spark-submit or Hudi Streamer arguments
 (--conf k=v, --hoodie-conf k=v), SQL SET statements, a Flink SQL WITH clause or a flat JSON
 object. Secret values are replaced by ***. Every entry is kept with its line; when a key is set
-more than once, the last one is effective and a warning names the others. Lines that hold no
+more than once, the last one is effective and a warning names the others; in Flink SQL that holds
+for each WITH clause on its own, and commented-out options are left out. Lines that hold no
 setting, such as writer code or XML, are counted in a warning and not shown.
 """
 
@@ -40,6 +41,12 @@ COLUMNS = ["key", "value", "scope", "source_format", "line", "effective", "redac
 MAX_BYTES = 1 << 20
 FORMATS = ("auto", "properties", "spark-submit", "sql-set", "flink-with", "json")
 FLINK_PAIR = re.compile(r"'((?:[^']|'')+)'\s*=\s*'((?:[^']|'')*)'")
+# A clause that holds options: WITH of a table, or the OPTIONS hint of one use of a table.
+FLINK_TOKEN = re.compile(FLINK_PAIR.pattern + r"|'(?:[^']|'')*'|`[^`]*`|"
+                         r"(?P<clause>\b(?i:WITH|OPTIONS)\s*\()")
+# A SQL comment, or quoted text, in which -- and /* start none. /*+ starts a hint.
+SQL_COMMENT = re.compile(r"'(?:[^']|'')*'|`[^`]*`|\"[^\"]*\"|(?P<comment>--[^\n]*|"
+                         r"/\*(?!\+).*?(?:\*/|\Z))", re.DOTALL)
 SQL_SET = re.compile(r"^\s*SET\s+([^=\s]+)\s*=\s*(.*?)\s*$", re.IGNORECASE | re.DOTALL)
 # Keys that hold a credential without naming it a secret, beside the helper's secret keys.
 CREDENTIAL_KEY = re.compile(r"(?i)user[_.\-]?info|basic[_.\-]?auth|jaas[_.\-]?config")
@@ -120,7 +127,7 @@ def parse_properties(text):
 def _add_property(logical, line, entries, bad):
     key, value = _split(logical)
     # "value" is the second line of a name and value pair, whose first line names it.
-    if key and key.lower() != "value" and (value.strip("=") or
+    if key and _strip_key(key).lower() != "value" and (value.strip("=") or
                 (not value and "." in key and logical.rstrip()[-1:] in ("=", ":"))):
         entries.append((key, value, line))
     else:
@@ -286,11 +293,19 @@ def parse_sql_set(text):
 
 
 def parse_flink_with(text):
-    entries, line, counted = [], 1, 0
-    for m in FLINK_PAIR.finditer(text):
-        line += text.count("\n", counted, m.start())
-        counted = m.start()
-        entries.append((m.group(1).replace("''", "'"), m.group(2).replace("''", "'"), line))
+    """The options of every clause, as (key, value, line, clause). Commented-out options are not
+    read. An option of one table does not replace the same option of another."""
+    text = SQL_COMMENT.sub(lambda m: "\n" * m.group().count("\n") or " "
+                           if m.group("comment") else m.group(), text)
+    entries, line, counted, clause = [], 1, 0, 0
+    for m in FLINK_TOKEN.finditer(text):
+        if m.group("clause"):
+            clause += 1
+        elif m.group(1) is not None:
+            line += text.count("\n", counted, m.start())
+            counted = m.start()
+            entries.append((m.group(1).replace("''", "'"), m.group(2).replace("''", "'"), line,
+                            clause))
     return entries, []
 
 
@@ -396,30 +411,38 @@ def execute(args):
         # A properties value can mention --conf; read it as properties then.
         source = "properties"
         entries, bad = PARSERS[source](text)
-    # A quoted key, as SQL writes `fs.s3a.secret.key`, is the key without its quotes.
-    entries = [(_strip_key(k), v, n) for k, v, n in entries]
-    bad = sorted(set(bad + [n for k, _, n in entries if not PLAIN_KEY.fullmatch(k) and n]))
-    unnumbered = sum(1 for k, _, n in entries if not PLAIN_KEY.fullmatch(k) and not n)
+    # A quoted key, as SQL writes `fs.s3a.secret.key`, is the key without its quotes. The clause
+    # that holds an entry matters only in Flink SQL.
+    entries = [(_strip_key(k), v, n, clause[0] if clause else 0) for k, v, n, *clause in entries]
+    bad = sorted(set(bad + [n for k, _, n, _ in entries if not PLAIN_KEY.fullmatch(k) and n]))
+    unnumbered = sum(1 for k, _, n, _ in entries if not PLAIN_KEY.fullmatch(k) and not n)
     entries = [e for e in entries if PLAIN_KEY.fullmatch(e[0])]
     if bad:
         warnings.append("%d line(s) not understood as %s and skipped: %s"
                         % (len(bad), source, ", ".join(map(str, bad[:20]))))
     if unnumbered:
         warnings.append("%d entries skipped: the key is not a configuration name." % unnumbered)
+    starts = {}
+    for _, _, line, clause in entries:
+        starts.setdefault(clause, line)
+    if len(starts) > 1:
+        warnings.append("The input has the options of %d clauses, whose first options are on lines "
+                        "%s. Each clause has its own effective rows."
+                        % (len(starts), ", ".join(map(str, starts.values()))))
     last = {}
-    for index, (key, _, _) in enumerate(entries):
-        last[key] = index
+    for index, (key, _, _, clause) in enumerate(entries):
+        last[clause, key] = index
     seen = {}
     rows = []
-    for index, (key, value, line) in enumerate(entries):
+    for index, (key, value, line, clause) in enumerate(entries):
         shown = shown_value(key, value)
         kind = scope(key)
         if source == "flink-with" and kind == "other":
             kind = "flink"
-        rows.append([key, shown, kind, source, line, last[key] == index,
+        rows.append([key, shown, kind, source, line, last[clause, key] == index,
                      shown != value or lt.MASK in value])
-        seen.setdefault(key, []).append(line)
-    for key, lines in seen.items():
+        seen.setdefault((clause, key), []).append(line)
+    for (_, key), lines in seen.items():
         if len(lines) > 1:
             where = ", ".join("line %s" % n if n else "an entry" for n in lines)
             warnings.append("%s is set %d times (%s); the last one is effective."

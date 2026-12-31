@@ -19,7 +19,7 @@
 # Tool: metadata | Formats: Hudi | Backends: python | Benefits from Spark: no
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["hudi>=0.7.0"]
+# dependencies = ["hudi==0.7.0"]
 # ///
 """For one or more commits, the write statistics of each partition they wrote.
 
@@ -31,7 +31,9 @@ partitions did recent commits touch" on a table with many partitions.
 Replaces hudi-cli ``commit showpartitions``; matches the Spark SQL procedure
 ``show_commit_partitions``, whose counts it follows: a file is added when its write statistic
 records ``null`` as the previous commit, and records updated are counted over the updated
-files only.
+files only. So a new file group that starts with a log file counts as an updated file: its write
+statistic records a commit. A partition where a commit replaced files and wrote none, such as a
+dropped one, has no row; a warning names it.
 """
 
 import sys
@@ -52,7 +54,7 @@ def parser():
     p = lt.Parser(prog="commit_showpartitions.py", description=__doc__.split("\n\n")[0])
     p.add_path()
     which = p.add_mutually_exclusive_group(required=True)
-    which.add_argument("--commit", action="append", type=ts.instant_arg,
+    which.add_argument("--commit", action="append", type=lt.instant_time,
                        help="A completed commit's instant time; repeat for several.")
     which.add_argument("--latest", type=lt.positive_int,
                        help="Use the N newest completed commits.")
@@ -123,6 +125,9 @@ def execute(args):
         metadata = ts.read_metadata(timeline, entry)
         if metadata is None:
             warnings.append(ts.empty_warning(entry))
+        replaced = ts.replaced_only_warning(entry, metadata, wanted)
+        if replaced:
+            warnings.append(replaced)
         for row in partition_rows(entry, metadata):
             if wanted is None or normalize_partition(row[2]) == wanted:
                 rows.append(row)
