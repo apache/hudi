@@ -27,7 +27,8 @@ take partitions out again. Design: [rfc-120.md](rfc-120.md).
 - The partition columns, one or more, are strings that the partition path holds as is: a simple or complex key generator,
   and no partition column that is also an ordering field. The table schema must list them, although the files of a Hive
   table do not hold them.
-- All partitions to register live under one source root. It becomes the table's `hoodie.bootstrap.base.path`.
+- All partitions to register live under one source root. It becomes the table's `hoodie.bootstrap.base.path`. It must not
+  be the table path, under it, or contain it.
 - Turn off metadata indexes other than `files` for every writer of the table, including Spark writers, which enable
   column stats by default:
   `hoodie.metadata.index.column.stats.enable=false`, `hoodie.metadata.index.partition.stats.enable=false`
@@ -36,8 +37,11 @@ take partitions out again. Design: [rfc-120.md](rfc-120.md).
   create schema, or `hoodie.avro.schema` in the write config.
 - The table must not use schema-on-read evolution. Do not set both `hoodie.schema.on.read.enable` and
   `hoodie.datasource.write.reconcile.schema` for any writer of the table.
-- Empty (zero-byte) files in the source partitions are skipped.
-- Do not delete or modify files under the source root while they are registered.
+- Empty (zero-byte) files in the source partitions, and files still being copied (`*._COPYING_`), are skipped. Register a
+  partition only once it is completely written: with the metadata table, files that arrive later are never read.
+- Do not add, delete or modify files under the source root while they are registered. A Hive `INSERT OVERWRITE` of a
+  registered partition, for example, makes queries fail with the metadata table, which keeps the files as of the
+  registration, and changes their results without it, as every read then lists the source again.
 
 ## 2. Register partitions
 
@@ -71,7 +75,9 @@ call run_bootstrap(
 default, metadata-only bootstrap, then applies, and that reads every source file.
 
 **Bootstrapping again (table with data):** a second bootstrap with the selector above registers the source partitions
-that are not in the table yet. It works only through the datasource in append mode or the write client.
+that are not in the table yet. It fails as a whole ("was unregistered at") if one of them was unregistered by an instant
+still in the active timeline: wait until that instant is archived, or register the other partitions with the procedure
+below. It works only through the datasource in append mode or the write client.
 `run_bootstrap` and HoodieStreamer `--run-bootstrap` refuse an existing table, and their overwrite option
 (`bootstrap_overwrite`, `--bootstrap-overwrite`) **deletes it first**. With those, register more partitions with the
 procedure below.
@@ -86,14 +92,8 @@ call register_zero_copy_bootstrap_partitions(
   options => 'hoodie.metadata.index.column.stats.enable=false,hoodie.metadata.index.partition.stats.enable=false');
 ```
 
-To register by partition values instead of names, give a filter. Partitions already in the table are skipped, so
-the same call can run on a schedule (for example, register everything older than 90 days):
-
-```sql
-call register_zero_copy_bootstrap_partitions(table => 'db.t', partition_filter => "datestr <= '2021-12-31'", dry_run => true);
-```
-
-`dry_run => true` returns the matching partitions without registering them.
+Partitions are given by name. Registering by a filter on partition values (`partition_filter`), with a `dry_run`, is a
+follow-up and not available yet.
 
 Use `path => '<table path>'` instead of `table =>` for a table not in the catalog. Registration is rejected for a
 partition that is already registered, already exists under the table, or was unregistered recently (while the
@@ -128,8 +128,9 @@ call unregister_zero_copy_bootstrap_partitions(
   options => 'hoodie.metadata.index.column.stats.enable=false,hoodie.metadata.index.partition.stats.enable=false');
 ```
 
-The partition leaves the table; its files stay under the source root. With the metadata table, the next clean removes
-its entries. Nothing under the source root is ever deleted.
+The partition leaves the table; its files stay under the source root. With the metadata table, a later clean removes its
+entries: once the unregistration is past the cleaner's retention with the default policy (`KEEP_LATEST_COMMITS`), or
+the next one with `KEEP_LATEST_FILE_VERSIONS`. Nothing under the source root is ever deleted.
 
 Unregistering the last partition ends the restrictions of the table: `hoodie.bootstrap.register.only.enable`,
 `hoodie.bootstrap.base.path` and `.hoodie/.aux/.register_only_bootstrap/` are removed, metadata indexes can be turned on,
@@ -155,7 +156,12 @@ Time travel to an instant before the unregistration fails, whichever partitions 
 | "does not support the bucket index" | A writer uses `hoodie.index.type=BUCKET` | Use another index while the table has registered partitions |
 | "Failed insert schema compatibility check" | Registering with a schema older than the table's | Pass the table's current schema |
 | "the schema must be provided in the write config" | Register-only bootstrap with no schema | Set `hoodie.avro.schema` |
-| "already registered" / "already exists under the table" | The partition is in the table already | Leave it out |
+| "already registered" / "already exist under the table" | The partition is in the table already | Leave it out |
+| "was unregistered at" | The partition was unregistered by an instant still in the active timeline | Register it again once that instant is archived. In a second bootstrap, it blocks the other partitions too: register those with the procedure |
+| "does not match the table's partitioning" | The partition name does not have one level per partition field, or is hive-style (`field=value`) and the table is not, or the reverse | Fix the name. If the source is laid out differently from the table, rewrite the partitions instead |
+| "has no bootstrap base path to register partitions from" | The first registration, or the first after everything was unregistered, without a source root | Pass `source_base_path` |
+| "are not registered by zero copy bootstrap" | Unregistering a partition that is not registered, or is a native one | Fix the name; section 3 shows where registered partitions are listed |
+| "overlaps the table base path" | The source root is the table path, under it, or contains it | Move the source out of the table path, or create the table elsewhere |
 | "can only be registered from the table's bootstrap base path" | Another source root | Move or register from the configured root |
 | "set hoodie.allow.empty.commit=true" | Empty commits disabled | Enable them for the registering writer |
 | "does not exist at" | A mistyped partition or source root, or the partition directory is gone | Fix the name, or restore the directory |
@@ -168,6 +174,7 @@ Time travel to an instant before the unregistration fails, whichever partitions 
 
 ## Limits
 
-Copy-on-write, parquet tables partitioned by plain string columns, Spark reads only; read-only registered partitions; metadata table `files`
-partition only; one source root per table; no schema-on-read evolution; no time travel before an unregistration; registered rows are not in incremental or streaming reads; readers from earlier Hudi releases
-do not see registered partitions, and other engines fail on the table.
+Copy-on-write, parquet tables partitioned by plain string columns, Spark reads only; read-only registered partitions;
+metadata table `files` partition only; one source root per table; no schema-on-read evolution; no time travel before an
+unregistration; registered rows are not in incremental or streaming reads; readers from earlier Hudi releases do not see
+registered partitions, and other engines fail on the table.
