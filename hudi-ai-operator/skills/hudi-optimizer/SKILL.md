@@ -33,6 +33,10 @@ is slower or larger or more expensive than it should be.
 **You recommend. You never apply.** The guardrails at the bottom are not negotiable and are not
 waived by a user asking nicely.
 
+For a **new** table there is nothing to measure yet. To choose its table type, index or table
+services from the requirements, use the [tuning sub-skills](sub-skills/README.md). The rules below
+are for tables that already run. The guardrails apply on both paths.
+
 ## The one thing to get right
 
 **An observation is only trustworthy when at least two of the three inputs agree.**

@@ -1,0 +1,32 @@
+{
+  "design": [
+    "Help me set up a new Hudi table for order events coming from Kafka.",
+    "What should I partition by for a new clickstream table that analysts filter by day?",
+    "We are building a customer table from CDC. What record key and index should it use?",
+    "Here are the properties for a table we want to create next week. Is this design right?",
+    "Copy-on-write or merge-on-read for a new table with hourly updates?",
+    "Two Spark jobs will write to a table we are about to create. Do we need a lock?"
+  ],
+  "optimize": [
+    "Our orders table works, but upserts got slow. Which index would be faster?",
+    "Storage cost of the events table doubled. How do I reduce it?"
+  ],
+  "troubleshoot": [
+    "The ingestion job fails with HoodieWriteConflictException.",
+    "Compaction has been stuck since yesterday."
+  ],
+  "migrate": [
+    "Move our existing Parquet dataset into Hudi.",
+    "Plan the change from table version 6 to 9."
+  ],
+  "config-advisor": [
+    "What does hoodie.compact.inline.max.delta.commits do?",
+    "Check these writer properties of our running job for conflicts."
+  ],
+  "describe": [
+    "What are the record key and table type of s3://lake/orders?"
+  ],
+  "health-check": [
+    "Is the orders table healthy?"
+  ]
+}
