@@ -19,10 +19,10 @@
 
 package org.apache.hudi.metadata.index.expression;
 
-import org.apache.hudi.common.config.HoodieMetadataConfig;
 import org.apache.hudi.common.data.HoodieData;
 import org.apache.hudi.common.data.HoodiePairData;
 import org.apache.hudi.common.engine.HoodieEngineContext;
+import org.apache.hudi.common.fs.FSUtils;
 import org.apache.hudi.common.model.HoodieCommitMetadata;
 import org.apache.hudi.common.model.HoodieIndexDefinition;
 import org.apache.hudi.common.model.HoodieIndexMetadata;
@@ -105,15 +105,16 @@ public class ExpressionIndexer extends BaseIndexer {
     ValidationUtils.checkState(indexDefinition != null, "Expression Index definition is not present for index " + indexName);
 
     List<FileSliceAndPartition> fileSlices = context.latestFileSlices().get();
-    List<FileInfoAndPartition> filesToIndex = new ArrayList<>();
+    List<FileInfoAndPartition> allFiles = new ArrayList<>();
     fileSlices.forEach(fsp -> {
       // Keep the bootstrap source file of a METADATA_ONLY bootstrap skeleton base file, which holds the data columns
-      fsp.getFileSlice().getBaseFile().ifPresent(baseFile -> filesToIndex.add(FileInfoAndPartition.of(
+      fsp.getFileSlice().getBaseFile().ifPresent(baseFile -> allFiles.add(FileInfoAndPartition.of(
           fsp.getPartitionPath(), baseFile.getPath(), baseFile.getFileSize(), baseFile.getBootstrapBaseFile())));
       fsp.getFileSlice().getLogFiles()
           .forEach(hoodieLogFile
-              -> filesToIndex.add(FileInfoAndPartition.of(fsp.getPartitionPath(), hoodieLogFile.getPath().toString(), hoodieLogFile.getFileSize())));
+              -> allFiles.add(FileInfoAndPartition.of(fsp.getPartitionPath(), hoodieLogFile.getPath().toString(), hoodieLogFile.getFileSize())));
     });
+    List<FileInfoAndPartition> filesToIndex = filterFilesToIndex(indexDefinition, allFiles);
 
     int fileGroupCount = dataTableWriteConfig.getMetadataConfig().getExpressionIndexFileGroupCount();
     if (filesToIndex.isEmpty()) {
@@ -177,7 +178,10 @@ public class ExpressionIndexer extends BaseIndexer {
     ValidationUtils.checkState(indexDefinition != null, "Expression Index definition is not present for index " + indexPartition);
 
     // Step 1: Generate partition, file path and size descriptors from the newly created files in the commit metadata
-    List<FileInfoAndPartition> filesToIndex = getFilesToIndex(commitMetadata);
+    List<FileInfoAndPartition> filesToIndex = filterFilesToIndex(indexDefinition, getFilesToIndex(commitMetadata));
+    if (filesToIndex.isEmpty()) {
+      return engineContext.emptyHoodieData();
+    }
     int parallelism = Math.min(filesToIndex.size(), dataTableWriteConfig.getMetadataConfig().getExpressionIndexParallelism());
     HoodieSchema tableSchema;
     try {
@@ -207,6 +211,17 @@ public class ExpressionIndexer extends BaseIndexer {
             new StoragePath(dataTableMetaClient.getBasePath(), writeStat.getPath()).toString(),
             writeStat.getFileSizeInBytes()))));
     return filesToIndex;
+  }
+
+  /**
+   * A bloom filter expression index covers base files only, like the bloom filter index. Readers treat a file without
+   * a bloom filter as a candidate, so log files stay readable for queries.
+   */
+  private static List<FileInfoAndPartition> filterFilesToIndex(HoodieIndexDefinition indexDefinition, List<FileInfoAndPartition> files) {
+    if (!PARTITION_NAME_BLOOM_FILTERS.equalsIgnoreCase(indexDefinition.getIndexType())) {
+      return files;
+    }
+    return files.stream().filter(file -> FSUtils.isBaseFile(new StoragePath(file.filePath()))).collect(Collectors.toList());
   }
 
   private Option<PartitionStatsRecordsFunction>
@@ -261,16 +276,15 @@ public class ExpressionIndexer extends BaseIndexer {
       String indexName = entry.getKey();
       HoodieIndexDefinition indexDefinition = entry.getValue();
       if (MetadataPartitionType.EXPRESSION_INDEX.equals(fromPartitionPath(indexDefinition.getIndexName()))) {
+        // The records must carry the expression index partition, not the partition of the index type they reuse
         if (indexDefinition.getIndexType().equalsIgnoreCase(PARTITION_NAME_BLOOM_FILTERS)) {
-          indexRecordsList.add(IndexPartitionAndRecords.of(indexName,
-              BloomFiltersIndexer.convertMetadataToBloomFilterRecords(context.cleanMetadata(), engineContext, context.instantTime(), dataTableWriteConfig.getBloomIndexParallelism())));
+          indexRecordsList.add(IndexPartitionAndRecords.of(indexName, BloomFiltersIndexer.convertMetadataToBloomFilterRecords(
+              context.cleanMetadata(), engineContext, context.instantTime(), dataTableWriteConfig.getBloomIndexParallelism(), indexName)));
         } else if (indexDefinition.getIndexType().equalsIgnoreCase(PARTITION_NAME_COLUMN_STATS)) {
-          HoodieMetadataConfig modifiedMetadataConfig = HoodieMetadataConfig.newBuilder()
-              .withProperties(dataTableWriteConfig.getMetadataConfig().getProps())
-              .withColumnStatsIndexForColumns(String.join(",", indexDefinition.getSourceFields()))
-              .build();
           indexRecordsList.add(IndexPartitionAndRecords.of(indexName, ColumnStatsIndexer.convertMetadataToColumnStatsRecords(
-              context.cleanMetadata(), engineContext, dataTableMetaClient, modifiedMetadataConfig, Option.of(dataTableWriteConfig.getRecordMerger().getRecordType()))));
+              context.cleanMetadata(), engineContext, indexDefinition.getSourceFields(),
+              HoodieTableMetadataUtil.existingIndexVersionOrDefault(indexName, dataTableMetaClient), indexName,
+              dataTableWriteConfig.getMetadataConfig().getColumnStatsIndexParallelism())));
         } else {
           throw new HoodieMetadataException("Unsupported expression index type");
         }

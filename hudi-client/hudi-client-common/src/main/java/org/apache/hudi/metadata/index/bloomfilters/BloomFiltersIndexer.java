@@ -181,6 +181,26 @@ public class BloomFiltersIndexer extends BaseIndexer {
       HoodieEngineContext engineContext,
       String instantTime,
       int bloomIndexParallelism) {
+    return convertMetadataToBloomFilterRecords(cleanMetadata, engineContext, instantTime, bloomIndexParallelism,
+        BLOOM_FILTERS.getPartitionPath());
+  }
+
+  /**
+   * Convert clean metadata to bloom filter index records in the given metadata partition.
+   *
+   * @param cleanMetadata           - Clean action metadata
+   * @param engineContext           - Engine context
+   * @param instantTime             - Clean action instant time
+   * @param bloomIndexParallelism   - Parallelism for bloom filter record generation
+   * @param metadataPartitionName   - Metadata partition the records belong to
+   * @return List of bloom filter index records for the clean metadata
+   */
+  public static HoodieData<HoodieRecord> convertMetadataToBloomFilterRecords(
+      HoodieCleanMetadata cleanMetadata,
+      HoodieEngineContext engineContext,
+      String instantTime,
+      int bloomIndexParallelism,
+      String metadataPartitionName) {
     List<Pair<String, String>> deleteFileList = new ArrayList<>();
     cleanMetadata.getPartitionMetadata().forEach((partition, partitionMetadata) -> {
       // Files deleted from a partition
@@ -197,6 +217,6 @@ public class BloomFiltersIndexer extends BaseIndexer {
     HoodieData<Pair<String, String>> deleteFileListRDD = engineContext.parallelize(deleteFileList, parallelism);
     return deleteFileListRDD.map(deleteFileInfoPair -> HoodieMetadataPayload.createBloomFilterMetadataRecord(
         deleteFileInfoPair.getLeft(), deleteFileInfoPair.getRight(), instantTime, StringUtils.EMPTY_STRING,
-        ByteBuffer.allocate(0), true));
+        ByteBuffer.allocate(0), true, metadataPartitionName));
   }
 }

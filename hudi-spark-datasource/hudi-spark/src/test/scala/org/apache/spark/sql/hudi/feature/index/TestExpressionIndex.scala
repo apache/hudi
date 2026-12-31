@@ -762,11 +762,68 @@ class TestExpressionIndex extends HoodieSparkSqlTestBase with SparkAdapterSuppor
               // verify that file for price=1000 is cleaned
               assertTrue(HoodieTestUtils.getCleanedFiles(metaClient, lastCleanInstant.get()).get(0).getValue.equals(fileName))
 
-              // verify there are new updates to expression index with isDeleted true for cleaned file
-              checkAnswer(s"select ColumnStatsMetadata.minValue.member6.value, ColumnStatsMetadata.maxValue.member6.value, ColumnStatsMetadata.isDeleted from hudi_metadata('$tableName') where type=3 and ColumnStatsMetadata.fileName='$fileName'")(
-                Seq("2022-09-26", "2022-09-26", false) // for cleaned file, there won't be any stats produced.
-              )
+              // verify the expression index stats of the cleaned file are deleted
+              checkAnswer(s"select ColumnStatsMetadata.minValue.member6.value, ColumnStatsMetadata.maxValue.member6.value, ColumnStatsMetadata.isDeleted from hudi_metadata('$tableName') where type=3 and ColumnStatsMetadata.fileName='$fileName'")()
             }
+          }
+        }
+      }
+    }
+  }
+
+  test("Test Expression Indexes Of Different Types On One Column With Cleaning") {
+    withTempDir { tmp =>
+      Seq("cow", "mor").foreach { tableType =>
+        val tableName = generateTableName + s"_two_types_$tableType"
+        val basePath = s"${tmp.getCanonicalPath}/$tableName"
+        spark.sql(
+          s"""
+             |create table $tableName (
+             |  id int,
+             |  name string,
+             |  ts long,
+             |  price int
+             |) using hudi
+             | options (
+             |  primaryKey ='id',
+             |  type = '$tableType',
+             |  preCombineField = 'ts',
+             |  hoodie.metadata.compact.max.delta.commits = '3',
+             |  hoodie.clean.policy = 'KEEP_LATEST_COMMITS',
+             |  ${HoodieCleanConfig.CLEANER_COMMITS_RETAINED.key} = '1'
+             | )
+             | partitioned by(price)
+             | location '$basePath'
+       """.stripMargin)
+
+        withSQLConf(HoodieMetadataConfig.ENABLE_METADATA_INDEX_COLUMN_STATS.key -> "true") {
+          withCompactionConfigs(tableType) {
+            spark.sql(s"insert into $tableName values(1, 'A1', 1000, 10), (2, 'A2', 1000, 10), (3, 'A3', 1000, 20)")
+            spark.sql(s"create index idx_name_cs on $tableName using column_stats(name) options(expr='lower')")
+            spark.sql(s"create index idx_name_bf on $tableName using bloom_filters(name) options(expr='lower')")
+            // new file slices in both partitions, so the cleaner deletes older ones and the metadata table compacts
+            (1 to 5).foreach { i =>
+              spark.sql(s"update $tableName set name = 'B$i', ts = ${1000 + i} where id = 1")
+              spark.sql(s"update $tableName set ts = ${1000 + i} where id = 3")
+            }
+
+            val metaClient = createMetaClient(spark, basePath)
+            assertFalse(metaClient.getActiveTimeline.getCleanerTimeline.filterCompletedInstants.empty)
+            val metadataMetaClient = createMetaClient(spark, s"$basePath/.hoodie/metadata")
+            assertFalse(metadataMetaClient.getActiveTimeline.getCommitTimeline.filterCompletedInstants.empty)
+            // each metadata partition only holds its own file groups
+            val storage = metaClient.getStorage
+            val columnStatsFiles = JavaConverters.asScalaBufferConverter(
+              storage.listDirectEntries(new StoragePath(s"$basePath/.hoodie/metadata/column_stats"))).asScala
+              .map(_.getPath.getName.stripPrefix(".")).filter(name => !name.startsWith("hoodie_partition_metadata"))
+            assertTrue(columnStatsFiles.nonEmpty)
+            assertTrue(columnStatsFiles.forall(_.startsWith(MetadataPartitionType.COLUMN_STATS.getFileIdPrefix)), columnStatsFiles.mkString(","))
+            assertFalse(storage.exists(new StoragePath(s"$basePath/.hoodie/metadata/bloom_filters")))
+
+            // a write after the metadata table compaction and queries through both expression indexes
+            spark.sql(s"insert into $tableName values(4, 'A4', 1000, 20)")
+            checkAnswer(s"select id, name from $tableName where lower(name) = 'b5'")(Seq(1, "B5"))
+            checkAnswer(s"select id, name from $tableName where lower(name) in ('a2', 'a4')")(Seq(2, "A2"), Seq(4, "A4"))
           }
         }
       }
