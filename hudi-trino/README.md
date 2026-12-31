@@ -19,6 +19,23 @@
 
 Hudi connector for Trino (RFC-105). Published as `org.apache.hudi:hudi-trino` -- a regular non-shaded JAR. The Trino-side `trino-hudi` plugin module depends on this artifact and Trino's URLClassLoader isolates the plugin's transitive deps from the rest of the server, so no shading is required.
 
+## Trino views and access control
+
+Hudi can read Trino views stored in the Hive metastore, including views created by a Hive catalog
+that shares the same metastore. The `hudi.security` catalog property controls access.
+
+| Value | Behavior |
+|---|---|
+| `allow-all` (default) | Allow view changes subject to Trino's system access control. Store view ownership in the metastore. |
+| `read-only` | Read tables, views and metadata. Reject writes to the metastore. |
+| `system` | Delegate authorization and view ownership to Trino's system security. Definer views require system support for resolving their owners. |
+
+With write access, you can use `CREATE VIEW`, `CREATE OR REPLACE VIEW`, `DROP VIEW`,
+`COMMENT ON VIEW` and `COMMENT ON COLUMN` for views. A Hive catalog's access rules do not
+apply to queries through Hudi. Set `hudi.security=read-only` to prevent changes to shared views
+through Hudi unless your system access rules already protect them. Materialized views and
+`ALTER VIEW REFRESH` are unsupported.
+
 ## Bootstrap Trino (do this first)
 
 On master no `io.trino` artifact resolves from Maven Central: master tracks `trinodb/trino` master at the commit pinned by `trino.sha` in the root pom, and Trino publishes no SNAPSHOT artifacts. Pin ownership: the nightly `Hudi Trino SPI Compatibility` job verifies trino HEAD and pushes a `bot/trino-pin` branch (also refreshing `trino.e2e.version`); a committer opens and merges its PR, so the pin advances roughly nightly-to-weekly. One time per pin advance, clone `trinodb/trino` (or reuse a checkout) and build it under JDK 25:
