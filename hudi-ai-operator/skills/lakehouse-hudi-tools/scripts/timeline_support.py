@@ -39,7 +39,7 @@ ACTIVE, ARCHIVED = "active", "archived"
 NULL_COMMIT = "null"
 
 TRACKED = {
-    "instants": "apache/hudi-rs#1413",
+    "instants": "apache/hudi-rs#1412",
     "completion_time": "apache/hudi#21214",
     "archive": "apache/hudi#21215",
 }
