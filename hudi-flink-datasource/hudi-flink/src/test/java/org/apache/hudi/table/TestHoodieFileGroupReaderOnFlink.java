@@ -181,6 +181,11 @@ public class TestHoodieFileGroupReaderOnFlink extends TestHoodieFileGroupReaderB
   }
 
   @Override
+  protected int getFieldCount(RowData record) {
+    return record.getArity();
+  }
+
+  @Override
   public void assertRecordMatchesSchema(HoodieSchema schema, RowData record) {
     // TODO: Add support for RowData
   }

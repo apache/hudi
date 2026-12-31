@@ -18,6 +18,7 @@
 
 package org.apache.hudi.index;
 
+import org.apache.hudi.common.ResolvedDeletionVectors;
 import org.apache.hudi.common.config.RecordMergeMode;
 import org.apache.hudi.common.config.TypedProperties;
 import org.apache.hudi.common.data.HoodieData;
@@ -92,6 +93,7 @@ import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.storage.StoragePathInfo;
 import org.apache.hudi.table.HoodieTable;
+import org.apache.hudi.table.action.TableServiceDeletionVectors;
 import org.apache.hudi.table.action.commit.BaseWriteHelper;
 import org.apache.hudi.table.action.commit.ReplacedFormatMetaColumns;
 
@@ -111,6 +113,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.stream.Collectors;
 
 import static java.util.stream.Collectors.toList;
 import static org.apache.hudi.common.config.HoodieMetadataConfig.GLOBAL_RECORD_LEVEL_INDEX_ENABLE_PROP;
@@ -357,6 +360,8 @@ public class HoodieIndexUtils {
     if (instantTime.isEmpty()) {
       return hoodieTable.getContext().emptyHoodieData();
     }
+    Option<ResolvedDeletionVectors> deletionVectors = metaClient.getTableConfig().isDeletionVectorsEnabled()
+        ? resolveDeletionVectors(locationsAndKeys.map(Pair::getLeft).collectAsList(), hoodieTable, instantTime.get()) : Option.empty();
     return locationsAndKeys.flatMap(locationAndKeys -> {
       Pair<String, String> p = locationAndKeys.getLeft();
       boolean withRowPositions = locationAndKeys.getRight().isPresent();
@@ -385,6 +390,9 @@ public class HoodieIndexUtils {
           .withProps(metaClient.getTableConfig().getProps())
           .withShouldUseRecordPosition(withRowPositions && config.getBooleanOrDefault(MERGE_USE_RECORD_POSITIONS))
           .withFileGroupUpdateCallback(withRowPositions ? Option.of(rowPositions) : Option.empty())
+          .withDeletionVector(deletionVectors.isPresent() && fileSlice.getBaseFile().isPresent()
+              ? deletionVectors.get().getRef(fileSlice.getBaseFile().get().getPath()) : null)
+          .withDeletionVectorSupport(metaClient.getTableFormat().getDeletionVectorSupport().orElse(null))
           .build();
       try {
         if (withRowPositions) {
@@ -424,6 +432,23 @@ public class HoodieIndexUtils {
   }
 
   /**
+   * Resolves the deletion vectors of the base files of the given file groups, by partition path and file ID, on the
+   * driver.
+   */
+  private static Option<ResolvedDeletionVectors> resolveDeletionVectors(List<Pair<String, String>> fileGroups, HoodieTable<?, ?, ?, ?> hoodieTable,
+                                                                        String instantTime) {
+    Map<String, Set<String>> fileIdsByPartition = fileGroups.stream()
+        .collect(Collectors.groupingBy(Pair::getLeft, Collectors.mapping(Pair::getRight, Collectors.toSet())));
+    Map<String, List<HoodieBaseFile>> baseFilesByPartition = new HashMap<>();
+    fileIdsByPartition.forEach((partition, fileIds) -> baseFilesByPartition.put(partition, hoodieTable.getHoodieView()
+        .getLatestMergedFileSlicesBeforeOrOn(partition, instantTime)
+        .filter(fileSlice -> fileIds.contains(fileSlice.getFileId()) && fileSlice.getBaseFile().isPresent())
+        .map(fileSlice -> fileSlice.getBaseFile().get())
+        .collect(toList())));
+    return TableServiceDeletionVectors.resolve(hoodieTable.getMetaClient(), baseFilesByPartition);
+  }
+
+  /**
    * Returns the iterator, which also closes the reader of the values of the format meta columns, if any.
    */
   private static <T> ClosableIterator<T> withClose(ClosableIterator<T> iterator, ReplacedFormatMetaColumns.BaseFileValues baseFileValues) {
@@ -455,9 +480,9 @@ public class HoodieIndexUtils {
   /**
    * Gives the records a file group reader returns the position of their row in the base file. The reader returns the
    * rows of the base file in order, before the records only the log files hold, and drops a deleted row after telling
-   * this callback, as a delete or as a deleted duplicate of an earlier row with its key, so a returned record's row
-   * comes after every row returned or deleted before it. A record only the log files hold is reported to this callback
-   * as an insert before it is returned, and has no position.
+   * this callback, as a delete, as a deleted duplicate of an earlier row with its key or as deleted by the deletion
+   * vector of the base file, so a returned record's row comes after every row returned or deleted before it. A record
+   * only the log files hold is reported to this callback as an insert before it is returned, and has no position.
    */
   private static class RowPositionCounter<R> implements BaseFileUpdateCallback<R> {
     private final boolean hasBaseFile;
@@ -490,6 +515,11 @@ public class HoodieIndexUtils {
 
     @Override
     public void onDeletedDuplicate() {
+      next();
+    }
+
+    @Override
+    public void onDeletedByDeletionVector() {
       next();
     }
 

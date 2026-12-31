@@ -18,8 +18,10 @@
 
 package org.apache.hudi.io;
 
+import org.apache.hudi.common.ResolvedDeletionVectors;
 import org.apache.hudi.common.engine.TaskContextSupplier;
 import org.apache.hudi.common.model.HoodieRecord;
+import org.apache.hudi.common.util.Option;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.table.HoodieTable;
 import org.apache.hudi.util.CommonClientUtils;
@@ -27,6 +29,21 @@ import org.apache.hudi.util.CommonClientUtils;
 import java.util.Iterator;
 
 public class AppendHandleFactory<T, I, K, O> extends WriteHandleFactory<T, I, K, O> {
+
+  private final Option<ResolvedDeletionVectors> deletionVectors;
+
+  public AppendHandleFactory() {
+    this(Option.empty());
+  }
+
+  /**
+   * @param deletionVectors the deletion vectors of the base files the write deletes from, if the table keeps its deletes
+   *                        in deletion vectors. The handles created for the records of an existing file group then
+   *                        write deletion vectors instead of log files; a new file group has no rows to delete
+   */
+  public AppendHandleFactory(Option<ResolvedDeletionVectors> deletionVectors) {
+    this.deletionVectors = deletionVectors;
+  }
 
   @Override
   public HoodieAppendHandle<T, I, K, O> create(final HoodieWriteConfig hoodieConfig, final String commitTime,
@@ -46,6 +63,10 @@ public class AppendHandleFactory<T, I, K, O> extends WriteHandleFactory<T, I, K,
                                                final HoodieTable<T, I, K, O> hoodieTable, final String partitionPath,
                                                final String fileId, final Iterator<HoodieRecord<T>> recordItr,
                                                final TaskContextSupplier sparkTaskContextSupplier) {
+    if (deletionVectors.isPresent()) {
+      return new DeletionVectorAppendHandle<>(hoodieConfig, commitTime, hoodieTable, partitionPath,
+          fileId, recordItr, sparkTaskContextSupplier, deletionVectors.get());
+    }
     if (CommonClientUtils.shouldWriteNativeLogs(hoodieConfig)) {
       return new HoodieNativeLogAppendHandle<>(hoodieConfig, commitTime, hoodieTable, partitionPath,
           fileId, recordItr, sparkTaskContextSupplier);

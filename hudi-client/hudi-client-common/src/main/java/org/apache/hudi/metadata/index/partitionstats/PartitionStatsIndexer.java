@@ -173,7 +173,10 @@ public class PartitionStatsIndexer extends BaseIndexer {
       // Gather statistics and the expected file inventory independently for each affected partition.
       // Missing file/column records must invalidate that column's partition statistics.
       List<HoodieWriteStat> allWriteStats = commitMetadata.getPartitionToWriteStats().values().stream()
-          .flatMap(Collection::stream).collect(Collectors.toList());
+          .flatMap(Collection::stream)
+          // A write that added no file, such as one that only deleted rows through a deletion vector, has no path
+          .filter(writeStat -> writeStat.getPath() != null)
+          .collect(Collectors.toList());
       if (allWriteStats.isEmpty()) {
         return engineContext.emptyHoodieData();
       }

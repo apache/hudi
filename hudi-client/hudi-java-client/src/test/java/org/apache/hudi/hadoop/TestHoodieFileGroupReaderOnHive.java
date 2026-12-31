@@ -111,6 +111,11 @@ public class TestHoodieFileGroupReaderOnHive extends HoodieFileGroupReaderOnJava
   }
 
   @Override
+  protected int getFieldCount(ArrayWritable record) {
+    return record.get().length;
+  }
+
+  @Override
   public void assertRecordMatchesSchema(HoodieSchema schema, ArrayWritable record) {
     ArrayWritableTestUtil.assertArrayWritableMatchesSchema(schema.toAvroSchema(), record);
   }

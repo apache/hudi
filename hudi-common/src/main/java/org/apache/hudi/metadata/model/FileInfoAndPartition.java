@@ -19,6 +19,7 @@
 
 package org.apache.hudi.metadata.model;
 
+import org.apache.hudi.common.DeletionVectorRef;
 import org.apache.hudi.common.model.BaseFile;
 import org.apache.hudi.common.util.Option;
 
@@ -40,19 +41,27 @@ public class FileInfoAndPartition implements Serializable {
   private final long size;
   // Bootstrap source file of a METADATA_ONLY bootstrap skeleton base file, which holds the data columns
   private final Option<BaseFile> bootstrapBaseFile;
+  /**
+   * Deletion vector of a base file as the file group reader takes it: empty when the base file has none, null when it
+   * was not resolved, which a table with deletion vectors refuses to read.
+   */
+  private final Option<DeletionVectorRef> deletionVector;
 
-  private FileInfoAndPartition(String partitionPath, String filePath, long size, Option<BaseFile> bootstrapBaseFile) {
+  private FileInfoAndPartition(String partitionPath, String filePath, long size, Option<BaseFile> bootstrapBaseFile,
+                               Option<DeletionVectorRef> deletionVector) {
     this.partitionPath = partitionPath;
     this.filePath = filePath;
     this.size = size;
     this.bootstrapBaseFile = bootstrapBaseFile;
+    this.deletionVector = deletionVector;
   }
 
   public static FileInfoAndPartition of(String partition, String filePath, long size) {
-    return new FileInfoAndPartition(partition, filePath, size, Option.empty());
+    return new FileInfoAndPartition(partition, filePath, size, Option.empty(), null);
   }
 
-  public static FileInfoAndPartition of(String partition, String filePath, long size, Option<BaseFile> bootstrapBaseFile) {
-    return new FileInfoAndPartition(partition, filePath, size, bootstrapBaseFile);
+  public static FileInfoAndPartition of(String partition, String filePath, long size, Option<BaseFile> bootstrapBaseFile,
+                                        Option<DeletionVectorRef> deletionVector) {
+    return new FileInfoAndPartition(partition, filePath, size, bootstrapBaseFile, deletionVector);
   }
 }
