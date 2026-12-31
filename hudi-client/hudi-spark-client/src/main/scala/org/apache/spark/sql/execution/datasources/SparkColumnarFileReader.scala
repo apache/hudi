@@ -48,4 +48,30 @@ trait SparkColumnarFileReader extends Serializable {
            filters: Seq[Filter],
            storageConf: StorageConfiguration[Configuration],
            tableSchemaOpt: util.Option[MessageType] = util.Option.empty()): Iterator[InternalRow]
+
+  /**
+   * Read an individual file whose length is known from the table's file listing, which lets a
+   * reader open the file without looking up its status. Readers that cannot use the length
+   * read the file as [[read]] does.
+   *
+   * @param file               file to read
+   * @param fileLength         length of the whole file in bytes, as listed by the table; not positive if unknown
+   * @param requiredSchema     desired output schema of the data
+   * @param partitionSchema    schema of the partition columns. Partition values will be appended to the end of every row
+   * @param internalSchemaOpt  option of internal schema for schema.on.read
+   * @param filters            filters for data skipping. Not guaranteed to be used; the spark plan will also apply the filters.
+   * @param storageConf        the hadoop conf
+   * @param tableSchemaOpt     option of table schema for timestamp precision conversion
+   * @return iterator of rows read from the file output type says [[InternalRow]] but could be [[ColumnarBatch]]
+   */
+  def read(file: PartitionedFile,
+           fileLength: Long,
+           requiredSchema: StructType,
+           partitionSchema: StructType,
+           internalSchemaOpt: util.Option[InternalSchema],
+           filters: Seq[Filter],
+           storageConf: StorageConfiguration[Configuration],
+           tableSchemaOpt: util.Option[MessageType]): Iterator[InternalRow] = {
+    read(file, requiredSchema, partitionSchema, internalSchemaOpt, filters, storageConf, tableSchemaOpt)
+  }
 }

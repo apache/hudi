@@ -72,4 +72,15 @@ class MultipleColumnarFileFormatReader(parquetReader: SparkColumnarFileReader, o
         throw new IllegalArgumentException(s"Unsupported file format for file: $filePath")
     }
   }
+
+  override def read(file: PartitionedFile, fileLength: Long, requiredSchema: StructType, partitionSchema: StructType,
+                    internalSchemaOpt: util.Option[InternalSchema], filters: Seq[Filter], storageConf: StorageConfiguration[Configuration],
+                    tableSchemaOpt: util.Option[org.apache.parquet.schema.MessageType]): Iterator[InternalRow] = {
+    val filePath = sparkAdapter.getSparkPartitionedFileUtils.getPathFromPartitionedFile(file)
+    if (HoodieFileFormat.fromFileExtension(filePath.getFileExtension) == HoodieFileFormat.PARQUET) {
+      parquetReader.read(file, fileLength, requiredSchema, partitionSchema, internalSchemaOpt, filters, storageConf, tableSchemaOpt)
+    } else {
+      read(file, requiredSchema, partitionSchema, internalSchemaOpt, filters, storageConf, tableSchemaOpt)
+    }
+  }
 }

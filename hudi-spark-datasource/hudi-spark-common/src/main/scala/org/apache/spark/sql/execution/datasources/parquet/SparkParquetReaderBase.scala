@@ -65,6 +65,28 @@ abstract class SparkParquetReaderBase(enableVectorizedReader: Boolean,
                  filters: Seq[Filter],
                  storageConf: StorageConfiguration[Configuration],
                  tableSchemaOpt: util.Option[org.apache.parquet.schema.MessageType] = util.Option.empty()): Iterator[InternalRow] = {
+    readFile(file, None, requiredSchema, partitionSchema, internalSchemaOpt, filters, storageConf, tableSchemaOpt)
+  }
+
+  final override def read(file: PartitionedFile,
+                          fileLength: Long,
+                          requiredSchema: StructType,
+                          partitionSchema: StructType,
+                          internalSchemaOpt: util.Option[InternalSchema],
+                          filters: Seq[Filter],
+                          storageConf: StorageConfiguration[Configuration],
+                          tableSchemaOpt: util.Option[org.apache.parquet.schema.MessageType]): Iterator[InternalRow] = {
+    readFile(file, Some(fileLength).filter(_ > 0), requiredSchema, partitionSchema, internalSchemaOpt, filters, storageConf, tableSchemaOpt)
+  }
+
+  private def readFile(file: PartitionedFile,
+                       fileLength: Option[Long],
+                       requiredSchema: StructType,
+                       partitionSchema: StructType,
+                       internalSchemaOpt: util.Option[InternalSchema],
+                       filters: Seq[Filter],
+                       storageConf: StorageConfiguration[Configuration],
+                       tableSchemaOpt: util.Option[org.apache.parquet.schema.MessageType]): Iterator[InternalRow] = {
     // A JobConf, so the task attempt context doRead builds on it reuses it instead of copying it again:
     // JobContextImpl reuses a JobConf and copies any other Configuration
     val conf = new JobConf(storageConf.unwrap())
@@ -84,7 +106,7 @@ abstract class SparkParquetReaderBase(enableVectorizedReader: Boolean,
     }
 
     ParquetWriteSupport.setSchema(requiredSchema, conf)
-    doRead(file, requiredSchema, partitionSchema, internalSchemaOpt, filters, conf, tableSchemaOpt)
+    doRead(file, fileLength, requiredSchema, partitionSchema, internalSchemaOpt, filters, conf, tableSchemaOpt)
   }
 
   /**
@@ -106,6 +128,23 @@ abstract class SparkParquetReaderBase(enableVectorizedReader: Boolean,
                        filters: Seq[Filter],
                        sharedConf: Configuration,
                        tableSchemaOpt: util.Option[org.apache.parquet.schema.MessageType]): Iterator[InternalRow]
+
+  /**
+   * Reads a parquet file whose length may be known from the table's file listing. Spark versions
+   * whose reader cannot use the length read the file as [[doRead]] does without it.
+   *
+   * @param fileLength length of the whole file in bytes, if known
+   */
+  protected def doRead(file: PartitionedFile,
+                       fileLength: Option[Long],
+                       requiredSchema: StructType,
+                       partitionSchema: StructType,
+                       internalSchemaOpt: util.Option[InternalSchema],
+                       filters: Seq[Filter],
+                       sharedConf: Configuration,
+                       tableSchemaOpt: util.Option[org.apache.parquet.schema.MessageType]): Iterator[InternalRow] = {
+    doRead(file, requiredSchema, partitionSchema, internalSchemaOpt, filters, sharedConf, tableSchemaOpt)
+  }
 }
 
 trait SparkParquetReaderBuilder {

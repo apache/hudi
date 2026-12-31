@@ -154,14 +154,14 @@ private[parquet] class HoodieFileGroupReaderFunction(baseFileReader: Broadcast[S
             if (fileSlice.getLogFiles.findAny().isPresent) {
               readFileSliceBatches(file, fileSlice, fileSliceMapping, state, conf)
             } else {
-              readBaseFile(file, state, conf)
+              readBaseFile(file, listedBaseFileLength(Some(fileSlice)), state, conf)
             }
 
           case Some(fileSlice) if !state.isCount && (state.requiredSchema.nonEmpty || fileSlice.getLogFiles.findAny().isPresent) =>
             readFileSliceRows(file, fileSlice, fileSliceMapping, state, conf)
 
-          case _ =>
-            readBaseFile(file, state, conf)
+          case fileSliceOpt =>
+            readBaseFile(file, listedBaseFileLength(fileSliceOpt), state, conf)
         }
       // CDC queries.
       case cdcFileGroupMapping: HoodiePartitionCDCFileGroupMapping =>
@@ -176,14 +176,18 @@ private[parquet] class HoodieFileGroupReaderFunction(baseFileReader: Broadcast[S
           state.requiredSchema,
           TypedProperties.copy(state.cdcProps))
 
+      // A base-file-only slice is listed with the length of its base file
       case _ =>
-        readBaseFile(file, state, conf)
+        readBaseFile(file, file.fileSize, state, conf)
     }
     CloseableIteratorListener.addListener(iter)
   }
 
   private def scanReturnsBatch(state: HoodieFileGroupReadState): Boolean =
     state.readerProps.getBoolean(SCAN_RETURNS_BATCH_KEY, false)
+
+  private def listedBaseFileLength(fileSliceOpt: Option[FileSlice]): Long =
+    fileSliceOpt.filter(_.getBaseFile.isPresent).map(_.getBaseFile.get.getFileSize).getOrElse(-1L)
 
   private def newReaderContext(state: HoodieFileGroupReadState,
                                conf: StorageConfiguration[Configuration]): SparkFileFormatInternalRowReaderContext = {
@@ -315,6 +319,7 @@ private[parquet] class HoodieFileGroupReaderFunction(baseFileReader: Broadcast[S
   }
 
   private def readBaseFile(file: PartitionedFile,
+                           fileLength: Long,
                            state: HoodieFileGroupReadState,
                            conf: StorageConfiguration[Configuration]): Iterator[InternalRow] = {
     val schemas = state.baseFileReadSchemas
@@ -327,7 +332,7 @@ private[parquet] class HoodieFileGroupReaderFunction(baseFileReader: Broadcast[S
 
     val rawIter = if (remainingPartitionSchema.fields.length == partitionSchema.fields.length) {
       //none of partition fields are read from the file, so the reader will do the appending for us
-      val iter = parquetFileReader.read(file, schemas.readRequiredSchema, partitionSchema, state.internalSchemaOpt, filters, conf,
+      val iter = parquetFileReader.read(file, fileLength, schemas.readRequiredSchema, partitionSchema, state.internalSchemaOpt, filters, conf,
         state.tableSchemaAsMessageType)
       val readSchema = StructType(schemas.readRequiredSchema.fields ++ partitionSchema.fields)
       projectIfNeeded(applyRequiredFilters(iter, readSchema, requiredFilters), readSchema, schemas.outputSchema)
@@ -338,7 +343,7 @@ private[parquet] class HoodieFileGroupReaderFunction(baseFileReader: Broadcast[S
       val modifiedFile = pfileUtils.createPartitionedFile(InternalRow.empty, pfileUtils.getPathFromPartitionedFile(file), file.start, file.length)
       val readSchema = StructType(schemas.readRequiredSchema.fields ++ partitionSchema.fields)
       //and we pass an empty schema for the partition schema
-      val iter = parquetFileReader.read(modifiedFile, readSchema, new StructType(), state.internalSchemaOpt, filters, conf,
+      val iter = parquetFileReader.read(modifiedFile, fileLength, readSchema, new StructType(), state.internalSchemaOpt, filters, conf,
         state.tableSchemaAsMessageType)
       projectIfNeeded(applyRequiredFilters(iter, readSchema, requiredFilters), readSchema, schemas.outputSchema)
     } else {
@@ -348,7 +353,7 @@ private[parquet] class HoodieFileGroupReaderFunction(baseFileReader: Broadcast[S
       val pfileUtils = sparkAdapter.getSparkPartitionedFileUtils
       val partitionValues = getFixedPartitionValues(file.partitionValues, partitionSchema, state.fixedPartitionIndexes)
       val modifiedFile = pfileUtils.createPartitionedFile(partitionValues, pfileUtils.getPathFromPartitionedFile(file), file.start, file.length)
-      val iter = parquetFileReader.read(modifiedFile, schemas.requestedSchema, remainingPartitionSchema, state.internalSchemaOpt, filters, conf,
+      val iter = parquetFileReader.read(modifiedFile, fileLength, schemas.requestedSchema, remainingPartitionSchema, state.internalSchemaOpt, filters, conf,
         state.tableSchemaAsMessageType)
       val readSchema = StructType(schemas.requestedSchema.fields ++ remainingPartitionSchema.fields)
       projectIter(applyRequiredFilters(iter, readSchema, requiredFilters), readSchema, schemas.outputSchema)
