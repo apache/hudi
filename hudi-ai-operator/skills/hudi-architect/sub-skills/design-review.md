@@ -81,7 +81,7 @@ These work but miss a requirement or cost more than needed:
 | Partitions | The column matches a filter in `queryPatterns`, and the count and size pass the limits in [partition-design](partition-design.md) |
 | Table type | Fits the update pattern. Append-only data does not need merge-on-read |
 | Readers | Each engine in `engines` can read the table type and find the table in its catalog |
-| Record-level index | Its type **and** the matching enable setting are both present. Otherwise the writer falls back to a slower index. Sized for the records expected in two to three years, with a regular `index-check` |
+| Record-level index | Its type **and** the matching enable setting are both present. Otherwise the writer falls back to a slower index. The global form is sized for the records expected in two to three years, the partitioned form for one large partition. There is a regular `index-check` |
 | Complete rows | Every job, also one for corrections, writes whole rows. The merge modes keep one version of a row and do not combine columns |
 | Duplicates | If two jobs can insert the same new key, the design says how that is prevented |
 | Each setting | Has a reason, or is left out because the default fits |
