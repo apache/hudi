@@ -17,8 +17,8 @@
 #
 """Validate hoodie.* config keys referenced by the hudi-architect skill.
 
-Extracts every `hoodie.*` key mentioned in the skill's markdown (SKILL.md +
-references/*.md) and checks that each one is a real config key defined in the
+Extracts every `hoodie.*` key mentioned in the skill's markdown (SKILL.md,
+references/*.md and sub-skills/*.md) and checks that each one is a real config key defined in the
 Hudi source tree — either a primary key (`.key("...")`) or a declared
 alternative (`withAlternatives("...")`). Keys built from prefix constants
 (e.g. METADATA_PREFIX + ".record.index.growth.factor") are resolved by
@@ -71,7 +71,9 @@ SOURCE_GLOBS = [
     "hudi-gcp/src/main/**/*.java",
 ]
 
-MARKDOWN_FILES = [SKILL_DIR / "SKILL.md"] + sorted((SKILL_DIR / "references").glob("*.md"))
+MARKDOWN_FILES = [SKILL_DIR / "SKILL.md"] + [
+    f for directory in ("references", "sub-skills") for f in sorted((SKILL_DIR / directory).glob("*.md"))
+]
 
 # --- extraction from markdown -------------------------------------------------
 
