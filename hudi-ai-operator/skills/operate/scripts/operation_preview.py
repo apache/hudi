@@ -99,14 +99,18 @@ def effects(plan):
         yield ["instant", instant, target_state(plan), "unprotected", "Cleaning can remove files after protection ends."]
     elif action == "rollback":
         yield ["instant", instant, target_state(plan), "rollback", "Discard the write. Check for rollback blocks on MOR."]
+        for clean in plan.get("cleans", []):
+            if clean > instant:
+                yield ["clean", clean, "COMPLETED", None, "Check for deletion of files needed by the previous snapshot."]
     elif action == "restore":
         yield ["savepoint", instant, target_state(plan), "restore target", "Discard the writes in the restore plan."]
         yield ["metadata", ".hoodie/metadata", None, plan.get("metadata_restore"),
                "Deletion can precede savepoint validation. Plan to rebuild deleted indexes."]
-        if not plan.get("restore_instants"):
-            yield ["unknown", None, None, None, "Resolve affected instants with Hudi restore ordering."]
         completed_writes = set(plan.get("commits", []))
+        saved = set(plan.get("savepoints", []))
         for commit in plan.get("restore_instants", []):
+            if commit in saved:
+                continue
             yield ["instant", commit, "COMPLETED" if commit in completed_writes else None,
                    "rolled back", "Write will no longer be visible."]
         if "rollbacks" not in plan:
@@ -136,8 +140,12 @@ def effects(plan):
 
 
 def preview(plan):
-    status, _ = precheck(plan)
-    return status, list(effects(plan))
+    status, checks = precheck(plan)
+    rows = list(effects(plan))
+    for name, state, detail in checks:
+        if name in ("restore_scope", "rollback_clean") and state != "PASS":
+            rows.append([state.lower(), name, None, None, detail])
+    return status, rows
 
 
 if __name__ == "__main__":

@@ -53,14 +53,18 @@ Action evidence (use requested instant strings and table-relative file names)
   archive                                   archive_instants, commits, cleans, rollbacks, savepoints,
                                             retain_commits < min_commits < max_commits, readers_safe
                                             and archive_beyond_savepoint when crossing a savepoint.
-  rollback                                  instant, commits, savepoints, files, readers_safe and
-                                            target_abandoned for a pending write.
+  rollback                                  instant, commits, savepoints, files and readers_safe.
+                                            For a completed write supply cleans from show_cleans.
+                                            After a later clean, verify prior_files_intact against
+                                            the previous snapshot's files. For a pending write
+                                            confirm target_abandoned instead.
   create-savepoint                          instant, commits, savepoints, readers_safe and earliest_commit_to_retain
                                             from show_cleans (first completed write if no clean has run).
   delete-savepoint                          instant, savepoints and owner confirmation via savepoint_released.
   restore                                   instant, commits, savepoints, files, rollbacks, readers_safe,
                                             archive_beyond_savepoint=false, metadata_restore (absent, retain
                                             or delete) and restore_instants in Hudi restore order.
+                                            Reconcile omitted later requests against completion order.
   repair-orphan-files                       Dry run only.
   update-properties                         changes maps hoodie.* keys to strings. Preview only.
 
@@ -136,8 +140,12 @@ def check_plan(plan, path):
     if action not in FILE_ACTIONS:
         require("files" not in plan, "This action cannot target files.")
     if action != "archive":
-        require(not plan.keys() & {"archive_instants", "cleans", "min_commits", "max_commits"},
+        require(not plan.keys() & {"archive_instants", "min_commits", "max_commits"},
                 "Only archive accepts an archive window and candidate instants.")
+    if action not in ("archive", "rollback"):
+        require("cleans" not in plan, "Only archive and rollback accept clean history.")
+    if action != "rollback":
+        require("prior_files_intact" not in plan, "Only rollback accepts prior_files_intact.")
     if action not in ("clean", "archive"):
         require("retain_commits" not in plan, "This action does not accept a retention override.")
     if action == "restore":
@@ -173,7 +181,7 @@ def check_plan(plan, path):
 
 def check_evidence(plan):
     flags = ("complete", "writers_stopped", "lock_held", "readers_safe", "archive_beyond_savepoint",
-             "target_abandoned", "savepoint_released")
+             "target_abandoned", "savepoint_released", "prior_files_intact")
     numbers = ("writer_version", "observed_at_ms", "heartbeat_timeout_ms",
                "retain_commits", "min_commits", "max_commits")
     instant_lists = ("commits", "savepoints", "archive_instants", "restore_instants", "rollbacks", "cleans")

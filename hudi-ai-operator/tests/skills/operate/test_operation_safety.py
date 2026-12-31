@@ -49,6 +49,8 @@ def plan(action="create-savepoint", **overrides):
         evidence["instant"] = FIRST if action == "restore" else LAST
     if action in ("restore", "delete-savepoint"):
         evidence["savepoints"] = [evidence["instant"]]
+    if action == "rollback":
+        evidence["cleans"] = []
     if action == "restore":
         evidence.update(archive_beyond_savepoint=False, restore_instants=[LAST], metadata_restore="retain",
                         rollbacks=[])
@@ -160,11 +162,39 @@ class TestSafety(unittest.TestCase):
         self.assert_stops(plan("rollback", savepoints=[LAST]), "BLOCKED")
         pending = [{"action": "deltacommit", "state": "INFLIGHT", "instant_time": LAST}]
         evidence = plan("rollback", pending=pending, commits=[FIRST])
+        del evidence["cleans"]  # An abandoned pending write never replaced the previous snapshot.
         self.assert_stops(evidence, "UNKNOWN")
         evidence["target_abandoned"] = True
         self.assertEqual(self.invoke(PRECHECK, evidence)["status"], "REVIEW")
         pending.append({"action": "clean", "state": "INFLIGHT", "instant_time": FIRST})
         self.assert_stops(evidence, "BLOCKED")
+
+    def test_completed_rollback_needs_clean_history(self):
+        evidence = plan("rollback")
+        del evidence["cleans"]
+        self.assert_stops(evidence, "UNKNOWN")
+        self.assert_stops({**evidence, "prior_files_intact": True}, "UNKNOWN")
+        for cleans in ([], [FIRST]):
+            book = self.invoke(RUNBOOK, plan("rollback", cleans=cleans))
+            self.assertEqual(book["status"], "REVIEW")
+            self.assertIn("CALL show_cleans(table => 'sales.orders')",
+                          [r[2] for r in book["rows"] if r[1] == "inspect"])
+
+    def test_clean_after_overwrite_requires_evidence_of_previous_files(self):
+        later = "20261203090000000"
+        evidence = plan("rollback", cleans=[later, FIRST], readers_safe=True)
+        evidence["properties"]["hoodie.table.type"] = "COPY_ON_WRITE"
+        self.assert_stops(evidence, "UNKNOWN")
+        self.assertIn("CALL show_cleans(table => 'sales.orders')",
+                      [r[2] for r in self.invoke(RUNBOOK, evidence)["rows"] if r[1] == "inspect"])
+        for script in (PRECHECK, PREVIEW, RUNBOOK):
+            result = self.invoke(script, evidence)
+            self.assertEqual(result["status"], "UNKNOWN")
+            self.assertIn(later, json.dumps(result["rows"]))
+        self.assert_stops({**evidence, "prior_files_intact": False}, "BLOCKED")
+        verified = {**evidence, "prior_files_intact": True}
+        self.assertEqual(self.invoke(RUNBOOK, verified)["status"], "REVIEW")
+        self.assertIn(later, json.dumps(self.invoke(PREVIEW, verified)["rows"]))
 
     def test_legacy_replacecommit_requires_classification(self):
         row = {"action": "replacecommit", "state": "INFLIGHT", "instant_time": LAST}
@@ -240,6 +270,33 @@ class TestSafety(unittest.TestCase):
         self.assertEqual([r[1:4] for r in preview["rows"] if r[0] == "rollback"], [[later, "active", "deleted"]])
         self.assertEqual([r[1] for r in preview["rows"] if r[0] == "file"], evidence["files"])
         self.assertEqual(preview["rows"][0][:2], ["savepoint", FIRST])
+
+    def test_restore_flags_omitted_writes_without_inventing_rollback_targets(self):
+        later = "20261203090000000"
+        evidence = plan("restore", commits=[later, FIRST, LAST], restore_instants=[LAST])
+        self.assert_stops(evidence, "UNKNOWN")
+        for script in (PRECHECK, PREVIEW, RUNBOOK):
+            result = self.invoke(script, evidence)
+            self.assertEqual(result["status"], "UNKNOWN")
+            self.assertIn(later, json.dumps(result["rows"]))
+        preview = self.invoke(PREVIEW, evidence)
+        self.assertEqual([r[1] for r in preview["rows"] if r[0] == "instant"], [LAST])
+        self.assertEqual(self.invoke(RUNBOOK, {**evidence, "restore_instants": [later, LAST]})["status"], "REVIEW")
+
+    def test_restore_cannot_bypass_a_later_savepoint_by_omitting_it(self):
+        protected, later = "20261203090000000", "20261204090000000"
+        for targets, expected in (([later, protected, LAST], "BLOCKED"), ([later, LAST], "UNKNOWN"), ([LAST], "UNKNOWN")):
+            evidence = plan("restore", commits=[FIRST, LAST, protected, later],
+                            savepoints=[FIRST, protected], restore_instants=targets)
+            self.assert_stops(evidence, expected)
+            for script in (PRECHECK, PREVIEW, RUNBOOK):
+                result = self.invoke(script, evidence)
+                self.assertEqual(result["status"], expected)
+                message = json.dumps(result["rows"])
+                self.assertIn(protected, message)
+                self.assertIn("delete-savepoint", message)
+                if later not in targets:
+                    self.assertIn(later, message)
 
     def test_restore_needs_actual_rollback_set_and_metadata_impact(self):
         # An earlier request can have completed after the savepoint.
@@ -323,6 +380,8 @@ class TestSafety(unittest.TestCase):
                      plan(lock_held=0), plan(heartbeats=[{"instant": LAST, "last_updated_ms": True}]),
                      plan(pending=[{"state": "COMPLETED"}]), plan("clean", files=["../secret"]),
                      plan("clean", instant=LAST), plan("clean", files=["region=us/*"]),
+                     plan("rollback", prior_files_intact="true"), plan("rollback", cleans=["invalid"]),
+                     plan("clean", cleans=[]), plan("restore", prior_files_intact=True),
                      '{"table":"first","table":"second"}'):
             self.invoke(RUNBOOK, data, error="INVALID_ARGUMENT")
         for script in (PRECHECK, PREVIEW, RUNBOOK):

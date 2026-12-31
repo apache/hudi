@@ -131,6 +131,49 @@ def archive_scope(plan):
     return "PASS", f"{len(targets)} candidates. Recheck with the same retention before archival."
 
 
+def restore_scope(plan):
+    target = plan["instant"]
+    scope = set(plan.get("restore_instants", []))
+    commits = plan.get("commits", [])
+    saved = plan.get("savepoints", [])
+    if target in scope:
+        return "BLOCKED", f"The restore target {target} cannot itself be rolled back."
+    if "commits" in plan and not scope.issubset(commits):
+        return "BLOCKED", "The restore scope contains a write outside the completed active timeline."
+
+    # Hudi plans and executes in one call. A requested-time gap warrants investigation,
+    # not adding that write to the rollback list (completion order and MOR compactions differ).
+    missing = [t for t in commits if t > target and t not in scope]
+    protected = [t for t in saved if t != target and (t in scope or t > target)]
+    findings = []
+    if missing:
+        findings.append(f"Later requests missing from restore_instants: {', '.join(missing)}. "
+                        "Check completion order and MOR compactions before restoring.")
+    if protected:
+        findings.append(f"Check savepoints {', '.join(protected)} against Hudi restore order. "
+                        "If Hudi would roll one back, complete a separate owner-approved delete-savepoint first. "
+                        "Omitting it from restore_instants cannot prevent a partial restore.")
+    if findings:
+        return ("BLOCKED" if scope.intersection(protected) else "UNKNOWN"), " ".join(findings)
+    if not scope or "commits" not in plan or "savepoints" not in plan:
+        return "UNKNOWN", "Supply the exact affected writes and savepoints from Hudi restore planning."
+    return "PASS", "No unexplained later writes or protected targets."
+
+
+def rollback_clean_check(plan):
+    # KEEP_LATEST_FILE_VERSIONS can remove entire file groups replaced by an overwrite.
+    if plan.get("prior_files_intact") is False:
+        return "BLOCKED", "Files needed to recover the previous snapshot are missing."
+    if "cleans" not in plan:
+        return "UNKNOWN", "Supply completed clean history from show_cleans."
+    later = [t for t in plan["cleans"] if t > plan["instant"]]
+    if later:
+        status = "PASS" if plan.get("prior_files_intact") else "UNKNOWN"
+        return status, (f"Later cleans: {', '.join(later)}. Verify that the previous snapshot's files, "
+                        "including replaced file groups, still exist before rolling back.")
+    return "PASS", "No later cleans reported."
+
+
 def precheck(plan):
     rows = []
 
@@ -181,6 +224,8 @@ def precheck(plan):
             latest = max(commits, default="")
             valid = instant > latest if pending_target else instant == latest
             check("target", valid, f"Roll back only the latest write. Last completed write: {latest or 'none'}.")
+            if not pending_target:
+                rows.append(["rollback_clean", *rollback_clean_check(plan)])
         else:
             check("target", instant in commits, f"{instant} must be a completed write on the active timeline.")
     if action == "create-savepoint":
@@ -191,14 +236,7 @@ def precheck(plan):
         verify("archive_beyond_savepoint", False, "Verify hoodie.archive.beyond.savepoint is false.")
         check("rollback_history", True if "rollbacks" in plan else None,
               "Include active rollback records. Restore removes those requested after the savepoint.")
-        # The Hudi restore planner uses completion order with special handling for MOR compaction.
-        targets = plan.get("restore_instants")
-        if not targets or commits is None or saved is None:
-            check("restore_scope", None, "Supply the exact affected writes from Hudi restore planning.")
-        else:
-            scope = set(targets)
-            check("restore_scope", scope.issubset(commits) and scope.isdisjoint(saved) and instant not in scope,
-                  "Only active writes outside the protected savepoints may be reverted.")
+        rows.append(["restore_scope", *restore_scope(plan)])
         metadata = plan.get("metadata_restore")
         check("metadata_restore", True if metadata else None,
               f"Metadata impact: {metadata or 'unknown'}. Check for deletion before savepoint validation.")

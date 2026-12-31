@@ -95,6 +95,9 @@ def render(plan):
         step("inspect", "Verify the target and later writes. Increase the limit if needed.", "show_timeline")
     if plan["action"] == "create-savepoint":
         step("inspect", "Check the latest cleaner retention boundary against the target write.", "show_cleans")
+    if plan["action"] == "rollback":
+        step("inspect", f"Check for cleans after {plan['instant']}. Check for truncation and verify that files "
+             "needed for the previous snapshot still exist. Stop if uncertain.", "show_cleans")
     is_mor = plan.get("properties", {}).get("hoodie.table.type") == "MERGE_ON_READ"
     if plan["action"] == "clustering" or (plan["action"] == "compaction" and is_mor):
         step("inspect", f"Verify the time {plan['instant']}, count and state. Check file groups in the original plan.",
