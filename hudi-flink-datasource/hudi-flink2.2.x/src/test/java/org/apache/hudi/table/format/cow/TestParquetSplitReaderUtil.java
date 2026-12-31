@@ -31,11 +31,13 @@ import org.apache.flink.table.types.logical.RowType;
 import org.apache.flink.table.types.logical.VarCharType;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.Path;
+import org.apache.parquet.column.ParquetProperties.WriterVersion;
 import org.apache.parquet.example.data.Group;
 import org.apache.parquet.example.data.simple.SimpleGroupFactory;
 import org.apache.parquet.hadoop.ParquetWriter;
 import org.apache.parquet.hadoop.example.ExampleParquetWriter;
 import org.apache.parquet.hadoop.metadata.ParquetMetadata;
+import org.apache.parquet.io.api.Binary;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.MessageTypeParser;
 import org.junit.jupiter.api.Test;
@@ -43,9 +45,11 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -236,6 +240,56 @@ public class TestParquetSplitReaderUtil {
         new DecimalType(precision, 2), row -> row.getDecimal(0, precision, 2).toString());
 
     assertEquals(Arrays.asList("123.45", "123.45", "123.45"), values);
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void testFixedLengthDecimals(boolean dictionary) throws IOException {
+    MessageType schema = MessageTypeParser.parseMessageType(
+        "message m { optional fixed_len_byte_array(4) amount (DECIMAL(9,2)); "
+            + "required group info { optional fixed_len_byte_array(8) total (DECIMAL(18,2)); } }");
+    File file = new File(tempDir, "decimals.parquet");
+    Path path = new Path(file.getAbsolutePath());
+    Configuration conf = new Configuration();
+    SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+    // The V1 writer does not support dictionary encoding for fixed-length byte arrays.
+    try (ParquetWriter<Group> writer = ExampleParquetWriter.builder(path).withType(schema).withConf(conf)
+        .withWriterVersion(dictionary ? WriterVersion.PARQUET_2_0 : WriterVersion.PARQUET_1_0)
+        .withDictionaryEncoding(dictionary).build()) {
+      for (int i = 0; i < 64; i++) {
+        Group record = factory.newGroup();
+        Group info = record.addGroup("info");
+        if (i % 3 != 0) {
+          // Use different dictionary ID sequences for the two columns.
+          int amount = i % 3 == 1 ? -12345 : 67890;
+          long total = i % 2 == 0 ? -123456789012345678L : 999999999999999999L;
+          record.add("amount", Binary.fromConstantByteArray(ByteBuffer.allocate(4).putInt(amount).array()));
+          info.add("total", Binary.fromConstantByteArray(ByteBuffer.allocate(8).putLong(total).array()));
+        }
+        writer.write(record);
+      }
+    }
+
+    ParquetMetadata footer = readFooter(conf, path, range(0, file.length()));
+    footer.getBlocks().get(0).getColumns().forEach(column -> assertEquals(dictionary, column.hasDictionaryPage()));
+    LogicalType infoType = rowType(new String[] {"total"}, new DecimalType(18, 2));
+    try (ParquetColumnarRowSplitReader reader = new ParquetColumnarRowSplitReader(
+        true, true, conf, new LogicalType[] {new DecimalType(9, 2), infoType},
+        new String[] {"amount", "info"}, VectorizedColumnBatch::new, 16, path, footer, null, null)) {
+      int count = 0;
+      while (!reader.reachedEnd()) {
+        RowData row = reader.nextRecord();
+        RowData info = row.getRow(1, 1);
+        assertEquals(count % 3 == 0, row.isNullAt(0));
+        assertEquals(count % 3 == 0, info.isNullAt(0));
+        if (count % 3 != 0) {
+          assertEquals(count % 3 == 1 ? "-123.45" : "678.90", row.getDecimal(0, 9, 2).toString());
+          assertEquals(count % 2 == 0 ? "-1234567890123456.78" : "9999999999999999.99", info.getDecimal(0, 18, 2).toString());
+        }
+        count++;
+      }
+      assertEquals(64, count);
+    }
   }
 
   @Test

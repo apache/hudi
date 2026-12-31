@@ -20,6 +20,7 @@ package org.apache.hudi.table.format.cow.vector;
 
 import org.apache.flink.formats.parquet.utils.ParquetSchemaConverter;
 import org.apache.flink.table.data.DecimalData;
+import org.apache.flink.table.data.DecimalDataUtils;
 import org.apache.flink.table.data.columnar.vector.BytesColumnVector;
 import org.apache.flink.table.data.columnar.vector.ColumnVector;
 import org.apache.flink.table.data.columnar.vector.DecimalColumnVector;
@@ -58,8 +59,21 @@ public class ParquetDecimalVector
           vector instanceof BytesColumnVector,
           "Reading decimal type occur unsupported vector type: %s",
           vector.getClass());
-      return DecimalData.fromUnscaledBytes(
-          ((BytesColumnVector) vector).getBytes(i).getBytes(), precision, scale);
+      BytesColumnVector.Bytes bytes = ((BytesColumnVector) vector).getBytes(i);
+      if (precision > 0 && DecimalData.isCompact(precision) && bytes.len > 0 && bytes.len <= Long.BYTES) {
+        // Parquet stores two's complement in big-endian order. Only the first byte extends the sign.
+        long unscaled = bytes.data[bytes.offset];
+        for (int j = 1; j < bytes.len; j++) {
+          unscaled = (unscaled << Byte.SIZE) | (bytes.data[bytes.offset + j] & 0xffL);
+        }
+        // Unlike fromUnscaledBytes, fromUnscaledLong does not check precision.
+        long limit = DecimalDataUtils.power10(precision);
+        if (unscaled <= -limit || unscaled >= limit) {
+          return null;
+        }
+        return DecimalData.fromUnscaledLong(unscaled, precision, scale);
+      }
+      return DecimalData.fromUnscaledBytes(bytes.getBytes(), precision, scale);
     }
   }
 
