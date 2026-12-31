@@ -43,6 +43,10 @@ Ask **workload questions, not Hudi questions.** Every decision falls into one of
 
 **Read the references directory** for decision tables, question phrasing, warnings, and config templates. Consult them as you drive the flow; don't try to memorize the rules.
 
+For one design question about a new Hudi table written with Spark, such as the record key or the
+partitioning, use the matching [design sub-skill](sub-skills/README.md) directly. For a complete
+design, follow the flow below. The [guardrails](#guardrails) apply on both paths.
+
 ## Engine routing
 
 The tier gate remains the first interaction. Route by engine only after Q1.1 establishes an
