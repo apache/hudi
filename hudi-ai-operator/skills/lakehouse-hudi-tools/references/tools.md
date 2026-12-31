@@ -118,7 +118,7 @@ uv run "$HUDI/catalog_lookup.py" --path "$path" [--database "$database"]
 uv run "$HUDI/catalog_lookup.py" --table "$database.$table" --detail columns|partitions
 ```
 
-Catalog addresses: `--metastore-uri` (else `HIVE_METASTORE_URIS` or `hive-site.xml`),
+Catalog addresses: `--metastore-uri`, one or several separated by commas and tried in turn (else `HIVE_METASTORE_URIS` or `hive-site.xml`),
 `--glue-region` and `--glue-catalog-id` (else the session's AWS configuration).
 
 **Returns**, for `--detail summary`: `catalog`, `status` (`registered`, `not_registered`,
@@ -132,7 +132,8 @@ Catalog addresses: `--metastore-uri` (else `HIVE_METASTORE_URIS` or `hive-site.x
 **Reading it.** Only `not_registered` means the catalog does not have it. `unreachable`,
 `not_configured` and `client_missing` leave registration unknown. A null `partition_count`
 means there were more than `--max-partitions` (at most 32766 for the Hive metastore) or, as a
-warning then says, that the partitions could not be read. With `--path`, a warning says when the scan
+warning then says, that the partitions could not be read. `--detail partitions` leaves out a
+registration whose partitions could not be read and names it in a warning. With `--path`, a warning says when the scan
 stopped at `--max-tables`. Never register or sync from this lookup.
 
 ## sync_validate.py
@@ -152,13 +153,20 @@ check: `location`, `is_hudi`, `last_synced_commit`, `partition_keys`, `columns`,
 `column_types`, `partitions`.
 
 **Reading it.** `last_synced_commit` MISMATCH with "N completed commit(s) after the last
-sync" means the catalog lags by N commits: the writer did not sync after them. `partitions`
+sync" means that `last_commit_time_sync` is N commits old. Either the writer did not sync after
+them, or it syncs with `hoodie.datasource.meta_sync.condition.sync=true`, which leaves the value
+alone while no schema, property or partition changes, until it is older than half of the active
+timeline. Ask which one applies before calling the sync broken; with that setting and the other
+checks MATCH, nothing is wrong. A MATCH compares requested times: with several writers, a commit
+that was requested earlier but completed after the sync is not detected. `partitions`
 names partitions with files that are not registered and registered partitions without files.
-A timestamp registered as `bigint` is a MATCH: that is how the sync registers timestamps by
-default. Names are compared ignoring case, as the catalogs store them in lower case.
+A timestamp registered as `bigint`, also inside a struct, list or map, is a MATCH: that is how
+the sync registers timestamps unless it is told to keep them. Names are compared ignoring case, as the catalogs store them in lower case.
 `CATALOG_NOT_REACHABLE` means no catalog could be read, so nothing was checked;
 `TABLE_NOT_FOUND` means the catalogs that answered have no registration of the table; its
 message names any that did not answer. `partitions` is UNCHECKED, with the reason, when the
-catalog's partitions could not be read. Storage partitions are read from the latest file slices, which lists the table:
+catalog's partitions could not be read. On a table without a completed commit
+`last_synced_commit` has no `storage_value`, and the schema checks use the schema the table was
+created with, or are UNCHECKED when it records none. Storage partitions are read from the latest file slices, which lists the table:
 expect it to take longer on a table with many partitions. Hand the mismatches to
 `catalog-sync-debugger`; never sync or repair from this tool.

@@ -510,10 +510,10 @@ _ENDS_OPTION = r"[)\]},]*(?:\s|\Z)"
 # cannot make the scan quadratic.
 _URI_PASSWORD = re.compile(r"[^/@\s:]{1,256}:(?![0-9]+(?:[/?#\s]|$))(?:(?!://)\S){0,1024}?@"
                            r"(?![^/@\s]*@)")
-# A token as the user of an http(s) URI. https://x.com,a@b.com and https://x.com?to=a@b.com are
-# a host and a mail address.
-_URI_TOKEN = re.compile(r"(?![\w\-]+(?:\.[\w\-]+)+(?:,|\?[^/@\s]*=)[\w.+\-]+@[\w\-]+\.)"
-                        r"[^/@\s:]{1,1024}@")
+# A token as the user of an http(s) URI. https://x.com,a@b.com, also with other columns of a CSV
+# row in between, and https://x.com?to=a@b.com are a host and a mail address.
+_URI_TOKEN = re.compile(r"(?![\w\-]+(?:\.[\w\-]+)+(?:,(?:[^/@\s:,]*,)*|\?[^/@\s]*=)"
+                        r"[\w.+\-]+@[\w\-]+\.)[^/@\s:]{1,1024}@")
 _URI_HOST = re.compile(r"(?:[\w.\-]+|\[[0-9a-fA-F:.]+\])(?::[0-9]+)?(?:[/?#][^\"'`]*)?$")
 _QUOTE_OR_SCHEME = re.compile(r"(?P<quote>(?<!\\)\\*[\"'`])|(?<![a-z0-9+.\-])[a-z]"
                               r"[a-z0-9+.\-]{0,31}:\\?/\\?/", re.IGNORECASE)
@@ -805,6 +805,19 @@ def hudi_call(what, fn, *args, **kwargs):
         if _is_hudi_error(exc):
             raise hudi_error(exc, what) from None
         raise
+
+
+def latest_commit(timeline):
+    """The requested time of the latest completed commit, or None when there is none yet, for
+    which hudi-rs raises instead."""
+    try:
+        return timeline.get_latest_commit_timestamp()
+    except Exception as exc:  # noqa: BLE001
+        if not _is_hudi_error(exc):
+            raise
+        if "no completed commit" in str(exc).lower():
+            return None
+        raise hudi_error(exc, "finding the latest commit") from None
 
 
 # The options each open table was given, which hudi_options() echoes back with the stored ones.
