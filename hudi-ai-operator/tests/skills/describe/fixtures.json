@@ -11,6 +11,10 @@
     "columns": ["key", "value"],
     "rows": [["hoodie.index.type", "SIMPLE"]]
   },
+  "hudi/writer_props_read.py --file custom.properties": {
+    "columns": ["key", "value"],
+    "rows": [["hoodie.index.class", "example.OtherIndex"]]
+  },
   "hudi/writer_props_read.py --stdin": {
     "stdin": "hoodie.index.type=SIMPLE",
     "columns": ["key", "value"],

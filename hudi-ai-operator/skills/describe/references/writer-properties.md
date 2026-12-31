@@ -27,9 +27,13 @@ For a writer index question on a Hudi-managed non-native format such as Iceberg,
 reuse or run [`table_desc`](table-config.md) even without a writer file.
 
 - Report each nonempty `hoodie.index.type` or `hoodie.index.class` as stored.
-  Spark SQL and non-overwrite Spark datasource writes inherit each stored key
-  unless the writer overrides it. Show supplied overrides alongside stored
-  values. A configured index class takes precedence over the type.
+  Spark SQL and non-overwrite Spark datasource writes inherit stored keys.
+  Outside `SaveMode.Overwrite`, Spark rejects a different value for the same
+  key with `Config conflict` before merging options. Show both values and
+  leave the index choice unresolved. `SaveMode.Overwrite` skips this check.
+- A writer can supply a key the table does not store. A configured index
+  class takes precedence over the type, whether the class was stored or
+  supplied by the writer.
 - If neither key is set after merging options, Spark defaults to `GLOBAL_SIMPLE`
   on a table with a record key and partition fields that the key generator uses.
   State this as a conditional default when writer options are unknown. If the
@@ -38,7 +42,7 @@ reuse or run [`table_desc`](table-config.md) even without a writer file.
   `record_index` partition alone cannot establish a writer's choice.
 
 Ask for sanitized writer properties only for information still needed about
-the job. Leave missing overrides unknown while other lookups continue. Never
+the job. Leave missing settings unknown while other lookups continue. Never
 request credentials or stored table properties. Use one call for supplied
 settings, passing pasted text on standard input as data, never as a shell
 argument or executable text.

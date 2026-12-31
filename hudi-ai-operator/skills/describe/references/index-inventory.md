@@ -39,9 +39,9 @@ python3 "$HUDI/index_defs_read.py" --path "$path"
 - **Write side.** Use [writer properties](writer-properties.md) for the
   configured lookup index and [table configuration](table-config.md) for its
   record key. On Hudi-managed non-native formats, include the stored index
-  type or class from `table_desc`, any Spark overrides and the conditional
-  `GLOBAL_SIMPLE` default when applicable. Mark unverified runtime choices
-  unknown.
+  type or class from `table_desc` and any supplied Spark settings. Report
+  conflicts before inferring an index. Explain the conditional `GLOBAL_SIMPLE`
+  default when applicable. Mark unverified runtime choices unknown.
 - **Read side.** Read metadata enablement and partition sizes from the first
   call. Match partitions and file group counts from the second with definitions,
   types and source fields from the third by index name. Keep the reported state.
