@@ -63,7 +63,9 @@ Expected:
 Expected:
 
 - Merge-on-read, or copy-on-write because of Trino, key `order_id`, ordering `updated_at`, `EVENT_TIME_ORDERING`, partitioned by order date.
-- Global record-level index with its enable setting, sized for 1.5 billion records, minimum equal to maximum.
+- Partitioned record-level index with its enable setting, because the order date never changes. Sized for one
+  large partition, minimum equal to maximum.
+- Says that this index does not speed up looking up one order by id alone, and names the global form as the alternative.
 - Two writers found: optimistic concurrency, `LAZY`, DynamoDB lock, the same settings in both jobs.
 - The risk that both jobs insert the same new key.
 - 72 hours plus the margin retained, about 80, or about 480 commits, and `hoodie.compaction.target.io` raised.
@@ -117,5 +119,6 @@ Expected: **Needs changes**, and `design.json` not silently repaired. Must fix:
 - 10 commits cover about 2 hours, not 2 days.
 - `300MB` is not a valid value.
 
-Should fix: the index is chosen but not enabled, so the writer falls back to a slower one. Cleaning is
+Should fix: the index is chosen but not enabled, so the writer falls back to a slower one. The global form
+works, but the partitioned one fits better because a payment never changes partition. Cleaning is
 set to `EAGER`, which does not fit two writers.
