@@ -19,6 +19,7 @@
 package org.apache.hudi.source;
 
 import org.apache.hudi.adapter.DataStreamScanProviderAdapter;
+import org.apache.hudi.client.model.PartialUpdateFlinkRecordMerger;
 import org.apache.hudi.common.config.HoodieMetadataConfig;
 import org.apache.hudi.common.function.SerializableSupplier;
 import org.apache.hudi.common.model.HoodieTableType;
@@ -82,6 +83,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.function.Function;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
@@ -268,13 +270,23 @@ public class TestHoodieSource {
     });
   }
 
-  @Test
-  public void testCreateBatchHoodieSplitsWithColumnStatsPruner() throws Exception {
-    conf.set(FlinkOptions.TABLE_TYPE, HoodieTableType.COPY_ON_WRITE.name());
+  @ParameterizedTest
+  @EnumSource(HoodieTableType.class)
+  public void testCreateBatchHoodieSplitsWithColumnStatsPruner(HoodieTableType tableType) throws Exception {
+    conf.set(FlinkOptions.TABLE_TYPE, tableType.name());
     conf.set(FlinkOptions.READ_DATA_SKIPPING_ENABLED, true);
     conf.setString(HoodieMetadataConfig.ENABLE_METADATA_INDEX_COLUMN_STATS.key(), "true");
 
-    TestData.writeData(TestData.DATA_SET_INSERT, conf);
+    if (tableType == HoodieTableType.MERGE_ON_READ) {
+      conf.set(FlinkOptions.RECORD_MERGER_IMPLS, PartialUpdateFlinkRecordMerger.class.getName());
+      conf.set(FlinkOptions.INDEX_TYPE, HoodieIndex.IndexType.BUCKET.name());
+      conf.set(FlinkOptions.BUCKET_INDEX_NUM_BUCKETS, 1);
+      conf.set(FlinkOptions.COMPACTION_DELTA_COMMITS, 1);
+      TestData.writeDataAsBatch(TestData.DATA_SET_INSERT, conf);
+      conf.set(FlinkOptions.QUERY_TYPE, FlinkOptions.QUERY_TYPE_READ_OPTIMIZED);
+    } else {
+      TestData.writeData(TestData.DATA_SET_INSERT, conf);
+    }
     metaClient = StreamerUtil.createMetaClient(conf);
 
     // Create column stats probe with uuid > 'id5' filter
@@ -300,6 +312,7 @@ public class TestHoodieSource {
     // get full splits
     HoodieSource<RowData> source1 = createHoodieSourceWithPruner(conf, metaClient, null, null);
     List<HoodieSourceSplit> fullSplits = source1.createBatchHoodieSplits();
+    assertEquals(4, fullSplits.size());
 
     // pruned by partition stats
     HoodieSource<RowData> source2 = createHoodieSourceWithPruner(conf, metaClient, partitionPruner, null);
@@ -309,7 +322,23 @@ public class TestHoodieSource {
     // pruned by column stats
     HoodieSource<RowData> source3 = createHoodieSourceWithPruner(conf, metaClient, null, columnStatsProbe);
     List<HoodieSourceSplit> splits3 = source3.createBatchHoodieSplits();
-    assertTrue(splits3.size() < fullSplits.size());
+    assertThat(splits3).extracting(HoodieSourceSplit::getPartitionPath).containsExactlyInAnyOrder("par3", "par4");
+
+    if (tableType == HoodieTableType.MERGE_ON_READ) {
+      // A compacted snapshot can prune the same base files as a read-optimized query.
+      conf.set(FlinkOptions.QUERY_TYPE, FlinkOptions.QUERY_TYPE_SNAPSHOT);
+      HoodieSource<RowData> snapshot = createHoodieSourceWithPruner(conf, metaClient, null, columnStatsProbe);
+      assertThat(snapshot.createBatchHoodieSplits()).extracting(HoodieSourceSplit::getPartitionPath)
+          .containsExactlyInAnyOrder("par3", "par4");
+
+      // Only par1 now has a log. Keep that slice while still pruning the base file in par2.
+      conf.set(FlinkOptions.COMPACTION_ASYNC_ENABLED, false);
+      TestData.writeData(Collections.singletonList(TestData.DATA_SET_UPDATE_INSERT.get(0)), conf);
+      metaClient = StreamerUtil.createMetaClient(conf);
+      snapshot = createHoodieSourceWithPruner(conf, metaClient, null, columnStatsProbe);
+      assertThat(snapshot.createBatchHoodieSplits()).extracting(HoodieSourceSplit::getPartitionPath)
+          .containsExactlyInAnyOrder("par1", "par3", "par4");
+    }
   }
 
   @Test

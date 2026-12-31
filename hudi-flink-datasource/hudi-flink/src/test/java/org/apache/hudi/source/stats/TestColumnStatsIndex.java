@@ -18,8 +18,17 @@
 
 package org.apache.hudi.source.stats;
 
+import org.apache.hudi.client.model.PartialUpdateFlinkRecordMerger;
 import org.apache.hudi.common.config.HoodieMetadataConfig;
+import org.apache.hudi.common.model.AWSDmsAvroPayload;
+import org.apache.hudi.common.model.EventTimeAvroPayload;
 import org.apache.hudi.common.model.HoodieRecord;
+import org.apache.hudi.common.model.HoodieTableType;
+import org.apache.hudi.common.model.OverwriteNonDefaultsWithLatestAvroPayload;
+import org.apache.hudi.common.model.OverwriteWithLatestAvroPayload;
+import org.apache.hudi.common.model.PartialUpdateAvroPayload;
+import org.apache.hudi.common.model.debezium.PostgresDebeziumAvroPayload;
+import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.HoodieTableVersion;
 import org.apache.hudi.common.util.collection.Pair;
@@ -45,7 +54,9 @@ import org.apache.flink.table.types.logical.RowType;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
@@ -60,6 +71,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.MatcherAssert.assertThat;
@@ -78,6 +90,46 @@ import static org.mockito.Mockito.when;
 public class TestColumnStatsIndex {
   @TempDir
   File tempFile;
+
+  @ParameterizedTest
+  @MethodSource("mergeModes")
+  void testLogSlicePruningByMergeMode(HoodieTableType tableType, int version, Class<?> payload,
+                                     boolean canPruneLogs, boolean canPruneLogsWithPartialReader) {
+    HoodieTableConfig tableConfig = new HoodieTableConfig();
+    tableConfig.setAll(HoodieTableMetaClient.newTableBuilder().setTableName("t").setTableType(tableType)
+        .setTableVersion(version).setOrderingFields("ts").setPayloadClassName(payload.getName()).build());
+    tableConfig.setValue(HoodieTableConfig.TABLE_METADATA_PARTITIONS, "files,column_stats,partition_stats");
+    HoodieTableMetaClient metaClient = mock(HoodieTableMetaClient.class);
+    when(metaClient.getTableConfig()).thenReturn(tableConfig);
+
+    String path = tempFile.getAbsolutePath();
+    Configuration conf = TestConfigurations.getDefaultConf(path);
+    try (FileStatsIndex files = new FileStatsIndex(path, TestConfigurations.ROW_TYPE, conf, metaClient);
+         PartitionStatsIndex partitions = new PartitionStatsIndex(path, TestConfigurations.ROW_TYPE, conf, metaClient)) {
+      assertTrue(files.isIndexAvailable());
+      assertTrue(partitions.isIndexAvailable());
+      assertEquals(canPruneLogs, files.canPruneSlicesWithLogs());
+
+      conf.set(FlinkOptions.RECORD_MERGER_IMPLS, PartialUpdateFlinkRecordMerger.class.getName());
+      assertEquals(canPruneLogsWithPartialReader, files.canPruneSlicesWithLogs());
+    }
+  }
+
+  private static Stream<Arguments> mergeModes() {
+    return Stream.of(
+        Arguments.of(HoodieTableType.MERGE_ON_READ, 6, EventTimeAvroPayload.class, true, true),
+        Arguments.of(HoodieTableType.MERGE_ON_READ, 6, PartialUpdateAvroPayload.class, false, false),
+        Arguments.of(HoodieTableType.MERGE_ON_READ, 6, AWSDmsAvroPayload.class, true, false),
+        Arguments.of(HoodieTableType.MERGE_ON_READ, 8, EventTimeAvroPayload.class, true, true),
+        Arguments.of(HoodieTableType.MERGE_ON_READ, 8, PartialUpdateAvroPayload.class, false, false),
+        Arguments.of(HoodieTableType.MERGE_ON_READ, 8, OverwriteNonDefaultsWithLatestAvroPayload.class, false, false),
+        Arguments.of(HoodieTableType.MERGE_ON_READ, 8, AWSDmsAvroPayload.class, true, false),
+        Arguments.of(HoodieTableType.MERGE_ON_READ, 8, PostgresDebeziumAvroPayload.class, true, false),
+        Arguments.of(HoodieTableType.MERGE_ON_READ, 9, PostgresDebeziumAvroPayload.class, false, false),
+        Arguments.of(HoodieTableType.MERGE_ON_READ, 10, PartialUpdateAvroPayload.class, false, false),
+        Arguments.of(HoodieTableType.MERGE_ON_READ, 10, OverwriteWithLatestAvroPayload.class, true, true),
+        Arguments.of(HoodieTableType.COPY_ON_WRITE, 10, PartialUpdateAvroPayload.class, true, true));
+  }
 
   @Test
   void testEmptyPartitionCandidatesSkipMetadata() {

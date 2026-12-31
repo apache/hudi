@@ -268,6 +268,41 @@ public class TestFileIndex {
   }
 
   @Test
+  void testColumnStatsPruningForPartialUpdates() {
+    String path = tempFile.getAbsolutePath();
+    Configuration conf = TestConfigurations.getDefaultConf(path);
+    conf.set(METADATA_ENABLED, true);
+    conf.set(READ_DATA_SKIPPING_ENABLED, true);
+    ColumnStatsProbe probe = mock(ColumnStatsProbe.class);
+    FileSlice withLogs = mock(FileSlice.class);
+    when(withLogs.hasLogFiles()).thenReturn(true);
+    when(withLogs.getPartitionPath()).thenReturn("par2");
+    when(withLogs.getAllFileNames()).thenReturn(Collections.singletonList("delta.log"));
+    FileSlice baseOnly = mock(FileSlice.class);
+    when(baseOnly.getPartitionPath()).thenReturn("par1");
+    when(baseOnly.getAllFileNames()).thenReturn(Collections.singletonList("base.parquet"));
+
+    try (MockedConstruction<FileStatsIndex> indexes = mockConstruction(FileStatsIndex.class);
+         FileIndex fileIndex = FileIndex.builder().path(new StoragePath(path)).conf(conf)
+             .rowType(TestConfigurations.ROW_TYPE).columnStatsProbe(probe).build()) {
+      FileStatsIndex stats = indexes.constructed().get(0);
+      when(stats.canPruneSlicesWithLogs()).thenReturn(false);
+      List<FileSlice> logsOnly = Collections.singletonList(withLogs);
+      List<FileSlice> mixed = Arrays.asList(baseOnly, withLogs);
+
+      // Even when column stats rule out every file, the slice with logs can match after merging.
+      when(stats.computeCandidateFiles(any(), anyList(), anyList())).thenReturn(Collections.emptySet());
+      assertEquals(logsOnly, fileIndex.filterFileSlices(logsOnly));
+      assertEquals(logsOnly, fileIndex.filterFileSlices(mixed));
+
+      when(stats.computeCandidateFiles(any(), anyList(), anyList())).thenReturn(Collections.singleton("base.parquet"));
+      assertEquals(mixed, fileIndex.filterFileSlices(mixed));
+      when(stats.computeCandidateFiles(any(), anyList(), anyList())).thenReturn(null);
+      assertEquals(mixed, fileIndex.filterFileSlices(mixed));
+    }
+  }
+
+  @Test
   void testBucketPruningResolvesOncePerPartitionPerInvocation() {
     Configuration conf = TestConfigurations.getDefaultConf(tempFile.getAbsolutePath());
     Map<String, Integer> resolutions = new HashMap<>();
