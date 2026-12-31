@@ -25,15 +25,19 @@ import org.apache.hudi.common.engine.HoodieEngineContext;
 import org.apache.hudi.common.engine.HoodieLocalEngineContext;
 import org.apache.hudi.common.engine.LocalTaskContextSupplier;
 import org.apache.hudi.common.model.HoodieCommitMetadata;
+import org.apache.hudi.common.model.HoodieLSMTimelineManifest;
 import org.apache.hudi.common.model.WriteOperationType;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.testutils.HoodieCommonTestHarness;
 import org.apache.hudi.common.testutils.HoodieTestTable;
 import org.apache.hudi.common.util.Option;
+import org.apache.hudi.common.util.ParquetUtils;
 import org.apache.hudi.config.HoodieIndexConfig;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.index.HoodieIndex;
+import org.apache.hudi.storage.StoragePath;
 
+import org.apache.avro.generic.GenericRecord;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -41,7 +45,9 @@ import org.junit.jupiter.api.Test;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Date;
 import java.util.List;
+import java.util.stream.Collectors;
 
 import static org.apache.hudi.common.testutils.HoodieTestUtils.INSTANT_GENERATOR;
 import static org.apache.hudi.common.testutils.HoodieTestUtils.TIMELINE_FACTORY;
@@ -52,6 +58,7 @@ import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * Test cases for {@link org.apache.hudi.common.table.timeline.versioning.v2.ArchivedTimelineV2}.
@@ -128,6 +135,90 @@ public class TestArchivedTimelineV2 extends HoodieCommonTestHarness {
     archivedTimeline.loadCompletedInstantDetailsInMemory(instantTime, instantTime);
 
     assertArrayEquals(commitMetadata, archivedTimeline.getInstantDetails(archivedInstant).get());
+  }
+
+  @Test
+  void testTrimBeforePreservesBoundaryAndHistoricalSnapshot() throws Exception {
+    long cutoff = 1700000000000L;
+    List<ActiveAction> actions = new ArrayList<>();
+    List<String> times = new ArrayList<>();
+    String completion = HoodieInstantTimeGenerator.formatDateBasedOnTimeZone(new Date(cutoff + 10));
+    for (int i = -2; i <= 2; i++) {
+      String time = HoodieInstantTimeGenerator.formatDateBasedOnTimeZone(new Date(cutoff + i));
+      times.add(time);
+      HoodieInstant instant = INSTANT_GENERATOR.createNewInstant(HoodieInstant.State.COMPLETED, HoodieTimeline.COMMIT_ACTION, time, completion);
+      actions.add(new DummyActiveAction(instant, new byte[] {(byte) i}));
+    }
+    LSMTimelineWriter writer = createTimelineWriter();
+    // One fully expired file, one straddling the cutoff and one wholly retained file.
+    writer.write(actions.subList(0, 1), Option.empty(), Option.empty());
+    writer.write(actions.subList(1, 4), Option.empty(), Option.empty());
+    writer.write(actions.subList(4, 5), Option.empty(), Option.empty());
+    StoragePath archive = metaClient.getArchivePath();
+    int original = LSMTimeline.latestSnapshotVersion(metaClient, archive);
+    List<GenericRecord> before = readSnapshotRecords(original);
+    assertThat(before.stream().map(r -> r.get("instantTime").toString()).collect(Collectors.toList()), is(times));
+
+    writer.trimBefore(cutoff);
+    int trimmed = LSMTimeline.latestSnapshotVersion(metaClient, archive);
+    assertThat(trimmed, is(original + 1));
+    List<GenericRecord> retained = before.subList(2, 5);
+    assertThat(readSnapshotRecords(trimmed), is(retained));
+    assertThat(readSnapshotRecords(original), is(before));
+
+    writer.trimBefore(cutoff);
+    assertThat(LSMTimeline.latestSnapshotVersion(metaClient, archive), is(trimmed));
+    assertThat(readSnapshotRecords(trimmed), is(retained));
+  }
+
+  @Test
+  void testTrimBeforeDropsBoundaryFileWhenAllRecordsExpire() throws Exception {
+    long cutoff = 1700000000000L;
+    String cutoffTime = HoodieInstantTimeGenerator.formatDateBasedOnTimeZone(new Date(cutoff));
+    String beforeTime1 = HoodieInstantTimeGenerator.formatDateBasedOnTimeZone(new Date(cutoff - 2000));
+    String beforeTime2 = HoodieInstantTimeGenerator.formatDateBasedOnTimeZone(new Date(cutoff - 1000));
+    // A time >= cutoff encoded in the file name, while the actual records are all before cutoff.
+    String fakeMaxTime = HoodieInstantTimeGenerator.formatDateBasedOnTimeZone(new Date(cutoff + 5000));
+
+    List<ActiveAction> actions = new ArrayList<>();
+    String completion = HoodieInstantTimeGenerator.formatDateBasedOnTimeZone(new Date(cutoff + 10000));
+    for (String time : Arrays.asList(beforeTime1, beforeTime2)) {
+      HoodieInstant instant = INSTANT_GENERATOR.createNewInstant(
+          HoodieInstant.State.COMPLETED, HoodieTimeline.COMMIT_ACTION, time, completion);
+      actions.add(new DummyActiveAction(instant, new byte[] {1}));
+    }
+    LSMTimelineWriter writer = createTimelineWriter();
+    writer.write(actions, Option.empty(), Option.empty());
+
+    // Rename the archive file so that its name advertises a max instant >= cutoff,
+    // simulating a boundary file whose actual records have all expired.
+    StoragePath archive = metaClient.getArchivePath();
+    int version = LSMTimeline.latestSnapshotVersion(metaClient, archive);
+    HoodieLSMTimelineManifest manifest = LSMTimeline.latestSnapshotManifest(metaClient, version, archive);
+    assertThat(manifest.getFileNames().size(), is(1));
+    String originalName = manifest.getFileNames().get(0);
+    String renamed = LSMTimeline.getMinInstantTime(originalName) + "_" + fakeMaxTime + "_0.parquet";
+    StoragePath originalPath = new StoragePath(archive, originalName);
+    StoragePath renamedPath = new StoragePath(archive, renamed);
+    assertTrue(metaClient.getStorage().rename(originalPath, renamedPath));
+    writer.updateManifest(Collections.singletonList(originalName), renamed);
+
+    // trimBefore should drop the boundary file entirely (min == null -> Option.empty()).
+    writer.trimBefore(cutoff);
+    int trimmedVersion = LSMTimeline.latestSnapshotVersion(metaClient, archive);
+    HoodieLSMTimelineManifest trimmedManifest = LSMTimeline.latestSnapshotManifest(metaClient, trimmedVersion, archive);
+    assertTrue(trimmedManifest.getFileNames().isEmpty());
+    assertThat(LSMTimeline.latestSnapshotVersion(metaClient, archive), is(trimmedVersion));
+  }
+
+  private List<GenericRecord> readSnapshotRecords(int version) throws Exception {
+    StoragePath archive = metaClient.getArchivePath();
+    List<GenericRecord> records = new ArrayList<>();
+    for (String name : LSMTimeline.latestSnapshotManifest(metaClient, version, archive).getFileNames()) {
+      records.addAll(new ParquetUtils().readAvroRecords(metaClient.getStorage(), new StoragePath(archive, name)));
+    }
+    records.sort(java.util.Comparator.comparing(r -> r.get("instantTime").toString()));
+    return records;
   }
 
   @Test
