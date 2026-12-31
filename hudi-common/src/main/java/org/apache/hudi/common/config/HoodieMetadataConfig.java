@@ -653,6 +653,18 @@ public final class HoodieMetadataConfig extends HoodieConfig {
       .withDocumentation("Max size in MB below which metadata file (HFile) will be downloaded "
           + "and cached entirely for the HFileReader.");
 
+  public static final ConfigProperty<Integer> METADATA_FILE_CACHE_DOWNLOAD_PARALLELISM = ConfigProperty
+      .key(METADATA_PREFIX + ".file.cache.download.parallelism")
+      .defaultValue(1)
+      .markAdvanced()
+      .sinceVersion("1.3.0")
+      .withDocumentation("Number of concurrent byte-range reads used to download a metadata file (HFile) "
+          + "that is fetched whole into memory (see " + METADATA_PREFIX + ".file.cache.max.size.mb). "
+          + "The default of 1 issues a single sequential read, which for a large index file is bounded by "
+          + "single-stream object store throughput. Values above 1 split the file into that many byte "
+          + "ranges fetched concurrently, at the cost of that many concurrent connections and threads per "
+          + "file opened. Files of 8MB or less are always read sequentially.");
+
   public static final ConfigProperty<Boolean> BLOOM_FILTER_ENABLE = ConfigProperty
       .key(METADATA_PREFIX + ".bloom.filter.enable")
       .defaultValue(false)
@@ -1062,6 +1074,10 @@ public final class HoodieMetadataConfig extends HoodieConfig {
 
   public int getFileCacheMaxSizeMB() {
     return getInt(METADATA_FILE_CACHE_MAX_SIZE_MB);
+  }
+
+  public int getFileCacheDownloadParallelism() {
+    return getIntOrDefault(METADATA_FILE_CACHE_DOWNLOAD_PARALLELISM);
   }
 
   public int getRecordPreparationParallelism() {
