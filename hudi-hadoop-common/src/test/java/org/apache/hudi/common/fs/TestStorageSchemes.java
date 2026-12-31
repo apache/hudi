@@ -37,6 +37,7 @@ public class TestStorageSchemes {
   public void testStorageSchemes() {
     assertTrue(StorageSchemes.isSchemeSupported("hdfs"));
     assertTrue(StorageSchemes.isSchemeSupported("afs"));
+    assertTrue(StorageSchemes.isSchemeSupported("gvfs"));
     assertFalse(StorageSchemes.isSchemeSupported("s2"));
 
     for (StorageSchemes scheme : StorageSchemes.values()) {
@@ -74,6 +75,10 @@ public class TestStorageSchemes {
     assertFalse(StorageSchemes.isAtomicCreationSupported("tos"));
     assertFalse(StorageSchemes.isAtomicCreationSupported("cfs"));
     assertTrue(StorageSchemes.isAtomicCreationSupported("hopsfs"));
+    assertFalse(StorageSchemes.isAtomicCreationSupported("gvfs"));
+
+    assertFalse(StorageSchemes.isWriteTransactional("gvfs"));
+    assertFalse(StorageSchemes.isListStatusFriendly("gvfs"));
   }
 
   @Test
@@ -94,5 +99,9 @@ public class TestStorageSchemes {
     Path localTablePathNoPrefix = new Path("/var/table1");
     assertEquals(localTablePath, HoodieWrapperFileSystem.convertPathWithScheme(localTablePath, "file"));
     assertEquals(localTablePath, HoodieWrapperFileSystem.convertPathWithScheme(localTablePathNoPrefix, "file"));
+
+    Path gvfsTablePath = new Path("gvfs://fileset/catalog/schema/fileset1/table1");
+    assertEquals(gvfsTablePath, HoodieWrapperFileSystem.convertPathWithScheme(gvfsTablePath, "gvfs"));
+    assertEquals("hoodie-gvfs", HoodieWrapperFileSystem.getHoodieScheme("gvfs"));
   }
 }
