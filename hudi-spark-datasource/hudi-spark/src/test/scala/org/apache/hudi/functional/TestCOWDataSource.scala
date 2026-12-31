@@ -18,16 +18,16 @@
 package org.apache.hudi.functional
 
 import org.apache.hudi.{AvroConversionUtils, DataSourceReadOptions, DataSourceWriteOptions, HoodieBaseRelation, HoodieDataSourceHelpers, HoodieFileIndex, HoodieSchemaConversionUtils, HoodieSparkUtils, QuickstartUtils, ScalaAssertionSupport}
-import org.apache.hudi.DataSourceWriteOptions.{INLINE_CLUSTERING_ENABLE, KEYGENERATOR_CLASS_NAME}
+import org.apache.hudi.DataSourceWriteOptions.{BULK_INSERT_OPERATION_OPT_VAL, DELETE_OPERATION_OPT_VAL, DELETE_PARTITION_OPERATION_OPT_VAL, INLINE_CLUSTERING_ENABLE, INSERT_OPERATION_OPT_VAL, INSERT_OVERWRITE_TABLE_OPERATION_OPT_VAL, KEYGENERATOR_CLASS_NAME, UPSERT_OPERATION_OPT_VAL}
 import org.apache.hudi.HoodieConversionUtils.toJavaOption
 import org.apache.hudi.QuickstartUtils.{convertToStringList, getQuickstartWriteConfigs}
 import org.apache.hudi.client.SparkRDDWriteClient
 import org.apache.hudi.client.common.HoodieSparkEngineContext
-import org.apache.hudi.common.config.{HoodieCommonConfig, HoodieMetadataConfig, RecordMergeMode}
+import org.apache.hudi.common.config.{HoodieCommonConfig, HoodieMetadataConfig, HoodieStorageConfig, RecordMergeMode}
 import org.apache.hudi.common.config.TimestampKeyGeneratorConfig.{TIMESTAMP_INPUT_DATE_FORMAT, TIMESTAMP_OUTPUT_DATE_FORMAT, TIMESTAMP_TIMEZONE_FORMAT, TIMESTAMP_TYPE_FIELD}
 import org.apache.hudi.common.config.metrics.HoodieMetricsConfig
 import org.apache.hudi.common.fs.FSUtils
-import org.apache.hudi.common.model.{HoodieCommitMetadata, HoodieRecord, HoodieReplaceCommitMetadata, WriteOperationType}
+import org.apache.hudi.common.model.{HoodieCommitMetadata, HoodieFailedWritesCleaningPolicy, HoodiePartitionMetadata, HoodieRecord, HoodieReplaceCommitMetadata, WriteConcurrencyMode, WriteOperationType}
 import org.apache.hudi.common.model.HoodieRecord.HoodieRecordType
 import org.apache.hudi.common.schema.HoodieSchema
 import org.apache.hudi.common.table.{HoodieTableConfig, HoodieTableMetaClient, HoodieTableVersion, TableSchemaResolver}
@@ -36,15 +36,18 @@ import org.apache.hudi.common.testutils.{HoodieTestDataGenerator, HoodieTestUtil
 import org.apache.hudi.common.testutils.HoodieTestDataGenerator.{deleteRecordsToStrings, recordsToStrings}
 import org.apache.hudi.common.testutils.HoodieTestUtils.{assertTableConfigs, INSTANT_FILE_NAME_GENERATOR, INSTANT_GENERATOR}
 import org.apache.hudi.common.util.{ClusteringUtils, Option}
-import org.apache.hudi.config.HoodieWriteConfig
-import org.apache.hudi.exception.HoodieException
+import org.apache.hudi.config.{HoodieCleanConfig, HoodieCompactionConfig, HoodieIndexConfig, HoodieLockConfig, HoodieWriteCommitCallbackConfig, HoodieWriteConfig}
+import org.apache.hudi.core.transaction.lock.InProcessLockProvider
+import org.apache.hudi.exception.{HoodieDeletePartitionException, HoodieException, HoodieUpsertException, HoodieWriteConflictException}
+import org.apache.hudi.functional.WriteScenarioTestUtils.{baseFileRowCounts, commitCounts, completedActions, deleteRec, lastCommitStats, latestFileIds, latestFileSlices, rec, scenarioOpts, snapshotRows, tableMetaClient, tableRow, writeRecords, CommitCounts}
 import org.apache.hudi.hive.HiveSyncConfigHolder
+import org.apache.hudi.io.{FileGroupReaderBasedMergeHandle, HoodieWriteMergeHandle}
 import org.apache.hudi.keygen.{ComplexKeyGenerator, CustomKeyGenerator, GlobalDeleteKeyGenerator, NonpartitionedKeyGenerator, SimpleKeyGenerator, TimestampBasedKeyGenerator}
 import org.apache.hudi.keygen.constant.{KeyGeneratorOptions, KeyGeneratorType}
 import org.apache.hudi.metrics.{Metrics, MetricsReporterType}
 import org.apache.hudi.storage.{HoodieStorage, StoragePath, StoragePathFilter}
 import org.apache.hudi.table.HoodieSparkTable
-import org.apache.hudi.testutils.{DataSourceTestUtils, HoodieSparkClientTestBase}
+import org.apache.hudi.testutils.{DataSourceTestUtils, HoodieSparkClientTestBase, RecordingCommitCallback}
 import org.apache.hudi.util.JFunction
 
 import org.apache.hadoop.fs.FileSystem
@@ -64,7 +67,7 @@ import org.junit.jupiter.params.provider.{Arguments, CsvSource, EnumSource, Meth
 import java.net.URI
 import java.nio.file.Paths
 import java.sql.{Date, Timestamp}
-import java.util.concurrent.{CountDownLatch, TimeUnit}
+import java.util.concurrent.{Callable, CountDownLatch, ExecutionException, Executors, TimeUnit}
 import java.util.function.Consumer
 
 import scala.annotation.tailrec
@@ -2733,9 +2736,495 @@ class TestCOWDataSource extends HoodieSparkClientTestBase with ScalaAssertionSup
   def testNestedFieldPartition(): Unit = {
     TestCOWDataSource.runNestedFieldPartitionTest(spark, basePath, storage, "COW")
   }
+
+  /**
+   * An upsert updates, inserts and deletes (through `_hoodie_is_deleted`) in one commit, the commit counts each, and
+   * the commit callback fires once per commit with the instant and write stats of the commit.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = Array(true, false))
+  def testUpsertWithUpdatesInsertsAndDeletes(populateMetaFields: Boolean): Unit = {
+    RecordingCommitCallback.reset()
+    val opts = scenarioOpts("COPY_ON_WRITE") ++ Map(
+      HoodieTableConfig.POPULATE_META_FIELDS.key -> populateMetaFields.toString,
+      HoodieWriteCommitCallbackConfig.TURN_CALLBACK_ON.key -> "true",
+      HoodieWriteCommitCallbackConfig.CALLBACK_CLASS_NAME.key -> classOf[RecordingCommitCallback].getName)
+    writeRecords(spark, basePath, (1 to 4).map(i => rec(s"$i", 1, "p1", s"a$i")) ++
+      (5 to 6).map(i => rec(s"$i", 1, "p2", s"a$i")), UPSERT_OPERATION_OPT_VAL, opts)
+    assertEquals(CommitCounts("commit", 6, 0, 0), commitCounts(lastCommitStats(basePath)))
+
+    writeRecords(spark, basePath, Seq(rec("1", 2, "p1", "b1"), rec("5", 2, "p2", "b5"), deleteRec("2", 2, "p1"),
+      deleteRec("6", 2, "p2"), rec("7", 2, "p1", "a7")), UPSERT_OPERATION_OPT_VAL, opts)
+    assertEquals(CommitCounts("commit", 1, 2, 2), commitCounts(lastCommitStats(basePath)))
+    assertEquals(Seq(tableRow("1", "p1", 2, "b1"), tableRow("3", "p1", 1, "a3"), tableRow("4", "p1", 1, "a4"),
+      tableRow("5", "p2", 2, "b5"), tableRow("7", "p1", 2, "a7")), snapshotRows(spark, basePath, "part"))
+
+    val commits = tableMetaClient(basePath).getActiveTimeline.getCommitsTimeline.filterCompletedInstants.getInstants.asScala
+      .map(instant => (instant.requestedTime, instant.getAction)).toSeq
+    val messages = RecordingCommitCallback.messages().asScala.toSeq
+    assertEquals(commits, messages.map(m => (m.getCommitTime, m.getCommitActionType.get)))
+    assertEquals(Seq(basePath, basePath), messages.map(_.getBasePath))
+    assertEquals(Seq((6L, 0L, 0L), (1L, 2L, 2L)), messages.map { m =>
+      val stats = m.getHoodieWriteStat.asScala
+      (stats.map(_.getNumInserts).sum, stats.map(_.getNumUpdateWrites).sum, stats.map(_.getNumDeletes).sum)
+    })
+  }
+
+  /**
+   * Two datasource writers update the same file group under optimistic concurrency control: the writer that started
+   * first and commits second fails with a write conflict, and the table holds the update of the other writer.
+   */
+  @Test
+  def testConflictingWritersOfTheSameFileGroup(): Unit = {
+    val opts = scenarioOpts("COPY_ON_WRITE") ++ Map(
+      HoodieWriteConfig.WRITE_CONCURRENCY_MODE.key -> WriteConcurrencyMode.OPTIMISTIC_CONCURRENCY_CONTROL.name,
+      HoodieCleanConfig.FAILED_WRITES_CLEANER_POLICY.key -> HoodieFailedWritesCleaningPolicy.LAZY.name,
+      HoodieLockConfig.LOCK_PROVIDER_CLASS_NAME.key -> classOf[InProcessLockProvider].getName)
+    writeRecords(spark, basePath, (1 to 3).map(i => rec(s"$i", 1, "p1", "a")), INSERT_OPERATION_OPT_VAL, opts)
+
+    // the first writer has started its commit when its input is read, and holds there until the second one commits
+    TestCOWDataSource.WriteGate.reset()
+    val gate = udf((value: String) => {
+      TestCOWDataSource.WriteGate.pass()
+      value
+    })
+    val firstWriterInput = spark.createDataFrame(spark.sparkContext.parallelize(Seq(rec("1", 2, "p1", "first")), 1))
+      .withColumn("value", gate(col("value")))
+    val executor = Executors.newSingleThreadExecutor()
+    val firstWriter = executor.submit(new Callable[Unit] {
+      override def call(): Unit = try {
+        firstWriterInput.write.format("hudi").options(opts)
+          .option(DataSourceWriteOptions.OPERATION.key, UPSERT_OPERATION_OPT_VAL).mode(SaveMode.Append).save(basePath)
+      } finally {
+        // wakes the test when the write ends without reaching the gate
+        TestCOWDataSource.WriteGate.entered.countDown()
+      }
+    })
+    try {
+      assertTrue(TestCOWDataSource.WriteGate.entered.await(2, TimeUnit.MINUTES), "the first writer did not reach the gate")
+      if (!TestCOWDataSource.WriteGate.reached) {
+        // throws the failure of a write that ended before the gate
+        firstWriter.get(2, TimeUnit.MINUTES)
+        fail("the first writer committed without reaching the gate")
+      }
+      assertEquals(Seq("commit"), tableMetaClient(basePath).getActiveTimeline.getCommitsTimeline.filterInflightsAndRequested
+        .getInstants.asScala.map(_.getAction).toSeq)
+      writeRecords(spark, basePath, Seq(rec("1", 3, "p1", "second")), UPSERT_OPERATION_OPT_VAL, opts)
+    } finally {
+      TestCOWDataSource.WriteGate.release.countDown()
+      executor.shutdown()
+      if (!executor.awaitTermination(2, TimeUnit.MINUTES)) {
+        executor.shutdownNow()
+      }
+    }
+    val failure = assertThrows(classOf[ExecutionException])(firstWriter.get(0, TimeUnit.SECONDS))
+    assertTrue(Iterator.iterate(failure.getCause)(_.getCause).takeWhile(_ != null)
+      .exists(_.isInstanceOf[HoodieWriteConflictException]), failure.toString)
+    assertEquals(Seq("commit", "commit"), completedActions(basePath))
+    assertEquals(Seq(tableRow("1", "p1", 3, "second"), tableRow("2", "p1", 1, "a"), tableRow("3", "p1", 1, "a")),
+      snapshotRows(spark, basePath))
+  }
+
+  /**
+   * Inline clean after each write keeps the file slices its policy retains, the latest three for two retained
+   * commits and the latest two for two retained versions, when the writes after the first insert are upserts, or SQL
+   * UPDATE, DELETE or MERGE INTO statements.
+   */
+  @ParameterizedTest
+  @CsvSource(value = Array("upsert,KEEP_LATEST_FILE_VERSIONS", "sql_update,KEEP_LATEST_COMMITS",
+    "sql_delete,KEEP_LATEST_FILE_VERSIONS", "sql_merge,KEEP_LATEST_COMMITS"))
+  def testInlineCleanAfterEachWrite(writer: String, policy: String): Unit = {
+    val cleanOpts = Map(
+      HoodieCleanConfig.CLEANER_POLICY.key -> policy,
+      HoodieCleanConfig.CLEANER_COMMITS_RETAINED.key -> "2",
+      HoodieCleanConfig.CLEANER_FILE_VERSIONS_RETAINED.key -> "2")
+    val opts = scenarioOpts("COPY_ON_WRITE") ++ cleanOpts
+    val sql = writer.startsWith("sql_")
+    writeRecords(spark, basePath, (1 to 5).map(i => rec(s"$i", 1, "p1", "a")), INSERT_OPERATION_OPT_VAL, opts)
+    assertEquals(1, latestFileIds(basePath, "p1").size)
+
+    val tableName = s"clean_$writer"
+    if (sql) {
+      spark.sql(s"create table $tableName using hudi location '$basePath'")
+      cleanOpts.foreach { case (k, v) => spark.conf.set(k, v) }
+    }
+    try {
+      (2 to 5).foreach { i =>
+        writer match {
+          case "sql_update" => spark.sql(s"update $tableName set value = 'v$i', ts = $i where id = '1'")
+          case "sql_delete" => spark.sql(s"delete from $tableName where id = '$i'")
+          case "sql_merge" => spark.sql(s"merge into $tableName t using (select '1' as id, cast($i as bigint) as ts, " +
+            s"'p1' as part, 'v$i' as value, false as _hoodie_is_deleted) s on t.id = s.id when matched then update set *")
+          case _ => writeRecords(spark, basePath, Seq(rec("1", i, "p1", s"v$i")), UPSERT_OPERATION_OPT_VAL, opts)
+        }
+      }
+    } finally {
+      if (sql) {
+        cleanOpts.keys.foreach(spark.conf.unset)
+        spark.sql(s"drop table $tableName")
+      }
+    }
+
+    val commitTimes = tableMetaClient(basePath).getActiveTimeline.getCommitsTimeline.filterCompletedInstants.getInstants
+      .asScala.map(_.requestedTime).toSeq
+    assertEquals(5, commitTimes.size)
+    val baseFileCommitTimes = storage.listDirectEntries(new StoragePath(basePath, "p1")).asScala
+      .map(_.getPath.getName).filter(name => !name.startsWith(".") && name.endsWith(".parquet"))
+      .map(FSUtils.getCommitTime).toSeq.sorted
+    assertEquals(commitTimes.takeRight(if (policy == "KEEP_LATEST_COMMITS") 3 else 2), baseFileCommitTimes)
+    val expectedRows = if (writer == "sql_delete") Seq(tableRow("1", "p1", 1, "a"))
+    else tableRow("1", "p1", 5, "v5") +: (2 to 5).map(i => tableRow(s"$i", "p1", 1, "a"))
+    assertEquals(expectedRows, snapshotRows(spark, basePath))
+  }
+
+  /**
+   * Records inserted and deleted in the same upsert never reach the table.
+   */
+  @Test
+  def testDeletesOfInsertsInTheSameBatch(): Unit = {
+    val opts = scenarioOpts("COPY_ON_WRITE")
+    writeRecords(spark, basePath, (1 to 5).map(i => rec(s"$i", 1, "p1", s"a$i")) ++
+      Seq(deleteRec("2", 2, "p1"), deleteRec("4", 2, "p1")), UPSERT_OPERATION_OPT_VAL, opts)
+    val stats = lastCommitStats(basePath)
+    assertEquals(("commit", 3L, 0L), (stats.action, stats.inserts, stats.updates))
+    assertEquals(Seq(tableRow("1", "p1", 1, "a1"), tableRow("3", "p1", 1, "a3"), tableRow("5", "p1", 1, "a5")),
+      snapshotRows(spark, basePath))
+  }
+
+  /**
+   * The delete operation rewrites the file group of the deleted keys and leaves a key the table does not hold alone,
+   * and fails on a path without a table.
+   */
+  @Test
+  def testDeleteOperation(): Unit = {
+    val opts = scenarioOpts("COPY_ON_WRITE")
+    val e = assertThrows(classOf[HoodieException])(
+      writeRecords(spark, basePath, Seq(rec("9", 1, "p1", "a9")), DELETE_OPERATION_OPT_VAL, opts))
+    assertTrue(e.getMessage.startsWith("hoodie table at ") && e.getMessage.endsWith(" does not exist"), e.toString)
+
+    writeRecords(spark, basePath, (1 to 5).map(i => rec(s"$i", 1, "p1", s"a$i")), UPSERT_OPERATION_OPT_VAL, opts)
+    val fileIds = latestFileIds(basePath, "p1")
+    assertEquals(1, fileIds.size)
+
+    writeRecords(spark, basePath, Seq(rec("2", 2, "p1", "x"), rec("4", 2, "p1", "x")), DELETE_OPERATION_OPT_VAL, opts)
+    val deleteStats = lastCommitStats(basePath)
+    assertEquals(CommitCounts("commit", 0, 0, 2), commitCounts(deleteStats))
+    assertEquals(WriteOperationType.DELETE, deleteStats.operation)
+    assertEquals(fileIds, deleteStats.fileIds)
+    assertEquals(fileIds, latestFileIds(basePath, "p1"))
+
+    writeRecords(spark, basePath, Seq(rec("7", 2, "p1", "x"), rec("8", 2, "p2", "x")), DELETE_OPERATION_OPT_VAL, opts)
+    val noopStats = lastCommitStats(basePath)
+    assertEquals(CommitCounts("commit", 0, 0, 0), commitCounts(noopStats))
+    assertEquals(Set.empty, noopStats.fileIds)
+    assertEquals(Seq(tableRow("1", "p1", 1, "a1"), tableRow("3", "p1", 1, "a3"), tableRow("5", "p1", 1, "a5")),
+      snapshotRows(spark, basePath))
+  }
+
+  /**
+   * An insert whose keys repeat a stored key or each other, packed into the small file that holds the stored key:
+   * with duplicates allowed on inserts every new copy is written next to the stored one, without it the merge into the
+   * small file keeps keys unique, the new copy replacing the stored one and the copy with the higher ordering value
+   * winning among repeated new keys, and combining before insert keeps one record of a key repeated in the batch.
+   */
+  @ParameterizedTest
+  @CsvSource(value = Array("true,false", "true,true", "false,true", "false,false"))
+  def testInsertsWithRepeatedKeys(allowDuplicateOnInserts: Boolean, combineBeforeInsert: Boolean): Unit = {
+    val opts = scenarioOpts("COPY_ON_WRITE") ++ Map(
+      HoodieWriteConfig.MERGE_ALLOW_DUPLICATE_ON_INSERTS_ENABLE.key -> allowDuplicateOnInserts.toString,
+      HoodieWriteConfig.COMBINE_BEFORE_INSERT.key -> combineBeforeInsert.toString)
+    writeRecords(spark, basePath, (1 to 4).map(i => rec(s"$i", 1, "p1", s"a$i")), INSERT_OPERATION_OPT_VAL, opts)
+    writeRecords(spark, basePath, Seq(rec("1", 2, "p1", "x1"), rec("5", 2, "p1", "e5"), rec("5", 3, "p1", "f5")),
+      INSERT_OPERATION_OPT_VAL, opts)
+
+    val untouched = Seq(tableRow("2", "p1", 1, "a2"), tableRow("3", "p1", 1, "a3"), tableRow("4", "p1", 1, "a4"))
+    val key1 = if (allowDuplicateOnInserts) Seq(tableRow("1", "p1", 1, "a1"), tableRow("1", "p1", 2, "x1"))
+    else Seq(tableRow("1", "p1", 2, "x1"))
+    val key5 = if (combineBeforeInsert || !allowDuplicateOnInserts) Seq(tableRow("5", "p1", 3, "f5"))
+    else Seq(tableRow("5", "p1", 2, "e5"), tableRow("5", "p1", 3, "f5"))
+    assertEquals((untouched ++ key1 ++ key5).sorted, snapshotRows(spark, basePath))
+    val expectedCounts = if (allowDuplicateOnInserts) CommitCounts("commit", 1 + key5.size, 0, 0)
+    else CommitCounts("commit", key5.size, 1, 0)
+    assertEquals(expectedCounts, commitCounts(lastCommitStats(basePath)))
+    assertEquals(1, latestFileIds(basePath, "p1").size)
+  }
+
+  /**
+   * With the merge handle that merges a map of the incoming records, an upsert updates every copy of a key that bulk
+   * inserts wrote more than once, within a file and across files, and packs its insert into one of the small files.
+   * The first bulk insert writes every record it is given, and a sorting sort mode writes each file in key order.
+   */
+  @ParameterizedTest
+  @CsvSource(value = Array("BLOOM,GLOBAL_SORT", "SIMPLE,PARTITION_SORT", "BLOOM,NONE"))
+  def testUpsertUpdatesEveryCopyOfADuplicatedKey(indexType: String, sortMode: String): Unit =
+    upsertUpdatesEveryCopyOfADuplicatedKey(indexType, sortMode, classOf[HoodieWriteMergeHandle[_, _, _, _]].getName)
+
+  @Disabled("FileGroupReaderBasedMergeHandle updates only the first copy of a key that a base file holds more than once, "
+    + "where an upsert must update every copy")
+  @ParameterizedTest
+  @CsvSource(value = Array("BLOOM,GLOBAL_SORT", "SIMPLE,PARTITION_SORT", "BLOOM,NONE"))
+  def testUpsertUpdatesEveryCopyOfADuplicatedKeyWithTheDefaultMergeHandle(indexType: String, sortMode: String): Unit =
+    upsertUpdatesEveryCopyOfADuplicatedKey(indexType, sortMode, classOf[FileGroupReaderBasedMergeHandle[_, _, _, _]].getName)
+
+  private def upsertUpdatesEveryCopyOfADuplicatedKey(indexType: String, sortMode: String, mergeHandleClass: String): Unit = {
+    val opts = scenarioOpts("COPY_ON_WRITE") ++ Map(
+      HoodieIndexConfig.INDEX_TYPE.key -> indexType,
+      HoodieWriteConfig.BULK_INSERT_SORT_MODE.key -> sortMode,
+      HoodieWriteConfig.MERGE_HANDLE_CLASS_NAME.key -> mergeHandleClass)
+    writeRecords(spark, basePath, (1 to 4).map(i => rec(s"$i", 1, "p1", s"a$i")) ++
+      (1 to 3).map(_ => rec("1", 1, "p1", "a1")) ++ (1 to 2).map(_ => rec("2", 1, "p1", "a2")) :+ rec("8", 1, "p2", "a8"),
+      BULK_INSERT_OPERATION_OPT_VAL, opts)
+    val bulkInsertStats = lastCommitStats(basePath)
+    assertEquals((CommitCounts("commit", 10, 0, 0), WriteOperationType.BULK_INSERT),
+      (commitCounts(bulkInsertStats), bulkInsertStats.operation))
+    assertEquals(bulkInsertStats.fileIds, latestFileIds(basePath, "p1") ++ latestFileIds(basePath, "p2"))
+    if (sortMode != "NONE") {
+      latestFileSlices(basePath, "p1").foreach { slice =>
+        val keys = spark.read.parquet(slice.getBaseFile.get.getPath).select(HoodieRecord.RECORD_KEY_METADATA_FIELD)
+          .collect().map(_.getString(0)).toSeq
+        assertEquals(keys.sorted, keys)
+      }
+    }
+    writeRecords(spark, basePath, Seq(rec("1", 1, "p1", "a1")), BULK_INSERT_OPERATION_OPT_VAL, opts)
+    writeRecords(spark, basePath, Seq(rec("5", 1, "p1", "a5"), rec("6", 1, "p1", "a6")), BULK_INSERT_OPERATION_OPT_VAL, opts)
+    val fileIds = latestFileIds(basePath, "p1")
+    assertEquals(13, snapshotRows(spark, basePath).size)
+
+    writeRecords(spark, basePath, Seq(rec("1", 2, "p1", "u1"), rec("2", 2, "p1", "u2"), rec("7", 2, "p1", "a7")),
+      UPSERT_OPERATION_OPT_VAL, opts)
+    val expected = Seq.fill(5)(tableRow("1", "p1", 2, "u1")) ++ Seq.fill(3)(tableRow("2", "p1", 2, "u2")) ++
+      Seq(tableRow("3", "p1", 1, "a3"), tableRow("4", "p1", 1, "a4"), tableRow("5", "p1", 1, "a5"),
+        tableRow("6", "p1", 1, "a6"), tableRow("7", "p1", 2, "a7"), tableRow("8", "p2", 1, "a8"))
+    assertEquals(expected.sorted, snapshotRows(spark, basePath))
+    assertEquals(CommitCounts("commit", 1, 8, 0), commitCounts(lastCommitStats(basePath)))
+    assertEquals(fileIds, latestFileIds(basePath, "p1"))
+  }
+
+  /**
+   * Inserts pack the small file of a partition, a small file limit of zero gives the inserts a new file group, and a
+   * small file keeps its file id and stays under the max file size when it takes only part of the inserts.
+   */
+  @ParameterizedTest
+  @ValueSource(strings = Array("insert", "upsert"))
+  def testSmallFileHandling(operation: String): Unit = {
+    val opts = scenarioOpts("COPY_ON_WRITE")
+    writeRecords(spark, basePath, (1 to 3).map(i => rec(s"$i", 1, "p1", s"a$i")) :+ rec("4", 1, "p2", "a4"), operation, opts)
+    assertEquals(CommitCounts("commit", 4, 0, 0), commitCounts(lastCommitStats(basePath)))
+    val p1FileIds = latestFileIds(basePath, "p1")
+    assertEquals(Seq(3L), baseFileRowCounts(spark, basePath, "p1"))
+    assertEquals(Seq(1L), baseFileRowCounts(spark, basePath, "p2"))
+
+    // the inserts, and the update of an upsert, go to the one small file of the partition
+    val update = if (operation == "upsert") Seq(rec("1", 2, "p1", "b1")) else Seq.empty
+    writeRecords(spark, basePath, update ++ Seq(rec("5", 2, "p1", "a5"), rec("6", 2, "p1", "a6")), operation, opts)
+    val padStats = lastCommitStats(basePath)
+    assertEquals(CommitCounts("commit", 2, update.size, 0), commitCounts(padStats))
+    assertEquals(p1FileIds, padStats.fileIds)
+    assertEquals(p1FileIds, latestFileIds(basePath, "p1"))
+    assertEquals(Seq(5L), baseFileRowCounts(spark, basePath, "p1"))
+
+    // without small files, the inserts take a new file group
+    writeRecords(spark, basePath, (7 to 9).map(i => rec(s"$i", 3, "p1", s"a$i")), operation,
+      opts + (HoodieCompactionConfig.PARQUET_SMALL_FILE_LIMIT.key -> "0"))
+    assertEquals(CommitCounts("commit", 3, 0, 0), commitCounts(lastCommitStats(basePath)))
+    assertEquals(2, latestFileIds(basePath, "p1").size)
+    assertTrue(p1FileIds.subsetOf(latestFileIds(basePath, "p1")))
+    assertEquals(Seq(3L, 5L), baseFileRowCounts(spark, basePath, "p1"))
+
+    // the max file size leaves room for two records of the estimated size in the small file of p2
+    val p2BaseFile = latestFileSlices(basePath, "p2").head.getBaseFile.get
+    val sizingOpts = opts ++ Map(
+      HoodieCompactionConfig.COPY_ON_WRITE_RECORD_SIZE_ESTIMATE.key -> "1024",
+      HoodieCompactionConfig.RECORD_SIZE_ESTIMATION_THRESHOLD.key -> "1000000",
+      HoodieStorageConfig.PARQUET_MAX_FILE_SIZE.key -> (p2BaseFile.getFileSize + 2 * 1024 + 512).toString)
+    writeRecords(spark, basePath, (10 to 14).map(i => rec(s"$i", 4, "p2", s"a$i")), operation, sizingOpts)
+    val sizingStats = lastCommitStats(basePath)
+    assertEquals(CommitCounts("commit", 5, 0, 0), commitCounts(sizingStats))
+    assertEquals(sizingStats.fileIds + p2BaseFile.getFileId, latestFileIds(basePath, "p2"))
+    val p2RowCounts = latestFileSlices(basePath, "p2")
+      .map(slice => slice.getFileId -> spark.read.parquet(slice.getBaseFile.get.getPath).count()).toMap
+    assertTrue(p2RowCounts(p2BaseFile.getFileId) <= 3, p2RowCounts.toString)
+    assertEquals(6L, p2RowCounts.values.sum)
+    val key1 = if (operation == "upsert") tableRow("1", "p1", 2, "b1") else tableRow("1", "p1", 1, "a1")
+    assertEquals(Seq(key1, tableRow("10", "p2", 4, "a10"), tableRow("11", "p2", 4, "a11"), tableRow("12", "p2", 4, "a12"),
+      tableRow("13", "p2", 4, "a13"), tableRow("14", "p2", 4, "a14"), tableRow("2", "p1", 1, "a2"), tableRow("3", "p1", 1, "a3"),
+      tableRow("4", "p2", 1, "a4"), tableRow("5", "p1", 2, "a5"), tableRow("6", "p1", 2, "a6"), tableRow("7", "p1", 3, "a7"),
+      tableRow("8", "p1", 3, "a8"), tableRow("9", "p1", 3, "a9")), snapshotRows(spark, basePath))
+  }
+
+  /**
+   * An insert overwrite of a partition replaces every file group of the partition, one or several, with new file groups
+   * no more than the insert split size allows, and leaves the other partitions alone; an insert overwrite of the table
+   * replaces the file groups of every partition.
+   */
+  @ParameterizedTest
+  @CsvSource(value = Array("1,6,3,insert_overwrite", "3,1,1,insert_overwrite", "2,4,2,insert_overwrite",
+    "2,4,2,insert_overwrite_table"))
+  def testInsertOverwriteReplacesEveryFileGroupOfThePartition(fileGroupsBefore: Int, recordsAfter: Int, maxFileGroupsAfter: Int,
+                                                              operation: String): Unit = {
+    // every insert plans a new file group per two records and routes each record to one of them by key hash, so an
+    // insert of two records writes one file group
+    val opts = scenarioOpts("COPY_ON_WRITE") ++ Map(
+      HoodieCompactionConfig.PARQUET_SMALL_FILE_LIMIT.key -> "0",
+      HoodieCompactionConfig.COPY_ON_WRITE_AUTO_SPLIT_INSERTS.key -> "false",
+      HoodieCompactionConfig.COPY_ON_WRITE_INSERT_SPLIT_SIZE.key -> "2")
+    writeRecords(spark, basePath, Seq(rec("c1", 1, "p2", "c")), INSERT_OPERATION_OPT_VAL, opts)
+    (1 to fileGroupsBefore).foreach(i => writeRecords(spark, basePath,
+      Seq(rec(s"a${2 * i}", 1, "p1", "a"), rec(s"a${2 * i + 1}", 1, "p1", "a")), INSERT_OPERATION_OPT_VAL, opts))
+    val p1Before = latestFileIds(basePath, "p1")
+    val p2Before = latestFileIds(basePath, "p2")
+    assertEquals(fileGroupsBefore, p1Before.size)
+
+    val overwrite = (1 to recordsAfter).map(i => rec(s"b$i", 2, "p1", "b"))
+    writeRecords(spark, basePath, overwrite, operation, opts)
+    val stats = lastCommitStats(basePath)
+    val wholeTable = operation == INSERT_OVERWRITE_TABLE_OPERATION_OPT_VAL
+    assertEquals(CommitCounts("replacecommit", recordsAfter, 0, 0), commitCounts(stats))
+    assertEquals(WriteOperationType.fromValue(operation), stats.operation)
+    assertEquals(if (wholeTable) Map("p1" -> p1Before, "p2" -> p2Before) else Map("p1" -> p1Before),
+      stats.partitionToReplacedFileIds)
+    assertTrue(stats.fileIds.nonEmpty && stats.fileIds.size <= maxFileGroupsAfter, stats.fileIds.toString)
+    assertEquals(stats.fileIds, latestFileIds(basePath, "p1"))
+    assertTrue(stats.fileIds.intersect(p1Before).isEmpty)
+    assertEquals(if (wholeTable) Set.empty else p2Before, latestFileIds(basePath, "p2"))
+    val p2Rows = if (wholeTable) Seq.empty else Seq(tableRow("c1", "p2", 1, "c"))
+    assertEquals((overwrite.map(r => tableRow(r.id, "p1", 2, "b")) ++ p2Rows).sorted, snapshotRows(spark, basePath))
+  }
+
+  /**
+   * Delete partition replaces every file group of the partitions it names, given as the partitions to delete or as
+   * records of the partitions, and leaves the other partitions alone.
+   */
+  @Test
+  def testDeletePartitionReplacesEveryFileGroupOfThePartitions(): Unit = {
+    // every insert writes a new file group in each partition it touches
+    val opts = scenarioOpts("COPY_ON_WRITE") + (HoodieCompactionConfig.PARQUET_SMALL_FILE_LIMIT.key -> "0")
+    writeRecords(spark, basePath, Seq(rec("a1", 1, "p1", "a"), rec("b1", 1, "p2", "b"), rec("c1", 1, "p3", "c")),
+      INSERT_OPERATION_OPT_VAL, opts)
+    (2 to 3).foreach(i => writeRecords(spark, basePath, Seq(rec(s"b$i", 1, "p2", "b"), rec(s"c$i", 1, "p3", "c")),
+      INSERT_OPERATION_OPT_VAL, opts))
+    val before = Seq("p1", "p2", "p3").map(p => p -> latestFileIds(basePath, p)).toMap
+    assertEquals(Seq(1, 3, 3), Seq("p1", "p2", "p3").map(before(_).size))
+
+    writeRecords(spark, basePath, Seq.empty, DELETE_PARTITION_OPERATION_OPT_VAL,
+      opts + (DataSourceWriteOptions.PARTITIONS_TO_DELETE.key -> "p1"))
+    val firstStats = lastCommitStats(basePath)
+    assertEquals(("replacecommit", WriteOperationType.DELETE_PARTITION), (firstStats.action, firstStats.operation))
+    assertEquals(Map("p1" -> before("p1")), firstStats.partitionToReplacedFileIds)
+    assertEquals(Seq(Set.empty, before("p2"), before("p3")), Seq("p1", "p2", "p3").map(latestFileIds(basePath, _)))
+
+    writeRecords(spark, basePath, Seq(rec("b1", 1, "p2", "b"), rec("c1", 1, "p3", "c")), DELETE_PARTITION_OPERATION_OPT_VAL, opts)
+    assertEquals(Map("p2" -> before("p2"), "p3" -> before("p3")), lastCommitStats(basePath).partitionToReplacedFileIds)
+    assertEquals(Seq.empty, snapshotRows(spark, basePath))
+  }
+
+  /**
+   * The partition metadata file is a base file of the table format when the table asks for it, and a properties file
+   * otherwise, recording the instant that created the partition.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = Array(true, false))
+  def testPartitionMetafileFormat(useBaseFormat: Boolean): Unit = {
+    writeRecords(spark, basePath, Seq(rec("1", 1, "p1", "a1")), INSERT_OPERATION_OPT_VAL,
+      scenarioOpts("COPY_ON_WRITE") + (HoodieTableConfig.PARTITION_METAFILE_USE_BASE_FORMAT.key -> useBaseFormat.toString))
+    val partitionPath = new StoragePath(basePath, "p1")
+    val metafile = HoodiePartitionMetadata.getPartitionMetafilePath(storage, partitionPath).get.getName
+    assertEquals(if (useBaseFormat) s"${HoodiePartitionMetadata.HOODIE_PARTITION_METAFILE_PREFIX}.parquet"
+    else HoodiePartitionMetadata.HOODIE_PARTITION_METAFILE_PREFIX, metafile)
+    val partitionMetadata = new HoodiePartitionMetadata(storage, partitionPath)
+    partitionMetadata.readFromFS()
+    assertEquals(1, partitionMetadata.getPartitionDepth)
+    assertEquals(tableMetaClient(basePath).getActiveTimeline.getCommitsTimeline.lastInstant.get.requestedTime,
+      partitionMetadata.readPartitionCreatedCommitTime.get)
+  }
+
+  /**
+   * A write that would replace a file group of a pending clustering plan (insert overwrite, insert overwrite table,
+   * delete partition) or update a record in it (upsert) fails and leaves the plan pending, also when it writes to a
+   * partition outside the plan as well. A write to a partition outside the plan goes through, and an insert into the
+   * clustered partition takes a new file group instead of padding the small files under clustering.
+   */
+  @ParameterizedTest
+  @ValueSource(strings = Array("insert_overwrite", "insert_overwrite_table", "delete_partition", "upsert"))
+  def testWritesAgainstPendingClustering(operation: String): Unit = {
+    val opts = scenarioOpts("COPY_ON_WRITE") + (HoodieCompactionConfig.PARQUET_SMALL_FILE_LIMIT.key -> "0")
+    writeRecords(spark, basePath, Seq(rec("1", 1, "p1", "a1"), rec("2", 1, "p2", "a2")), INSERT_OPERATION_OPT_VAL, opts)
+    writeRecords(spark, basePath, Seq(rec("3", 1, "p1", "a3")), INSERT_OPERATION_OPT_VAL, opts)
+    spark.sql(s"call run_clustering(path => '$basePath', op => 'schedule', selected_partitions => 'p1')")
+    val pendingClustering = tableMetaClient(basePath).getActiveTimeline.filterPendingClusteringTimeline.getInstants.asScala.toSeq
+    assertEquals(1, pendingClustering.size)
+    val clusteredFileIds = latestFileIds(basePath, "p1")
+    assertEquals(2, clusteredFileIds.size)
+    val rowsBefore = Seq(tableRow("1", "p1", 1, "a1"), tableRow("2", "p2", 1, "a2"), tableRow("3", "p1", 1, "a3"))
+    assertEquals(rowsBefore, snapshotRows(spark, basePath))
+
+    if (operation != "insert_overwrite_table") {
+      writeRecords(spark, basePath, Seq(rec("4", 2, "p2", "a4")), operation, opts)
+      assertEquals(pendingClustering,
+        tableMetaClient(basePath).getActiveTimeline.filterPendingClusteringTimeline.getInstants.asScala.toSeq)
+      val expected = operation match {
+        case "delete_partition" => rowsBefore.filter(_._2 == "p1")
+        case "upsert" => (rowsBefore :+ tableRow("4", "p2", 2, "a4")).sorted
+        case _ => rowsBefore.filter(_._2 == "p1") :+ tableRow("4", "p2", 2, "a4")
+      }
+      assertEquals(expected, snapshotRows(spark, basePath))
+    }
+
+    if (operation == "upsert") {
+      // small files allowed: the first insert still opens a new file group, and the second one pads it
+      writeRecords(spark, basePath, Seq(rec("6", 2, "p1", "a6")), operation, scenarioOpts("COPY_ON_WRITE"))
+      val newFileIds = lastCommitStats(basePath).fileIds
+      assertEquals(1, newFileIds.size)
+      assertTrue(newFileIds.intersect(clusteredFileIds).isEmpty)
+      writeRecords(spark, basePath, Seq(rec("7", 2, "p1", "a7")), operation, scenarioOpts("COPY_ON_WRITE"))
+      assertEquals(newFileIds, lastCommitStats(basePath).fileIds)
+      assertEquals(clusteredFileIds ++ newFileIds, latestFileIds(basePath, "p1"))
+    }
+
+    val rowsBeforeOverlap = operation match {
+      case "insert_overwrite" => Seq(tableRow("1", "p1", 1, "a1"), tableRow("3", "p1", 1, "a3"), tableRow("4", "p2", 2, "a4"))
+      case "insert_overwrite_table" => rowsBefore
+      case "delete_partition" => Seq(tableRow("1", "p1", 1, "a1"), tableRow("3", "p1", 1, "a3"))
+      case "upsert" => rowsBefore ++ Seq(tableRow("4", "p2", 2, "a4"), tableRow("6", "p1", 2, "a6"), tableRow("7", "p1", 2, "a7"))
+    }
+    assertEquals(rowsBeforeOverlap, snapshotRows(spark, basePath))
+    val completedBeforeOverlap = completedActions(basePath)
+    // the update of an upsert is key 1, in a file group under clustering
+    val overlapping = Seq(rec(if (operation == "upsert") "1" else "5", 3, "p1", "a5"), rec("8", 3, "p2", "a8"))
+    val e = if (operation == "delete_partition") {
+      assertThrows(classOf[HoodieDeletePartitionException])(writeRecords(spark, basePath, overlapping, operation, opts))
+    } else {
+      assertThrows(classOf[HoodieUpsertException])(writeRecords(spark, basePath, overlapping, operation, opts))
+    }
+    val expectedMessage = if (operation == "delete_partition") "no pending table service actions (clustering/compaction) for the partitions"
+    else "Not allowed to update the clustering file group"
+    assertTrue(containsErrorMessage(e, expectedMessage), e.toString)
+    assertEquals(pendingClustering,
+      tableMetaClient(basePath).getActiveTimeline.filterPendingClusteringTimeline.getInstants.asScala.toSeq)
+    assertEquals(completedBeforeOverlap, completedActions(basePath))
+    assertEquals(rowsBeforeOverlap, snapshotRows(spark, basePath))
+  }
 }
 
 object TestCOWDataSource {
+  /** Holds the first record a write reads until the test releases it. */
+  object WriteGate {
+    @volatile var entered = new CountDownLatch(1)
+    @volatile var release = new CountDownLatch(1)
+    @volatile var reached = false
+
+    def reset(): Unit = {
+      entered = new CountDownLatch(1)
+      release = new CountDownLatch(1)
+      reached = false
+    }
+
+    def pass(): Unit = {
+      reached = true
+      entered.countDown()
+      release.await(2, TimeUnit.MINUTES)
+    }
+  }
 
   /**
    * Shared test logic for nested field partition (COW and MOR).

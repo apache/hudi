@@ -20,8 +20,9 @@
 package org.apache.hudi.functional
 
 import org.apache.hudi.{DataSourceReadOptions, DataSourceWriteOptions, HoodieDataSourceHelpers, HoodieSchemaConversionUtils}
+import org.apache.hudi.DataSourceWriteOptions.{BULK_INSERT_OPERATION_OPT_VAL, DELETE_OPERATION_OPT_VAL, DELETE_PARTITION_OPERATION_OPT_VAL, INSERT_OPERATION_OPT_VAL, UPSERT_OPERATION_OPT_VAL}
 import org.apache.hudi.common.config.{HoodieMetadataConfig, RecordMergeMode}
-import org.apache.hudi.common.model.{DefaultHoodieRecordPayload, EventTimeAvroPayload, HoodieRecord, HoodieRecordMerger, HoodieTableType, OverwriteWithLatestAvroPayload, PartialUpdateAvroPayload}
+import org.apache.hudi.common.model.{DefaultHoodieRecordPayload, EventTimeAvroPayload, HoodieAvroPayload, HoodieRecord, HoodieRecordMerger, HoodieTableType, OverwriteWithLatestAvroPayload, PartialUpdateAvroPayload}
 import org.apache.hudi.common.model.HoodieRecord.HoodieRecordType
 import org.apache.hudi.common.table.{HoodieTableConfig, HoodieTableMetaClient}
 import org.apache.hudi.common.table.read.CustomPayloadForTesting
@@ -31,13 +32,14 @@ import org.apache.hudi.common.testutils.HoodieTestUtils
 import org.apache.hudi.config.{HoodieCompactionConfig, HoodieIndexConfig, HoodieWriteConfig}
 import org.apache.hudi.exception.HoodieException
 import org.apache.hudi.functional.CommonOptionUtils.getWriterReaderOpts
+import org.apache.hudi.functional.WriteScenarioTestUtils.{lastCommitStats, latestFileIds, rec, scenarioOpts, snapshotRows, tableRow, writeRecords, TableRow}
 import org.apache.hudi.index.HoodieIndex.IndexType
 import org.apache.hudi.keygen.NonpartitionedKeyGenerator
 import org.apache.hudi.storage.StoragePath
 import org.apache.hudi.testutils.{DataSourceTestUtils, SparkClientFunctionalTestHarness}
 import org.apache.hudi.testutils.SparkClientFunctionalTestHarness.getSparkSqlConf
 
-import org.apache.spark.SparkConf
+import org.apache.spark.{SparkConf, SparkException}
 import org.apache.spark.sql._
 import org.apache.spark.sql.functions.lit
 import org.apache.spark.sql.types.StructType
@@ -622,4 +624,176 @@ class TestSparkDataSource extends SparkClientFunctionalTestHarness {
 
   def convertRowListToSeq(inputList: java.util.List[Row]): Seq[Row] =
     asScalaIteratorConverter(inputList.iterator).asScala.toSeq
+
+  /**
+   * Upserts, deletes and inserts whose outcome depends on the index: an update stays in its file group, an update that
+   * names another partition moves the record under a global index only when update partition path is on and is a new
+   * record otherwise, a delete with an unknown partition finds the record under a global index only, a late update
+   * loses under event time ordering only (an Avro payload always takes the incoming record), a key repeated in one
+   * insert or bulk insert fails against a record level index unless the index is partitioned and the copies are in two
+   * partitions, a write that is rolled back leaves nothing the index finds, and a key of a deleted partition is a new
+   * record again.
+   */
+  @ParameterizedTest
+  @CsvSource(value = Array(
+    "COPY_ON_WRITE,SIMPLE,EVENT_TIME_ORDERING,insert",
+    "COPY_ON_WRITE,GLOBAL_SIMPLE,EVENT_TIME_ORDERING,insert_other_partition",
+    "COPY_ON_WRITE,BLOOM,EVENT_TIME_ORDERING,bulk_insert",
+    "COPY_ON_WRITE,GLOBAL_BLOOM,EVENT_TIME_ORDERING,insert",
+    "COPY_ON_WRITE,RECORD_LEVEL_INDEX,EVENT_TIME_ORDERING,bulk_insert",
+    "COPY_ON_WRITE,GLOBAL_RECORD_LEVEL_INDEX,EVENT_TIME_ORDERING,insert_other_partition",
+    "COPY_ON_WRITE,BUCKET,EVENT_TIME_ORDERING,none",
+    "MERGE_ON_READ,SIMPLE,EVENT_TIME_ORDERING,insert",
+    "MERGE_ON_READ,GLOBAL_SIMPLE,EVENT_TIME_ORDERING,insert",
+    "MERGE_ON_READ,BLOOM,EVENT_TIME_ORDERING,insert_other_partition",
+    "MERGE_ON_READ,GLOBAL_BLOOM,EVENT_TIME_ORDERING,bulk_insert",
+    "MERGE_ON_READ,RECORD_LEVEL_INDEX,EVENT_TIME_ORDERING,insert_other_partition",
+    "MERGE_ON_READ,GLOBAL_RECORD_LEVEL_INDEX,EVENT_TIME_ORDERING,insert",
+    "MERGE_ON_READ,CONSISTENT_HASHING,EVENT_TIME_ORDERING,none",
+    "COPY_ON_WRITE,SIMPLE,COMMIT_TIME_ORDERING,insert",
+    "COPY_ON_WRITE,GLOBAL_SIMPLE,COMMIT_TIME_ORDERING,insert",
+    "MERGE_ON_READ,GLOBAL_RECORD_LEVEL_INDEX,COMMIT_TIME_ORDERING,bulk_insert",
+    "COPY_ON_WRITE,SIMPLE,HoodieAvroPayload,insert",
+    "MERGE_ON_READ,GLOBAL_SIMPLE,HoodieAvroPayload,insert"))
+  def testWritesByIndexType(tableType: String, indexType: String, mergeMode: String, repeatedKeyWrite: String): Unit = {
+    val global = indexType.startsWith("GLOBAL_")
+    val recordLevelIndex = indexType.endsWith("RECORD_LEVEL_INDEX")
+    val bucket = indexType == "BUCKET" || indexType == "CONSISTENT_HASHING"
+    val eventTime = mergeMode == RecordMergeMode.EVENT_TIME_ORDERING.name
+    val mergeOpts = if (mergeMode == classOf[HoodieAvroPayload].getSimpleName) Map(
+      HoodieWriteConfig.RECORD_MERGE_MODE.key -> RecordMergeMode.CUSTOM.name,
+      HoodieWriteConfig.WRITE_PAYLOAD_CLASS_NAME.key -> classOf[HoodieAvroPayload].getName,
+      HoodieWriteConfig.RECORD_MERGE_STRATEGY_ID.key -> HoodieRecordMerger.PAYLOAD_BASED_MERGE_STRATEGY_UUID)
+    else Map(HoodieWriteConfig.RECORD_MERGE_MODE.key -> mergeMode)
+    val indexOpts = if (bucket) Map(
+      HoodieIndexConfig.INDEX_TYPE.key -> "BUCKET",
+      HoodieIndexConfig.BUCKET_INDEX_ENGINE_TYPE.key -> (if (indexType == "BUCKET") "SIMPLE" else indexType),
+      HoodieIndexConfig.BUCKET_INDEX_NUM_BUCKETS.key -> "1")
+    else Map(HoodieIndexConfig.INDEX_TYPE.key -> indexType)
+    val opts = scenarioOpts(tableType) ++ mergeOpts ++ indexOpts ++ Map(
+      HoodieMetadataConfig.GLOBAL_RECORD_LEVEL_INDEX_ENABLE_PROP.key -> (indexType == "GLOBAL_RECORD_LEVEL_INDEX").toString,
+      HoodieMetadataConfig.RECORD_LEVEL_INDEX_ENABLE_PROP.key -> (indexType == "RECORD_LEVEL_INDEX").toString)
+    def updatePartitionPath(enabled: Boolean): Map[String, String] = opts ++ Seq(
+      HoodieIndexConfig.BLOOM_INDEX_UPDATE_PARTITION_PATH_ENABLE, HoodieIndexConfig.SIMPLE_INDEX_UPDATE_PARTITION_PATH_ENABLE,
+      HoodieIndexConfig.RECORD_INDEX_UPDATE_PARTITION_PATH_ENABLE).map(_.key -> enabled.toString)
+    val path = basePath
+    // the rows the table must hold after each write
+    val table = scala.collection.mutable.ArrayBuffer[TableRow]()
+    def replace(id: String, part: String, row: TableRow*): Unit = {
+      table --= table.filter(r => r._1 == id && r._2 == part)
+      table ++= row
+    }
+    def check(inserts: Long, updates: Long, deletes: Long): Unit = {
+      val stats = lastCommitStats(path)
+      // a bucket index locates every record of a bucket that has a file group, so a log file counts an insert as an update
+      if (bucket && tableType == "MERGE_ON_READ") {
+        assertEquals((inserts + updates, deletes), (stats.inserts + stats.updates, stats.deletes), s"commit ${stats.action}")
+      } else {
+        assertEquals((inserts, updates, deletes), (stats.inserts, stats.updates, stats.deletes), s"commit ${stats.action}")
+      }
+      assertEquals(table.sorted, snapshotRows(spark, path))
+    }
+
+    writeRecords(spark, path, (1 to 4).map(i => rec(s"k$i", 1, "p1", "a")) ++
+      Seq(rec("k5", 1, "p2", "a"), rec("k8", 1, "p2", "a")), UPSERT_OPERATION_OPT_VAL, opts)
+    table ++= (1 to 4).map(i => tableRow(s"k$i", "p1", 1, "a")) ++ Seq(tableRow("k5", "p2", 1, "a"), tableRow("k8", "p2", 1, "a"))
+    check(6, 0, 0)
+    val p1FileIds = latestFileIds(path, "p1")
+
+    writeRecords(spark, path, Seq(rec("k1", 2, "p1", "b")), UPSERT_OPERATION_OPT_VAL, opts)
+    replace("k1", "p1", tableRow("k1", "p1", 2, "b"))
+    check(0, 1, 0)
+    assertEquals(p1FileIds, lastCommitStats(path).fileIds)
+
+    // an update naming another partition, without and with update partition path
+    writeRecords(spark, path, Seq(rec("k2", 3, "p2", "c")), UPSERT_OPERATION_OPT_VAL, updatePartitionPath(false))
+    if (global) {
+      replace("k2", "p1", tableRow("k2", "p1", 3, "c"))
+      check(0, 1, 0)
+    } else {
+      table += tableRow("k2", "p2", 3, "c")
+      check(1, 0, 0)
+    }
+    writeRecords(spark, path, Seq(rec("k3", 4, "p2", "d")), UPSERT_OPERATION_OPT_VAL, updatePartitionPath(true))
+    if (global) {
+      replace("k3", "p1", tableRow("k3", "p2", 4, "d"))
+      check(1, 0, 1)
+    } else {
+      table += tableRow("k3", "p2", 4, "d")
+      check(1, 0, 0)
+    }
+
+    // deletes, of a key in its partition and of a key in a partition the table does not have
+    writeRecords(spark, path, Seq(rec("k4", 5, "p1", "x")), DELETE_OPERATION_OPT_VAL, opts)
+    replace("k4", "p1")
+    check(0, 0, 1)
+    writeRecords(spark, path, Seq(rec("k1", 6, "p9", "x")), DELETE_OPERATION_OPT_VAL, opts)
+    if (global) {
+      replace("k1", "p1")
+      check(0, 0, 1)
+    } else {
+      assertEquals(table.sorted, snapshotRows(spark, path))
+    }
+
+    // late updates, in the partition of the record and naming another partition
+    writeRecords(spark, path, Seq(rec("k5", 0, "p2", "late")), UPSERT_OPERATION_OPT_VAL, opts)
+    if (!eventTime) {
+      replace("k5", "p2", tableRow("k5", "p2", 0, "late"))
+    }
+    assertEquals(table.sorted, snapshotRows(spark, path))
+    writeRecords(spark, path, Seq(rec("k5", 0, "p1", "moved")), UPSERT_OPERATION_OPT_VAL, updatePartitionPath(true))
+    if (!global) {
+      table += tableRow("k5", "p1", 0, "moved")
+    } else if (!eventTime) {
+      replace("k5", "p2", tableRow("k5", "p1", 0, "moved"))
+    }
+    assertEquals(table.sorted, snapshotRows(spark, path))
+
+    // a key repeated in one insert or bulk insert, in one partition or in two
+    if (repeatedKeyWrite != "none") {
+      val otherPartition = repeatedKeyWrite == "insert_other_partition"
+      val repeated = Seq(rec("k6", 7, "p1", "e"), rec("k6", 8, if (otherPartition) "p2" else "p1", "f"))
+      val operation = if (repeatedKeyWrite == "bulk_insert") BULK_INSERT_OPERATION_OPT_VAL else INSERT_OPERATION_OPT_VAL
+      if (recordLevelIndex && !(otherPartition && !global)) {
+        val e = Assertions.assertThrows(classOf[SparkException], () => writeRecords(spark, path, repeated, operation, opts))
+        assertTrue(HoodieTestUtils.getRootCause(e).getMessage.contains("Key k6 appears more than once in this write"), e.toString)
+      } else {
+        writeRecords(spark, path, repeated, operation, opts)
+        table ++= repeated.map(r => tableRow(r.id, r.part, r.ts, r.value))
+        check(2, 0, 0)
+      }
+      assertEquals(table.sorted, snapshotRows(spark, path))
+    }
+    writeRecords(spark, path, Seq(rec("k7", 9, "p1", "g"), rec("k7", 9, "p1", "g")), INSERT_OPERATION_OPT_VAL,
+      opts + (HoodieWriteConfig.COMBINE_BEFORE_INSERT.key -> "true"))
+    table += tableRow("k7", "p1", 9, "g")
+    check(1, 0, 0)
+
+    // after a write is rolled back, its new key is an insert again and its update applies to the record it updated
+    val rolledBack = Seq(rec("k7", 11, "p1", "r"), rec("k9", 11, "p1", "r"))
+    writeRecords(spark, path, rolledBack, UPSERT_OPERATION_OPT_VAL, opts)
+    val rolledBackInstant = HoodieTestUtils.createMetaClient(path).getActiveTimeline
+      .getCommitsTimeline.filterCompletedInstants.lastInstant.get.requestedTime
+    val tableName = s"rollback_${tableType}_${indexType}_$mergeMode".toLowerCase
+    spark.sql(s"create table $tableName using hudi location '$path'")
+    try {
+      spark.sql(s"call rollback_to_instant(table => '$tableName', instant_time => '$rolledBackInstant')")
+    } finally {
+      spark.sql(s"drop table $tableName")
+    }
+    assertEquals(table.sorted, snapshotRows(spark, path))
+    writeRecords(spark, path, rolledBack.map(_.copy(ts = 12)), UPSERT_OPERATION_OPT_VAL, opts)
+    replace("k7", "p1", tableRow("k7", "p1", 12, "r"))
+    table += tableRow("k9", "p1", 12, "r")
+    check(1, 1, 0)
+
+    // a key of a deleted partition is inserted as a new record
+    writeRecords(spark, path, Seq.empty, DELETE_PARTITION_OPERATION_OPT_VAL,
+      opts + (DataSourceWriteOptions.PARTITIONS_TO_DELETE.key -> "p2"))
+    table --= table.filter(_._2 == "p2")
+    assertEquals(table.sorted, snapshotRows(spark, path))
+    writeRecords(spark, path, Seq(rec("k8", 10, "p1", "h")), UPSERT_OPERATION_OPT_VAL, updatePartitionPath(true))
+    table += tableRow("k8", "p1", 10, "h")
+    check(1, 0, 0)
+  }
 }
