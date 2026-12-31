@@ -196,6 +196,46 @@ public class TestHoodieParquetInputFormat {
   }
 
   @Test
+  public void testOrcInputFormatLookupAndMixedReads() throws Exception {
+    org.apache.hadoop.mapred.FileInputFormat<?, ?> orcFormat =
+        HoodieInputFormatUtils.getInputFormat(HoodieFileFormat.ORC, false, jobConf);
+    assertEquals(HoodieParquetInputFormat.class, orcFormat.getClass());
+    org.apache.hadoop.mapred.FileInputFormat<?, ?> orcFormatByPath =
+        HoodieInputFormatUtils.getInputFormat("/tmp/table/p1/file1_1-0-1_001.orc", true, jobConf);
+    assertEquals(org.apache.hudi.hadoop.realtime.HoodieParquetRealtimeInputFormat.class, orcFormatByPath.getClass());
+
+    // Create an ORC file and read it via HoodieParquetInputFormat (as happens in a mixed-format table).
+    File orcFile = new File(basePath.toFile(), "mixed_1-0-1_001.orc");
+    org.apache.hudi.common.schema.HoodieSchema schema = org.apache.hudi.common.schema.HoodieSchemaUtils.getRecordKeySchema();
+    org.apache.orc.TypeDescription orcSchema = org.apache.hudi.common.util.AvroOrcUtils.createOrcSchema(schema);
+    org.apache.orc.OrcFile.WriterOptions writerOpts = org.apache.orc.OrcFile.writerOptions(jobConf).setSchema(orcSchema);
+    try (org.apache.orc.Writer writer = org.apache.orc.OrcFile.createWriter(new Path(orcFile.toURI()), writerOpts)) {
+      org.apache.hadoop.hive.ql.exec.vector.VectorizedRowBatch batch = orcSchema.createRowBatch();
+      org.apache.hadoop.hive.ql.exec.vector.BytesColumnVector keys =
+          (org.apache.hadoop.hive.ql.exec.vector.BytesColumnVector) batch.cols[0];
+      keys.setVal(batch.size++, org.apache.hudi.common.util.StringUtils.getUTF8Bytes("orc-key-1"));
+      keys.setVal(batch.size++, org.apache.hudi.common.util.StringUtils.getUTF8Bytes("orc-key-2"));
+      writer.addRowBatch(batch);
+    }
+
+    FileSplit orcSplit = new FileSplit(new Path(orcFile.toURI()), 0, orcFile.length(), new String[] {"localhost"});
+    JobConf readConf = new JobConf(jobConf);
+    readConf.setBoolean(org.apache.hudi.common.config.HoodieReaderConfig.FILE_GROUP_READER_ENABLED.key(), false);
+    RecordReader<NullWritable, ArrayWritable> reader = inputFormat.getRecordReader(orcSplit, readConf, org.apache.hadoop.mapred.Reporter.NULL);
+    try {
+      NullWritable key = reader.createKey();
+      ArrayWritable value = reader.createValue();
+      List<String> keys = new ArrayList<>();
+      while (reader.next(key, value)) {
+        keys.add(value.get()[0].toString());
+      }
+      assertEquals(java.util.Arrays.asList("orc-key-1", "orc-key-2"), keys);
+    } finally {
+      reader.close();
+    }
+  }
+
+  @Test
   public void testInputFormatLoad() throws IOException {
     // initial commit
     File partitionDir = InputFormatTestUtil.prepareTable(basePath, baseFileFormat, 10, "100");

@@ -132,8 +132,11 @@ public class CopyOnWriteInputFormat extends FileInputFormat<RowData> {
 
   @Override
   public void open(FileInputSplit fileSplit) throws IOException {
-    if (fileSplit.getPath().getName().endsWith(HoodieFileFormat.LANCE.getFileExtension())) {
+    String fileName = fileSplit.getPath().getName();
+    if (fileName.endsWith(HoodieFileFormat.LANCE.getFileExtension())) {
       this.itr = getLanceRecordIterator(fileSplit.getPath());
+    } else if (fileName.endsWith(HoodieFileFormat.ORC.getFileExtension())) {
+      this.itr = getOrcRecordIterator(fileSplit.getPath());
     } else {
       LinkedHashMap<String, Object> partObjects = FilePathUtils.generatePartitionSpecs(
           fileSplit.getPath().getPath(),
@@ -165,6 +168,10 @@ public class CopyOnWriteInputFormat extends FileInputFormat<RowData> {
 
   private ClosableIterator<RowData> getLanceRecordIterator(Path path) {
     return FormatUtils.getLanceRecordIterator(path.toString(), getRequestedSchema(), conf.conf());
+  }
+
+  private ClosableIterator<RowData> getOrcRecordIterator(Path path) throws IOException {
+    return FormatUtils.getOrcRecordIterator(path.toString(), getRequestedSchema(), conf.conf());
   }
 
   @Override
@@ -404,7 +411,9 @@ public class CopyOnWriteInputFormat extends FileInputFormat<RowData> {
   }
 
   private boolean testForUnsplittable(FileStatus pathFile) {
-    if (pathFile.getPath().getName().endsWith(HoodieFileFormat.LANCE.getFileExtension())) {
+    String fileName = pathFile.getPath().getName();
+    if (fileName.endsWith(HoodieFileFormat.LANCE.getFileExtension())
+        || fileName.endsWith(HoodieFileFormat.ORC.getFileExtension())) {
       unsplittable = true;
       return true;
     }

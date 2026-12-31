@@ -68,6 +68,7 @@ public class JavaSortAndSizeExecutionStrategy<T>
         .withEngineType(EngineType.JAVA)
         .withProps(getWriteConfig().getProps()).build();
     newConfig.setValue(HoodieStorageConfig.PARQUET_MAX_FILE_SIZE, String.valueOf(getWriteConfig().getClusteringTargetFileMaxBytes()));
+    getCurrentGroupBaseFileFormat().ifPresent(format -> newConfig.setValue(HoodieWriteConfig.BASE_FILE_FORMAT, format.name()));
     setFormatMetaColumnsWriteSchema(newConfig);
     return (List<WriteStatus>) JavaBulkInsertHelper.newInstance().bulkInsert(inputRecords, instantTime, getHoodieTable(), newConfig,
         false, getPartitioner(strategyParams, schema), true, numOutputGroups, new CreateHandleFactory(preserveHoodieMetadata));

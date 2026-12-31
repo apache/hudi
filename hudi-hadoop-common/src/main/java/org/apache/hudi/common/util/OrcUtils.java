@@ -23,6 +23,7 @@ import org.apache.hudi.common.model.HoodieKey;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.model.HoodieRecord.HoodieRecordType;
 import org.apache.hudi.common.schema.HoodieSchema;
+import org.apache.hudi.common.schema.HoodieSchemaField;
 import org.apache.hudi.common.schema.HoodieSchemaUtils;
 import org.apache.hudi.common.util.collection.ClosableIterator;
 import org.apache.hudi.common.util.collection.CloseableMappingIterator;
@@ -35,6 +36,7 @@ import org.apache.hudi.io.hadoop.OrcReaderIterator;
 import org.apache.hudi.keygen.BaseKeyGenerator;
 import org.apache.hudi.metadata.HoodieIndexVersion;
 import org.apache.hudi.metadata.stats.HoodieColumnRangeMetadata;
+import org.apache.hudi.metadata.stats.ValueMetadata;
 import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StoragePath;
 
@@ -43,16 +45,26 @@ import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FileSystem;
 import org.apache.hadoop.hive.ql.exec.vector.BytesColumnVector;
 import org.apache.hadoop.hive.ql.exec.vector.VectorizedRowBatch;
+import org.apache.orc.BooleanColumnStatistics;
+import org.apache.orc.ColumnStatistics;
+import org.apache.orc.DateColumnStatistics;
+import org.apache.orc.DecimalColumnStatistics;
+import org.apache.orc.DoubleColumnStatistics;
+import org.apache.orc.IntegerColumnStatistics;
 import org.apache.orc.OrcFile;
 import org.apache.orc.Reader;
 import org.apache.orc.Reader.Options;
 import org.apache.orc.RecordReader;
+import org.apache.orc.StringColumnStatistics;
+import org.apache.orc.TimestampColumnStatistics;
 import org.apache.orc.TypeDescription;
 import org.apache.orc.Writer;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.time.Instant;
+import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -238,9 +250,158 @@ public class OrcUtils extends FileFormatUtils {
   }
 
   @Override
-  public List<HoodieColumnRangeMetadata<Comparable>> readColumnStatsFromMetadata(HoodieStorage storage, StoragePath filePath, List<String> columnList, HoodieIndexVersion indexVersion) {
-    throw new UnsupportedOperationException(
-        "Reading column statistics from metadata is not supported for ORC format yet");
+  public List<HoodieColumnRangeMetadata<Comparable>> readColumnStatsFromMetadata(
+      HoodieStorage storage,
+      StoragePath filePath,
+      List<String> columnList,
+      HoodieIndexVersion indexVersion) {
+    if (columnList == null || columnList.isEmpty()) {
+      return Collections.emptyList();
+    }
+    try (Reader reader = OrcFile.createReader(
+        convertToHadoopPath(filePath),
+        OrcFile.readerOptions(storage.getConf().unwrapAs(Configuration.class)))) {
+      TypeDescription orcSchema = reader.getSchema();
+      ColumnStatistics[] statistics = reader.getStatistics();
+      long totalRows = reader.getNumberOfRows();
+      HoodieSchema hoodieSchema = readSchema(storage, filePath);
+      Map<String, TypeDescription> leafColumns = new HashMap<>();
+      collectOrcLeafColumns(orcSchema, "", leafColumns);
+
+      List<HoodieColumnRangeMetadata<Comparable>> result = new ArrayList<>();
+      for (String columnName : columnList) {
+        TypeDescription colType = leafColumns.get(columnName);
+        if (colType == null) {
+          continue;
+        }
+        int colId = colType.getId();
+        if (colId < 0 || colId >= statistics.length) {
+          continue;
+        }
+        Option<Pair<String, HoodieSchemaField>> fieldOpt = HoodieSchemaUtils.getNestedField(hoodieSchema, columnName);
+        if (!fieldOpt.isPresent()) {
+          continue;
+        }
+        ValueMetadata valueMetadata;
+        try {
+          valueMetadata = ValueMetadata.getValueMetadata(fieldOpt.get().getRight().schema(), indexVersion);
+        } catch (IllegalArgumentException e) {
+          continue;
+        }
+        ColumnStatistics colStats = statistics[colId];
+        long nonNullCount = colStats.getNumberOfValues();
+        long nullCount = Math.max(0L, totalRows - nonNullCount);
+        long bytesOnDisk = colStats.getBytesOnDisk();
+
+        Pair<Comparable, Comparable> minMax = extractOrcMinMax(colType, colStats, indexVersion);
+        if (minMax == null) {
+          if (nonNullCount == 0 && totalRows > 0) {
+            result.add(HoodieColumnRangeMetadata.create(
+                filePath.getName(), columnName, null, null, nullCount, totalRows, bytesOnDisk, bytesOnDisk, valueMetadata));
+          } else {
+            result.add(HoodieColumnRangeMetadata.createWithoutStats(
+                filePath.getName(), columnName, totalRows, bytesOnDisk, bytesOnDisk, valueMetadata));
+          }
+        } else {
+          result.add(HoodieColumnRangeMetadata.create(
+              filePath.getName(),
+              columnName,
+              minMax.getLeft(),
+              minMax.getRight(),
+              nullCount,
+              totalRows,
+              bytesOnDisk,
+              bytesOnDisk,
+              valueMetadata));
+        }
+      }
+      return result;
+    } catch (IOException io) {
+      throw new HoodieIOException("Unable to read column statistics from ORC file: " + filePath, io);
+    }
+  }
+
+  private static void collectOrcLeafColumns(TypeDescription schema, String prefix, Map<String, TypeDescription> out) {
+    if (schema.getCategory() == TypeDescription.Category.STRUCT) {
+      List<String> fieldNames = schema.getFieldNames();
+      List<TypeDescription> children = schema.getChildren();
+      for (int i = 0; i < fieldNames.size(); i++) {
+        String name = prefix.isEmpty() ? fieldNames.get(i) : prefix + "." + fieldNames.get(i);
+        collectOrcLeafColumns(children.get(i), name, out);
+      }
+    } else if (!prefix.isEmpty() && schema.getCategory().isPrimitive()) {
+      out.put(prefix, schema);
+    }
+  }
+
+  private static Pair<Comparable, Comparable> extractOrcMinMax(
+      TypeDescription colType,
+      ColumnStatistics colStats,
+      HoodieIndexVersion indexVersion) {
+    if (colStats.getNumberOfValues() == 0) {
+      return null;
+    }
+    if (colStats instanceof BooleanColumnStatistics) {
+      BooleanColumnStatistics boolStats = (BooleanColumnStatistics) colStats;
+      boolean hasFalse = boolStats.getFalseCount() > 0;
+      boolean hasTrue = boolStats.getTrueCount() > 0;
+      if (!hasFalse && !hasTrue) {
+        return null;
+      }
+      return Pair.of(!hasFalse, hasTrue);
+    } else if (colStats instanceof IntegerColumnStatistics) {
+      IntegerColumnStatistics intStats = (IntegerColumnStatistics) colStats;
+      if (colType.getCategory() == TypeDescription.Category.LONG) {
+        return Pair.of(intStats.getMinimum(), intStats.getMaximum());
+      }
+      return Pair.of((int) intStats.getMinimum(), (int) intStats.getMaximum());
+    } else if (colStats instanceof DoubleColumnStatistics) {
+      DoubleColumnStatistics doubleStats = (DoubleColumnStatistics) colStats;
+      double min = doubleStats.getMinimum();
+      double max = doubleStats.getMaximum();
+      if (Double.isNaN(min) || Double.isNaN(max)) {
+        return null;
+      }
+      if (colType.getCategory() == TypeDescription.Category.FLOAT) {
+        return Pair.of((float) min, (float) max);
+      }
+      return Pair.of(min, max);
+    } else if (colStats instanceof StringColumnStatistics) {
+      StringColumnStatistics strStats = (StringColumnStatistics) colStats;
+      if (strStats.getMinimum() == null || strStats.getMaximum() == null) {
+        return null;
+      }
+      return Pair.of(strStats.getMinimum(), strStats.getMaximum());
+    } else if (colStats instanceof DateColumnStatistics) {
+      DateColumnStatistics dateStats = (DateColumnStatistics) colStats;
+      if (dateStats.getMinimum() == null || dateStats.getMaximum() == null) {
+        return null;
+      }
+      LocalDate minDate = dateStats.getMinimum().toInstant().atZone(java.time.ZoneOffset.UTC).toLocalDate();
+      LocalDate maxDate = dateStats.getMaximum().toInstant().atZone(java.time.ZoneOffset.UTC).toLocalDate();
+      if (indexVersion.lowerThan(HoodieIndexVersion.V2)) {
+        return Pair.of((int) minDate.toEpochDay(), (int) maxDate.toEpochDay());
+      }
+      return Pair.of(minDate, maxDate);
+    } else if (colStats instanceof TimestampColumnStatistics) {
+      TimestampColumnStatistics tsStats = (TimestampColumnStatistics) colStats;
+      if (tsStats.getMinimum() == null || tsStats.getMaximum() == null) {
+        return null;
+      }
+      if (indexVersion.lowerThan(HoodieIndexVersion.V2)) {
+        return Pair.of(tsStats.getMinimum().getTime(), tsStats.getMaximum().getTime());
+      }
+      return Pair.of(
+          Instant.ofEpochMilli(tsStats.getMinimum().getTime()),
+          Instant.ofEpochMilli(tsStats.getMaximum().getTime()));
+    } else if (colStats instanceof DecimalColumnStatistics) {
+      DecimalColumnStatistics decStats = (DecimalColumnStatistics) colStats;
+      if (decStats.getMinimum() == null || decStats.getMaximum() == null) {
+        return null;
+      }
+      return Pair.of(decStats.getMinimum().bigDecimalValue(), decStats.getMaximum().bigDecimalValue());
+    }
+    return null;
   }
 
   @Override

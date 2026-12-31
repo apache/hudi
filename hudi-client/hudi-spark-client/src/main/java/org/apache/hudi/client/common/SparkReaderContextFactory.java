@@ -116,19 +116,19 @@ public class SparkReaderContextFactory implements ReaderContextFactory<InternalR
     // Broadcast: BaseFilereader.
     if (metaClient.getTableConfig().isMultipleBaseFileFormatsEnabled()) {
       SparkColumnarFileReader parquetFileReader = sparkAdapter.createParquetFileReader(false, sqlConf, options, configs);
-      SparkColumnarFileReader orcFileReader = getOrcFileReader(resolver, schemaIfAbsent, sqlConf, options, configs, sparkAdapter);
-      SparkColumnarFileReader lanceFileReader = sparkAdapter.createLanceFileReader(false, sqlConf, options, configs).getOrElse(null);
-      SparkColumnarFileReader vortexFileReader = sparkAdapter.createVortexFileReader(false, sqlConf, options, configs).getOrElse(null);
+      SparkColumnarFileReader orcFileReader = getOrcFileReaderIfSchemaPresent(resolver, schemaIfAbsent, sqlConf, options, configs, sparkAdapter);
+      SparkColumnarFileReader lanceFileReader = sparkAdapter.createLanceFileReader(false, sqlConf, options, configs).getOrElse(() -> null);
+      SparkColumnarFileReader vortexFileReader = sparkAdapter.createVortexFileReader(false, sqlConf, options, configs).getOrElse(() -> null);
       baseFileReaderBroadcast = jsc.broadcast(new MultipleColumnarFileFormatReader(parquetFileReader, orcFileReader, lanceFileReader, vortexFileReader));
     } else if (metaClient.getTableConfig().getBaseFileFormat() == HoodieFileFormat.ORC) {
       SparkColumnarFileReader orcFileReader = getOrcFileReader(resolver, schemaIfAbsent, sqlConf, options, configs, sparkAdapter);
       baseFileReaderBroadcast = jsc.broadcast(orcFileReader);
     } else if (metaClient.getTableConfig().getBaseFileFormat() == HoodieFileFormat.LANCE) {
       baseFileReaderBroadcast = jsc.broadcast(
-          sparkAdapter.createLanceFileReader(false, sqlConf, options, configs).getOrElse(null));
+          sparkAdapter.createLanceFileReader(false, sqlConf, options, configs).getOrElse(() -> null));
     } else if (metaClient.getTableConfig().getBaseFileFormat() == HoodieFileFormat.VORTEX) {
       baseFileReaderBroadcast = jsc.broadcast(
-          sparkAdapter.createVortexFileReader(false, sqlConf, options, configs).getOrElse(null));
+          sparkAdapter.createVortexFileReader(false, sqlConf, options, configs).getOrElse(() -> null));
     } else {
       baseFileReaderBroadcast = jsc.broadcast(
           sparkAdapter.createParquetFileReader(false, sqlConf, options, configs));
@@ -163,6 +163,23 @@ public class SparkReaderContextFactory implements ReaderContextFactory<InternalR
           tableConfigBroadcast.getValue());
     } else {
       throw new HoodieException("Cannot get the broadcast Spark Parquet reader.");
+    }
+  }
+
+  private static SparkColumnarFileReader getOrcFileReaderIfSchemaPresent(TableSchemaResolver resolver,
+                                                                         Option<HoodieSchema> schemaIfAbsent,
+                                                                         SQLConf sqlConf,
+                                                                         scala.collection.immutable.Map<String, String> options,
+                                                                         Configuration configs,
+                                                                         SparkAdapter sparkAdapter) {
+    try {
+      StructType dataSchema = HoodieSchemaConversionUtils.convertHoodieSchemaToStructType(resolveTableSchema(resolver, schemaIfAbsent));
+      return sparkAdapter.createOrcFileReader(false, sqlConf, options, configs, dataSchema);
+    } catch (HoodieSchemaNotFoundException e) {
+      // Table has no commits yet, so no ORC base files exist to read.
+      return null;
+    } catch (Exception e) {
+      throw new HoodieException("Failed to broadcast ORC file reader", e);
     }
   }
 

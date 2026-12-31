@@ -218,6 +218,54 @@ class TestCopyOnWriteInputFormat {
     verify(iterator, never()).next();
   }
 
+  @Test
+  void testMixedOrcFileReadInCopyOnWriteInputFormat() throws Exception {
+    org.apache.hudi.common.schema.HoodieSchema schema = org.apache.hudi.common.schema.HoodieSchemaUtils.getRecordKeySchema();
+    org.apache.orc.TypeDescription orcSchema = org.apache.hudi.common.util.AvroOrcUtils.createOrcSchema(schema);
+    java.io.File orcFile = tempDir.resolve("file1_1-0-1_001.orc").toFile();
+    org.apache.hadoop.conf.Configuration hadoopConf = new org.apache.hadoop.conf.Configuration();
+    org.apache.orc.OrcFile.WriterOptions writerOpts = org.apache.orc.OrcFile.writerOptions(hadoopConf).setSchema(orcSchema);
+    try (org.apache.orc.Writer writer = org.apache.orc.OrcFile.createWriter(
+        new org.apache.hadoop.fs.Path(orcFile.toURI()), writerOpts)) {
+      org.apache.hadoop.hive.ql.exec.vector.VectorizedRowBatch batch = orcSchema.createRowBatch();
+      org.apache.hadoop.hive.ql.exec.vector.BytesColumnVector keys =
+          (org.apache.hadoop.hive.ql.exec.vector.BytesColumnVector) batch.cols[0];
+      keys.setVal(batch.size++, org.apache.hudi.common.util.StringUtils.getUTF8Bytes("flink-orc-1"));
+      keys.setVal(batch.size++, org.apache.hudi.common.util.StringUtils.getUTF8Bytes("flink-orc-2"));
+      writer.addRowBatch(batch);
+    }
+
+    String colName = schema.getFields().get(0).name();
+    CopyOnWriteInputFormat inputFormat = new CopyOnWriteInputFormat(
+        new Path[] {new Path(orcFile.toURI())},
+        new String[] {colName},
+        new DataType[] {org.apache.flink.table.api.DataTypes.STRING()},
+        new int[] {0},
+        FlinkOptions.PARTITION_DEFAULT_NAME.defaultValue(),
+        FlinkOptions.PARTITION_PATH_FIELD.defaultValue(),
+        false,
+        Collections.emptyList(),
+        Long.MAX_VALUE,
+        hadoopConf,
+        true,
+        InternalSchemaManager.DISABLED,
+        schema);
+
+    org.apache.flink.core.fs.FileInputSplit[] splits = inputFormat.createInputSplits(1);
+    assertEquals(1, splits.length);
+    inputFormat.open(splits[0]);
+    try {
+      List<String> actual = new java.util.ArrayList<>();
+      while (!inputFormat.reachedEnd()) {
+        RowData row = inputFormat.nextRecord(null);
+        actual.add(row.getString(0).toString());
+      }
+      assertEquals(java.util.Arrays.asList("flink-orc-1", "flink-orc-2"), actual);
+    } finally {
+      inputFormat.close();
+    }
+  }
+
   private static CopyOnWriteInputFormat inputFormat(Path[] paths, long limit) {
     List<String> fieldNames = TestConfigurations.ROW_TYPE.getFieldNames();
     List<DataType> fieldTypes = TestConfigurations.ROW_DATA_TYPE.getChildren();
