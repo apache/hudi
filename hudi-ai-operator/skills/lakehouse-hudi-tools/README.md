@@ -33,7 +33,7 @@ folder holds the Hudi tools and the shared pieces every tool uses, wherever it l
 ## Table service and recovery tools
 
 Each takes `--path` and `--limit` and prints the output contract below. They call a timeline API
-that no `hudi-rs` release has yet (apache/hudi-rs#1412, apache/hudi-rs#1413). They pin the same
+that no `hudi-rs` release has yet (apache/hudi-rs#1411, apache/hudi-rs#1412, apache/hudi-rs#1700). They pin the same
 release as the other tools, with which they return `CAPABILITY_NOT_AVAILABLE`; the pins are raised
 together once a release has the API. Until then CI runs their unit tests only:
 `tests/skills/lakehouse-hudi-tools/services/`, which compares them with the Spark SQL procedures on

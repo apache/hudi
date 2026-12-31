@@ -594,7 +594,7 @@ class RollbacksShowTest(unittest.TestCase):
                 "instantToRollback": {"commitTime": T4, "action": "deltacommit"},
                 "RollbackRequests": requests}),
             (Instant(T6, "restore", "", T6), {"hoodieRestoreMetadata": {T1: [completed]}})])
-        counts = ("2 log file(s) of the failed commit, with rollback blocks written to 1 log "
+        counts = ("2 log file(s) of what it rolled back, with rollback blocks written to 1 log "
                   "file(s).")
         for tool, instant, expected, warning in (
                 (rollbacks_show, T5, 0, "will also roll back blocks in 2 log file(s)"),
@@ -634,6 +634,35 @@ class RestoresShowTest(unittest.TestCase):
                           (T4, "completed", None, T2, "deltacommit", 300)])
         self.assertIn("restored to", out["gaps"][0]["detail"])
         self.assertIn("only the instants of its last attempt", out["gaps"][0]["detail"])
+
+    def test_a_restore_that_deletes_the_log_files_it_wrote_to(self):
+        appended = rollback([T2], {"p=a": {
+            "successDeleteFiles": [], "failedDeleteFiles": [],
+            "rollbackLogFiles": {"s3://b/t/p=a/.f1_1.log.2": 9},
+            "logFilesFromFailedCommit": {".f1_1.log.1": 5}}})
+        whole = rollback([T1], {"p=a": {"failedDeleteFiles": [], "successDeleteFiles": [
+            "s3://b/t/p=a/.f1_1.log.1", "s3://b/t/p=a/.f1_1.log.2", "s3://b/t/p=a/f1_1.parquet"]}})
+        path = table("/t/restored_slice", version="6", active=[(Instant(T4, "restore", "", T4), {
+            "hoodieRestoreMetadata": {T1: [whole], T2: [appended]}})])
+        _, out = run(restores_show, "--path", path, "--instant", T4)
+        self.assertEqual(out["row_count"], 3)
+        self.assertNotIn("warnings", out)
+
+    def test_a_resumed_restore_whose_plan_is_readable(self):
+        plan = {"savepointToRestoreTimestamp": T1, "instantsToRollback": [
+            {"action": "commit", "commitTime": t} for t in (T4, T3, T2)]}
+        path = table("/t/resumed_v6", version="6", archived=[
+            (Instant(T5, "restore", "requested"), plan),
+            (Instant(T5, "restore", ""), {
+                "restoreInstantInfo": [{"action": "commit", "commitTime": T2}],
+                "hoodieRestoreMetadata": {T2: [rollback([T2], {})]}})])
+        _, out = run(restores_show, "--path", path, "--include-archived")
+        self.assertEqual([(r["restored_to"], r["instant_removed"]) for r in rows(out)],
+                         [(T1, T4), (T1, T3), (T1, T2)])
+        self.assertNotIn("gaps", out)
+        _, out = run(restores_show, "--path", path, "--instant", T5)
+        self.assertIn("2 instant(s) whose files are not listed: %s, %s." % (T3, T4),
+                      out["warnings"][0])
 
     def test_a_restore_that_names_no_instant(self):
         path = table("/t/resumed", active=[(Instant(T4, "restore", "", T4), {
@@ -711,7 +740,8 @@ class EdgeCasesTest(unittest.TestCase):
             code, out = run(tool, *argv)
             self.assertEqual(out["error"]["code"], "CAPABILITY_NOT_AVAILABLE", tool.COMMAND)
             self.assertIn("get_archived_instants", out["error"]["message"])
-            self.assertIn("apache/hudi-rs#1412", out["error"]["remedy"])
+            self.assertIn("apache/hudi-rs#1411, apache/hudi-rs#1412 and apache/hudi-rs#1700",
+                          out["error"]["remedy"])
 
     def test_metadata_not_json(self):
         path = table("/t/garbled", active=[(Instant(T5, "clean", "requested"), Raw("{oops"))])

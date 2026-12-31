@@ -134,20 +134,23 @@ def rollback_files(instant, rolled_back, partition_metadata):
 def log_blocks_warning(what, partition_metadata):
     """A warning with the number of log files whose blocks were rolled back while the files were
     kept, from the partition metadata of one or more rollbacks; None when there are none."""
-    failed, written = set(), set()
+    failed, written, deleted = set(), set(), set()
     for partitions in partition_metadata:
         for partition, stats in (partitions or {}).items():
             stats = stats or {}
-            deleted = {os.path.basename(path) for path in (stats.get("successDeleteFiles") or []) +
-                       (stats.get("failedDeleteFiles") or [])}
-            names = {os.path.basename(path) for path in stats.get("logFilesFromFailedCommit") or {}}
-            failed |= {(partition, name) for name in names - deleted}
-            written |= {(partition, os.path.basename(path))
-                        for path in stats.get("rollbackLogFiles") or {}}
+            for found, paths in (
+                    (failed, stats.get("logFilesFromFailedCommit")),
+                    (written, stats.get("rollbackLogFiles")),
+                    (deleted, stats.get("successDeleteFiles")),
+                    (deleted, stats.get("failedDeleteFiles"))):
+                found.update((partition, os.path.basename(path)) for path in paths or [])
+    # one rollback of a restore can delete the log files that another one wrote to
+    failed -= deleted
+    written -= deleted
     if not failed and not written:
         return None
     return ("%s also rolled back blocks in log files that it did not delete, so they have no row: "
-            "%d log file(s) of the failed commit, with rollback blocks written to %d log file(s)."
+            "%d log file(s) of what it rolled back, with rollback blocks written to %d log file(s)."
             % (what, len(failed), len(written)))
 
 

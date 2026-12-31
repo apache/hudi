@@ -142,7 +142,7 @@ def check_listing_args(args):
 
 # The hudi-rs changes that add what these tools call. No release has them yet: the tools pin the
 # same release as the others, and the pins are raised together once one does.
-TIMELINE_API = "apache/hudi-rs#1412 and apache/hudi-rs#1413"
+TIMELINE_API = "apache/hudi-rs#1411, apache/hudi-rs#1412 and apache/hudi-rs#1700"
 # What these tools call on hudi-rs objects; an older hudi-rs lacks some of them.
 REQUIRED_API = {
     "HudiTable": ("get_timeline", "is_mor"),

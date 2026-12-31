@@ -105,8 +105,9 @@ def list_rows(timeline, args):
                              "has completed. " + LAST_ATTEMPT)
             gaps[missing["capability"]] = missing
         meta = si.metadata(timeline, entry.instant) or {}
-        removed = _removed(meta.get("restoreInstantInfo")) or \
-            _removed(meta.get("instantsToRollback"))
+        # the plan first: it is whole also when the restore was run again
+        removed = _removed((plan or {}).get("instantsToRollback")) or \
+            _removed(meta.get("restoreInstantInfo")) or _removed(meta.get("instantsToRollback"))
         for instant, action in removed or [(None, None)]:
             rows.append([entry.time, entry.state, entry.completion_time, entry.timeline,
                          restored_to, instant, action, meta.get("timeTakenInMillis")])
@@ -130,8 +131,15 @@ def file_rows(timeline, args):
     if not restored:
         return rows, ["The metadata of restore %s names no instant that it removed. %s"
                       % (entry.time, LAST_ATTEMPT)]
+    warnings = []
+    planned = _removed((_plan(timeline, entry) or {}).get("instantsToRollback"))
+    earlier = sorted({instant for instant, _ in planned if instant} - set(restored))
+    if earlier:
+        warnings.append("Restore %s also removed %d instant(s) whose files are not listed: %s. %s"
+                        % (entry.time, len(earlier), ", ".join(earlier[:20]) +
+                           (", ..." if len(earlier) > 20 else ""), LAST_ATTEMPT))
     kept = rollbacks_show.log_blocks_warning("Restore " + entry.time, partitions)
-    return rows, [kept] if kept else None
+    return rows, warnings + ([kept] if kept else [])
 
 
 def execute(args):

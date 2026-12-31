@@ -137,8 +137,9 @@ def plan_rows(timeline, args):
             "Tracked in %s. %s" % (
                 missing["tracked_in"], "The procedure show_clustering reads the active timeline "
                 "only, so it does not list this one." if entry.timeline == si.ARCHIVED else
-                "Meanwhile run CALL show_clustering(table => ..., show_involved_partition => true) "
-                "for the partitions."))
+                "Meanwhile run CALL show_clustering(table => ..., show_involved_partition => true, "
+                "limit => ...) for the partitions, with a limit above the default of 20 for an "
+                "older one."))
     strategy = plan.get("strategy") or {}
     params = strategy.get("strategyParams") or {}
     rows = []
