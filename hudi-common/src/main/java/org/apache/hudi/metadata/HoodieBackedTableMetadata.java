@@ -40,6 +40,8 @@ import org.apache.hudi.common.function.SerializableFunction;
 import org.apache.hudi.common.function.SerializableFunctionUnchecked;
 import org.apache.hudi.common.model.FileSlice;
 import org.apache.hudi.common.model.HoodieAvroRecord;
+import org.apache.hudi.common.model.HoodieBaseFile;
+import org.apache.hudi.common.model.HoodieFileFormat;
 import org.apache.hudi.common.model.HoodieFileGroupId;
 import org.apache.hudi.common.model.HoodieKey;
 import org.apache.hudi.common.model.HoodieRecord;
@@ -70,6 +72,7 @@ import org.apache.hudi.common.util.collection.ImmutablePair;
 import org.apache.hudi.common.util.collection.LazyConcatenatingIterator;
 import org.apache.hudi.common.util.collection.Pair;
 import org.apache.hudi.core.io.storage.HoodieAvroFileReader;
+import org.apache.hudi.core.io.storage.HoodieFileReaderFactory;
 import org.apache.hudi.core.io.storage.HoodieIOFactory;
 import org.apache.hudi.exception.HoodieIOException;
 import org.apache.hudi.exception.TableNotFoundException;
@@ -587,8 +590,7 @@ public class HoodieBackedTableMetadata extends BaseTableMetadata {
               HoodieAvroFileReader baseFileReader = null;
               if (fileSlice.getBaseFile().isPresent()) {
                 HoodieConfig fileGroupReaderConfig = new HoodieConfig(fileGroupReaderProps);
-                baseFileReader = (HoodieAvroFileReader) HoodieIOFactory.getIOFactory(getStorage()).getReaderFactory(HoodieRecord.HoodieRecordType.AVRO)
-                    .getFileReader(fileGroupReaderConfig, fileSlice.getBaseFile().get().getPathInfo(), metadataMetaClient.getTableConfig().getBaseFileFormat(), Option.empty());
+                baseFileReader = openReusableBaseFileReader(fileGroupReaderConfig, fileSlice.getBaseFile().get());
               }
               return Pair.of(baseFileReader, buildReusableRecordBufferLoader(fileSlice, latestMetadataInstantTime, instantRange));
             } catch (IOException ex) {
@@ -639,6 +641,24 @@ public class HoodieBackedTableMetadata extends BaseTableMetadata {
           .build()
           .getClosableIterator();
     }
+  }
+
+  /**
+   * Opens the base file reader that a reusing read keeps per file group.
+   *
+   * <p>{@link HoodieBaseFile#getPathInfo()} is transient, so it is null on a file slice that reached this
+   * instance through Java serialization, for example a {@code partitionFileSliceMap} filled on the driver
+   * and shipped to an executor with the metadata-backed file system view (the embedded timeline server
+   * off). The path info only spares the reader a file-status call for the length, so open the reader by
+   * path in that case instead of failing with a {@link NullPointerException}.
+   */
+  private HoodieAvroFileReader openReusableBaseFileReader(HoodieConfig fileGroupReaderConfig, HoodieBaseFile baseFile) throws IOException {
+    HoodieFileReaderFactory readerFactory = HoodieIOFactory.getIOFactory(getStorage()).getReaderFactory(HoodieRecord.HoodieRecordType.AVRO);
+    HoodieFileFormat baseFileFormat = metadataMetaClient.getTableConfig().getBaseFileFormat();
+    StoragePathInfo pathInfo = baseFile.getPathInfo();
+    return (HoodieAvroFileReader) (pathInfo != null
+        ? readerFactory.getFileReader(fileGroupReaderConfig, pathInfo, baseFileFormat, Option.empty())
+        : readerFactory.getFileReader(fileGroupReaderConfig, baseFile.getStoragePath(), baseFileFormat, Option.empty()));
   }
 
   private ReusableFileGroupRecordBufferLoader<IndexedRecord> buildReusableRecordBufferLoader(FileSlice fileSlice, String latestMetadataInstantTime,

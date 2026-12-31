@@ -68,11 +68,16 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.ObjectInputStream;
+import java.io.ObjectOutputStream;
 import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -194,6 +199,53 @@ public class TestHoodieBackedTableMetadata extends TestHoodieMetadataBase {
         .getTableConfig().getTableVersion();
     assertEquals(tableVersion, finalTableVersion.versionCode());
     tableMetadata.close();
+  }
+
+  /**
+   * A reusing reader whose cached file slices reached it through Java serialization, as when Spark ships it to
+   * an executor, must still open the metadata table base files. Their transient path info is null on the copy.
+   */
+  @ParameterizedTest
+  @MethodSource("testTableOperationsArgs")
+  public void testReaderReadsAfterJavaSerializationWithCachedFileSlices(boolean reuse, int tableVersion) throws Exception {
+    initPath();
+    HoodieWriteConfig config = getWriteConfigBuilder(HoodieFailedWritesCleaningPolicy.EAGER, true, true, false, true, false)
+        .build();
+    config.setValue(HoodieWriteConfig.WRITE_TABLE_VERSION, String.valueOf(tableVersion));
+    init(COPY_ON_WRITE, config);
+    testTable.doWriteOperation("000001", INSERT, emptyList(), asList("p1"), 1);
+    testTable.doWriteOperation("000002", INSERT, emptyList(), asList("p2"), 2);
+    testTable.doWriteOperation("000003", INSERT, emptyList(), asList("p3"), 3);
+
+    try (HoodieBackedTableMetadata tableMetadata = new HoodieBackedTableMetadata(
+        context, storage, writeConfig.getMetadataConfig(), writeConfig.getBasePath(), reuse)) {
+      Map<String, Set<String>> filesOnDriver = listFileNamesByPartition(tableMetadata);
+      assertEquals(Arrays.asList(1, 2, 3), filesOnDriver.values().stream().map(Set::size).collect(Collectors.toList()));
+
+      try (HoodieBackedTableMetadata copy = javaSerializeAndDeserialize(tableMetadata)) {
+        assertEquals(filesOnDriver, listFileNamesByPartition(copy));
+      }
+    }
+  }
+
+  private Map<String, Set<String>> listFileNamesByPartition(HoodieBackedTableMetadata tableMetadata) throws IOException {
+    Map<String, Set<String>> fileNamesByPartition = new LinkedHashMap<>();
+    for (String partition : asList("p1", "p2", "p3")) {
+      fileNamesByPartition.put(partition, tableMetadata.getAllFilesInPartition(new StoragePath(basePath, partition)).stream()
+          .map(pathInfo -> pathInfo.getPath().getName())
+          .collect(Collectors.toSet()));
+    }
+    return fileNamesByPartition;
+  }
+
+  private static HoodieBackedTableMetadata javaSerializeAndDeserialize(HoodieBackedTableMetadata tableMetadata) throws Exception {
+    ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+    try (ObjectOutputStream out = new ObjectOutputStream(bytes)) {
+      out.writeObject(tableMetadata);
+    }
+    try (ObjectInputStream in = new ObjectInputStream(new ByteArrayInputStream(bytes.toByteArray()))) {
+      return (HoodieBackedTableMetadata) in.readObject();
+    }
   }
 
   private void doWriteInsertAndUpsert(HoodieTestTable testTable) throws Exception {
