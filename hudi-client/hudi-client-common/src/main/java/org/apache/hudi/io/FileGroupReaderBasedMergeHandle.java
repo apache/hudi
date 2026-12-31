@@ -357,6 +357,10 @@ public class FileGroupReaderBasedMergeHandle<T, I, K, O> extends HoodieWriteMerg
         .withInternalSchemaOpt(internalSchemaOption).withProps(props)
         .withShouldUseRecordPosition(usePosition).withSortOutput(hoodieTable.requireSortedRecords())
         .withFileGroupUpdateCallback(createCallback());
+    if (compactionOperation.isPresent() && compactionOperation.get().isDeletionVectorResolved()) {
+      fileGroupBuilder.withDeletionVector(compactionOperation.get().getDeletionVector())
+          .withDeletionVectorSupport(hoodieTable.getMetaClient().getTableFormat().getDeletionVectorSupport().orElse(null));
+    }
     Option<FormatMetaColumnHandler<T>> formatMetaColumnHandler = createFormatMetaColumnHandler();
     formatMetaColumnHandler.ifPresent(this::setFormatMetaColumnsOnWrite);
     fileGroupBuilder.withFormatMetaColumnHandler(formatMetaColumnHandler);

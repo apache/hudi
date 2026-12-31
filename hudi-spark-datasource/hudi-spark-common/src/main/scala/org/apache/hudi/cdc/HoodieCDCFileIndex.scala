@@ -27,7 +27,7 @@ import org.apache.hudi.common.table.log.InstantRange
 import org.apache.hudi.common.table.log.InstantRange.RangeType
 import org.apache.hudi.common.table.read.IncrementalQueryAnalyzer
 import org.apache.hudi.common.table.timeline.HoodieTimeline
-import org.apache.hudi.exception.HoodieException
+import org.apache.hudi.exception.{HoodieException, HoodieNotSupportedException}
 
 import org.apache.hadoop.fs.{FileStatus, Path}
 import org.apache.spark.sql.SparkSession
@@ -50,8 +50,15 @@ class HoodieCDCFileIndex(override val spark: SparkSession,
   ) with FileIndex  {
   private val emptyPartitionPath: String = "empty_partition_path";
 
+  // A CDC query of a table with deletion vectors is refused, so its listing resolves none
+  override protected def shouldResolveDeletionVectors(): Boolean = false
+
   if (!isCDCEnabled(metaClient)) {
     throw new IllegalArgumentException(s"It isn't a CDC hudi table on ${metaClient.getBasePath}")
+  }
+  if (metaClient.getTableFormat.getDeletionVectorSupport.isPresent) {
+    throw new HoodieNotSupportedException(
+      s"CDC queries are not supported on table ${metaClient.getBasePath}, whose table format stores deletes as deletion vectors")
   }
 
   private val cdcExtractor: HoodieCDCExtractor = new HoodieCDCExtractor(metaClient,

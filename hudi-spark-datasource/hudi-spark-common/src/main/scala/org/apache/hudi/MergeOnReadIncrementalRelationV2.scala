@@ -18,6 +18,7 @@
 package org.apache.hudi
 
 import org.apache.hudi.HoodieConversionUtils.toScalaOption
+import org.apache.hudi.common.DeletionVectorSupport
 import org.apache.hudi.common.model.{FileSlice, HoodieRecord, HoodieTableType}
 import org.apache.hudi.common.table.HoodieTableMetaClient
 import org.apache.hudi.common.table.log.InstantRange
@@ -27,7 +28,7 @@ import org.apache.hudi.common.table.timeline.{HoodieInstant, HoodieTimeline}
 import org.apache.hudi.common.table.timeline.TimelineUtils.{concatTimeline, getCommitMetadata}
 import org.apache.hudi.common.table.view.HoodieTableFileSystemView
 import org.apache.hudi.common.util.{Option => HOption, StringUtils}
-import org.apache.hudi.exception.HoodieException
+import org.apache.hudi.exception.{HoodieException, HoodieNotSupportedException}
 import org.apache.hudi.hadoop.utils.HoodieInputFormatUtils.listAffectedFilesForCommits
 import org.apache.hudi.metadata.HoodieTableMetadataUtil.getWritePartitionPaths
 import org.apache.hudi.storage.StoragePathInfo
@@ -95,6 +96,7 @@ case class MergeOnReadIncrementalRelationV2(override val sqlContext: SQLContext,
   }
 
   override protected def collectFileSplits(partitionFilters: Seq[Expression], dataFilters: Seq[Expression]): List[HoodieMergeOnReadFileSplit] = {
+    HoodieBaseRelation.refuseDeletionVectors(metaClient, "The incremental read without the file group reader")
     if (includedCommits.isEmpty) {
       List()
     } else {
@@ -121,6 +123,9 @@ case class MergeOnReadIncrementalRelationV2(override val sqlContext: SQLContext,
     val slices = if (includedCommits.isEmpty) {
       List()
     } else {
+      // A full table scan lists the latest file slices of the table as of the query timestamp, read before the listing
+      // reloads the timeline
+      val listedAt = queryTimestamp
       val fileSlices = if (fullTableScan) {
         listLatestFileSlices(partitionFilters, dataFilters)
       } else {
@@ -136,7 +141,7 @@ case class MergeOnReadIncrementalRelationV2(override val sqlContext: SQLContext,
             fsView.getLatestMergedFileSlicesBeforeOrOn(relativePartitionPath, latestCommit).iterator().asScala
           }
       }
-      filterFileSlices(fileSlices, globPattern)
+      attachDeletionVectors(filterFileSlices(fileSlices, globPattern), listedAt)
     }
 
     slices.groupBy(fs => {
@@ -146,6 +151,43 @@ case class MergeOnReadIncrementalRelationV2(override val sqlContext: SQLContext,
         getPartitionColumnValuesAsInternalRow(fs.getLogFiles.findAny.get.getPathInfo)
       }
     })
+  }
+
+  /**
+   * Attaches to the file slices the deletion vectors of their base files, when the table format stores deletes as
+   * deletion vectors: as of the end of the range, the commit of the range that completed last, or, for a full table
+   * scan listed as of `listedAt`, as of the instant `DeletionVectorSupport.getResolveInstant` returns for it.
+   */
+  private def attachDeletionVectors(fileSlices: Seq[FileSlice], listedAt: Option[String]): Seq[FileSlice] = {
+    val deletionVectorSupport = metaClient.getTableFormat.getDeletionVectorSupport
+    if (!deletionVectorSupport.isPresent) {
+      fileSlices
+    } else {
+      if (!fullTableScan && skipsCompaction && metaClient.getTableType == HoodieTableType.MERGE_ON_READ) {
+        // The base files a skipped compaction replaced are listed, while the table format state at the range end no
+        // longer holds them and reports every row of them deleted
+        throw new HoodieNotSupportedException(s"An incremental read of table ${metaClient.getBasePath} that skips "
+          + s"compactions (${DataSourceReadOptions.INCREMENTAL_READ_SKIP_COMPACT.key}) cannot apply the deletion vectors of its table format")
+      }
+      lazy val resolveInstant = if (fullTableScan) {
+        val asOf = listedAt.getOrElse(throw new HoodieException(s"Table ${metaClient.getBasePath} has no query timestamp to "
+          + "resolve the deletion vectors of a full table scan at"))
+        toScalaOption(DeletionVectorSupport.getResolveInstant(metaClient.getCommitsTimeline.filterCompletedInstants, asOf))
+          .getOrElse(throw new HoodieException(s"No completed instant at or before $asOf to resolve the deletion vectors of "
+            + s"table ${metaClient.getBasePath}"))
+      } else {
+        includedCommits.filter(_.isCompleted).maxBy(_.getCompletionTime)
+      }
+      fileSlices.groupBy(_.getPartitionPath).toSeq.flatMap { case (partitionPath, partitionSlices) =>
+        val baseFiles = partitionSlices.flatMap(fileSlice => toScalaOption(fileSlice.getBaseFile))
+        if (baseFiles.isEmpty) {
+          partitionSlices
+        } else {
+          deletionVectorSupport.get.resolve(partitionPath, baseFiles.asJava, resolveInstant)
+            .attachTo(partitionSlices.asJava).asScala
+        }
+      }
+    }
   }
 
   override def getRequiredFilters: Seq[Filter] = {
@@ -223,6 +265,9 @@ trait HoodieIncrementalRelationV2Trait extends HoodieBaseRelation {
 
   protected val rangeType: RangeType
 
+  protected lazy val skipsCompaction: Boolean = optParams.getOrElse(DataSourceReadOptions.INCREMENTAL_READ_SKIP_COMPACT.key(),
+    String.valueOf(DataSourceReadOptions.INCREMENTAL_READ_SKIP_COMPACT.defaultValue)).toBoolean
+
   protected lazy val queryContext: IncrementalQueryAnalyzer.QueryContext =
     IncrementalQueryAnalyzer.builder()
       .metaClient(metaClient)
@@ -232,8 +277,7 @@ trait HoodieIncrementalRelationV2Trait extends HoodieBaseRelation {
       // see details in HUDI-9672.
       // .skipClustering(optParams.getOrElse(DataSourceReadOptions.INCREMENTAL_READ_SKIP_CLUSTER.key(),
       //  String.valueOf(DataSourceReadOptions.INCREMENTAL_READ_SKIP_CLUSTER.defaultValue)).toBoolean)
-      .skipCompaction(optParams.getOrElse(DataSourceReadOptions.INCREMENTAL_READ_SKIP_COMPACT.key(),
-        String.valueOf(DataSourceReadOptions.INCREMENTAL_READ_SKIP_COMPACT.defaultValue)).toBoolean)
+      .skipCompaction(skipsCompaction)
       .rangeType(rangeType)
       .build()
       .analyze()

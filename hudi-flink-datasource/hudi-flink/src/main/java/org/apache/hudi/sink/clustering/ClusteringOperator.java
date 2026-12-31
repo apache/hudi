@@ -32,6 +32,7 @@ import org.apache.hudi.common.model.HoodieLogFile;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.schema.HoodieSchemaUtils;
+import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.read.HoodieRecordReader;
 import org.apache.hudi.common.util.CollectionUtils;
 import org.apache.hudi.common.util.Option;
@@ -44,6 +45,7 @@ import org.apache.hudi.configuration.OptionsResolver;
 import org.apache.hudi.core.io.storage.HoodieFileReaderFactory;
 import org.apache.hudi.core.io.storage.HoodieIOFactory;
 import org.apache.hudi.exception.HoodieClusteringException;
+import org.apache.hudi.exception.HoodieNotSupportedException;
 import org.apache.hudi.io.MergeUtils;
 import org.apache.hudi.metrics.FlinkClusteringMetrics;
 import org.apache.hudi.sink.bulk.BulkInsertWriterHelper;
@@ -230,6 +232,11 @@ public class ClusteringOperator extends TableStreamOperator<ClusteringCommitEven
   // -------------------------------------------------------------------------
 
   private void doClustering(String instantTime, List<ClusteringOperation> clusteringOperations) throws Exception {
+    if (table.getMetaClient().getTableConfig().isDeletionVectorsEnabled()) {
+      // The base files are read without the deletion vectors of the table format
+      throw new HoodieNotSupportedException("Flink clustering does not apply deletion vectors, which table " + table.getMetaClient().getBasePath()
+          + " keeps its deletes in (" + HoodieTableConfig.DELETION_VECTORS_ENABLE.key() + "=true)");
+    }
     // Resolve the sort columns before any file is opened: a name the row type lacks, or a type the
     // generated comparator cannot order (MAP, VARIANT, ROW, ARRAY, ...), fails here by column name
     // rather than per record inside the sorter. Here and not in open() on purpose: the failure then

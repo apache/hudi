@@ -56,6 +56,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doReturn;
@@ -92,6 +93,25 @@ public class TestFlinkWriteClient extends HoodieFlinkClientTestHarness {
     HoodieException exception = assertThrows(HoodieException.class,
         () -> writeClient.preTxn(WriteOperationType.UPSERT, metaClient));
     assertTrue(exception.getMessage().contains(HoodieTableConfig.META_FIELDS_MODE.key()));
+  }
+
+  /**
+   * A write that would put updates in log files is refused on a table that keeps its deletes in deletion vectors.
+   */
+  @Test
+  void testRefusesUpdatesWithoutDeletionVectors() {
+    metaClient.getTableConfig().setValue(HoodieTableConfig.DELETION_VECTORS_ENABLE, "true");
+    writeClient = spy(new HoodieFlinkWriteClient(context, HoodieWriteConfig.newBuilder()
+        .withPath(metaClient.getBasePath())
+        .withEngineType(EngineType.FLINK)
+        .withEmbeddedTimelineServerEnabled(false)
+        .build()));
+    doReturn(metaClient).when(writeClient).createMetaClient(anyBoolean());
+
+    HoodieNotSupportedException exception = assertThrows(HoodieNotSupportedException.class,
+        () -> writeClient.initTable(WriteOperationType.UPSERT, Option.empty()));
+    assertTrue(exception.getMessage().contains(HoodieWriteConfig.WRITE_UPDATES_AS_DELETES_AND_INSERTS.key()));
+    writeClient.initTable(WriteOperationType.BULK_INSERT, Option.empty());
   }
 
   @Test

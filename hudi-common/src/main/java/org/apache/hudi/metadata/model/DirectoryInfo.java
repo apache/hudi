@@ -88,8 +88,10 @@ public class DirectoryInfo implements Serializable {
     for (StoragePathInfo pathInfo : pathInfos) {
       // Do not attempt to search for more subdirectories inside directories that are partitions
       if (!isHoodiePartition && pathInfo.isDirectory()) {
-        // Ignore .hoodie directory as there cannot be any partitions inside it
-        if (!pathInfo.getPath().getName().equals(HoodieTableMetaClient.METAFOLDER_NAME)) {
+        // Ignore the .hoodie and deletion vector directories as there cannot be any partitions inside them
+        String directoryName = pathInfo.getPath().getName();
+        if (!directoryName.equals(HoodieTableMetaClient.METAFOLDER_NAME)
+            && !directoryName.equals(HoodieTableMetaClient.DELETION_VECTORS_FOLDER_NAME)) {
           this.subDirectories.add(pathInfo.getPath());
         }
       } else if (isHoodiePartition && FSUtils.isDataFile(pathInfo.getPath())) {

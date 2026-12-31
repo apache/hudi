@@ -27,8 +27,12 @@ import org.apache.hudi.common.model.ClusteringGroupInfo;
 import org.apache.hudi.common.model.ClusteringOperation;
 import org.apache.hudi.common.model.HoodieRecordPayload;
 import org.apache.hudi.common.schema.HoodieSchema;
+import org.apache.hudi.common.table.HoodieTableConfig;
+import org.apache.hudi.common.table.HoodieTableMetaClient;
+import org.apache.hudi.common.util.ReflectionUtils;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.exception.HoodieClusteringException;
+import org.apache.hudi.exception.HoodieNotSupportedException;
 import org.apache.hudi.io.ExternalFileClusteringWriteHandle;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.table.HoodieTable;
@@ -49,6 +53,20 @@ public abstract class SparkExternalFileClusteringExecutionStrategy<T extends Hoo
   public SparkExternalFileClusteringExecutionStrategy(
       HoodieTable table, HoodieEngineContext engineContext, HoodieWriteConfig writeConfig) {
     super(table, engineContext, writeConfig);
+    checkNoDeletionVectors();
+  }
+
+  /**
+   * Refuses to schedule clustering with an execution strategy of this kind on a table whose deletes may live only in
+   * deletion vectors, before the plan is saved, as the strategy rewrites base files without reading their records.
+   */
+  public static void checkSchedulable(HoodieWriteConfig config, HoodieTableMetaClient metaClient) {
+    String strategyClass = config.getClusteringExecutionStrategyClass();
+    if (metaClient.getTableConfig().isDeletionVectorsEnabled()
+        && SparkExternalFileClusteringExecutionStrategy.class.isAssignableFrom(ReflectionUtils.getClass(strategyClass))) {
+      throw new HoodieNotSupportedException(strategyClass + " rewrites base files without applying deletion vectors, which table "
+          + metaClient.getBasePath() + " keeps its deletes in (" + HoodieTableConfig.DELETION_VECTORS_ENABLE.key() + "=true)");
+    }
   }
 
   @Override

@@ -40,7 +40,8 @@ import static org.apache.hudi.common.schema.HoodieSchemaUtils.appendFieldsToSche
 import static org.apache.hudi.common.table.read.buffer.PositionBasedFileGroupRecordBuffer.ROW_INDEX_TEMPORARY_COLUMN_NAME;
 
 /**
- * This class is responsible for handling the schema for the file group reader that supports row index based positional merge.
+ * This class is responsible for handling the schema for the file group reader that supports row index based positional merge
+ * and skipping the rows a deletion vector deletes.
  */
 public class ParquetRowIndexBasedSchemaHandler<T> extends FileGroupReaderSchemaHandler<T> {
   /**
@@ -71,7 +72,7 @@ public class ParquetRowIndexBasedSchemaHandler<T> extends FileGroupReaderSchemaH
   @Override
   protected HoodieSchema prepareRequiredSchema(DeleteContext deleteContext) {
     HoodieSchema preMergeSchema = super.prepareRequiredSchema(deleteContext);
-    return readerContext.getShouldMergeUseRecordPosition()
+    return readsRowIndex()
         ? addPositionalMergeCol(preMergeSchema)
         : preMergeSchema;
   }
@@ -83,12 +84,16 @@ public class ParquetRowIndexBasedSchemaHandler<T> extends FileGroupReaderSchemaH
 
   @Override
   protected InternalSchema doPruneInternalSchema(HoodieSchema requiredSchema, InternalSchema internalSchema) {
-    if (!readerContext.getShouldMergeUseRecordPosition()) {
+    if (!readsRowIndex()) {
       return super.doPruneInternalSchema(requiredSchema, internalSchema);
     }
 
     InternalSchema withRowIndex = addPositionalMergeCol(internalSchema);
     return super.doPruneInternalSchema(requiredSchema, withRowIndex);
+  }
+
+  private boolean readsRowIndex() {
+    return readerContext.getShouldMergeUseRecordPosition() || readerContext.isFiltersDeletedRowsByRowIndex();
   }
 
   private static InternalSchema addPositionalMergeCol(InternalSchema internalSchema) {

@@ -126,7 +126,8 @@ public class SecondaryIndexMapper extends MetadataIndexMapper {
 
   private void addUncoveredWriteStats(WriteStatus writeStatus, Map<Pair<String, HoodieFileGroupId>, List<HoodieWriteStat>> uncoveredWriteStats) {
     HoodieWriteStat writeStat = writeStatus.getStat();
-    if (writeStat == null || writeStat.getPath() == null) {
+    // a write stat without a path has a deletion vector if it has deletes, and changed nothing otherwise
+    if (writeStat == null || (writeStat.getPath() == null && writeStat.getNumDeletes() == 0)) {
       return;
     }
     for (String indexPartitionName : secondaryIndexPartitions) {

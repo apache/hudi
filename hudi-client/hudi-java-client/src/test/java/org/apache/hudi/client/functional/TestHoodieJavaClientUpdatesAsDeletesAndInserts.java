@@ -22,7 +22,12 @@ import org.apache.hudi.client.HoodieJavaWriteClient;
 import org.apache.hudi.client.WriteClientTestUtils;
 import org.apache.hudi.client.WriteStatus;
 import org.apache.hudi.client.common.HoodieJavaEngineContext;
+import org.apache.hudi.common.DeletionVectorRef;
+import org.apache.hudi.common.DeletionVectorSupport;
+import org.apache.hudi.common.config.HoodieMetadataConfig;
 import org.apache.hudi.common.config.RecordMergeMode;
+import org.apache.hudi.common.data.HoodieData;
+import org.apache.hudi.common.data.HoodieListData;
 import org.apache.hudi.common.fs.FSUtils;
 import org.apache.hudi.common.model.DeleteRecord;
 import org.apache.hudi.common.model.FileSlice;
@@ -38,17 +43,21 @@ import org.apache.hudi.common.model.WriteConcurrencyMode;
 import org.apache.hudi.common.model.WriteOperationType;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.table.HoodieTableConfig;
+import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.HoodieTableVersion;
 import org.apache.hudi.common.table.log.HoodieLogFormat;
 import org.apache.hudi.common.table.log.block.HoodieDataBlock;
 import org.apache.hudi.common.table.log.block.HoodieDeleteBlock;
 import org.apache.hudi.common.table.log.block.HoodieLogBlock;
+import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.view.SyncableFileSystemView;
 import org.apache.hudi.common.testutils.HoodieTestDataGenerator;
 import org.apache.hudi.common.testutils.HoodieTestTable;
 import org.apache.hudi.common.testutils.HoodieTestUtils;
+import org.apache.hudi.common.util.ConfigUtils;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.collection.ClosableIterator;
+import org.apache.hudi.common.util.collection.Pair;
 import org.apache.hudi.config.HoodieCleanConfig;
 import org.apache.hudi.config.HoodieCompactionConfig;
 import org.apache.hudi.config.HoodieIndexConfig;
@@ -60,9 +69,12 @@ import org.apache.hudi.core.transaction.lock.InProcessLockProvider;
 import org.apache.hudi.index.HoodieInMemoryHashIndex;
 import org.apache.hudi.index.HoodieIndex;
 import org.apache.hudi.keygen.constant.KeyGeneratorOptions;
+import org.apache.hudi.metadata.HoodieTableMetadata;
 import org.apache.hudi.storage.StoragePath;
+import org.apache.hudi.table.HoodieJavaTable;
 import org.apache.hudi.table.action.HoodieWriteMetadata;
 import org.apache.hudi.table.action.commit.BaseWriteHelper;
+import org.apache.hudi.tableformat.DeletionVectorTestTableFormat;
 import org.apache.hudi.testutils.GenericRecordValidationTestUtils;
 import org.apache.hudi.testutils.HoodieJavaClientTestHarness;
 
@@ -96,6 +108,7 @@ import static org.apache.hudi.common.testutils.HoodieTestUtils.TIMELINE_FACTORY;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -229,6 +242,91 @@ public class TestHoodieJavaClientUpdatesAsDeletesAndInserts extends HoodieJavaCl
       prevCommitTime = updateTime;
     }
     assertTableVersion(tableVersion);
+  }
+
+  /**
+   * On a table that keeps its deletes in deletion vectors, updates and deletes write no log files, and the state of
+   * the table format leaves exactly the current copy of every key live, which is also where the record index has it.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  void testUpdatesAndDeletesWriteDeletionVectors(boolean recordIndex) throws Exception {
+    DeletionVectorTestTableFormat.clear();
+    Properties properties = new Properties();
+    properties.setProperty(HoodieTableConfig.TABLE_FORMAT.key(), DeletionVectorTestTableFormat.NAME);
+    metaClient = HoodieTestUtils.init(storageConf, basePath, getTableType(), properties);
+    Properties enabled = new Properties();
+    enabled.setProperty(HoodieTableConfig.DELETION_VECTORS_ENABLE.key(), "true");
+    HoodieTableConfig.update(metaClient.getStorage(), metaClient.getMetaPath(), enabled);
+    metaClient = HoodieTestUtils.createMetaClient(storageConf, basePath);
+    assertTrue(metaClient.getTableConfig().isDeletionVectorsEnabled());
+    HoodieWriteConfig config = configBuilder(true, 100)
+        .withMetadataConfig(HoodieMetadataConfig.newBuilder().enable(recordIndex).withEnableGlobalRecordLevelIndex(recordIndex).build()).build();
+    HoodieJavaWriteClient client = getHoodieWriteClient(config);
+
+    String insertTime = WriteClientTestUtils.createNewInstantTime();
+    List<HoodieRecord> inserts = dataGen.generateInserts(insertTime, 100);
+    assertDeletesAndInserts(0, 100, writeAndCommit(client, insertTime, () -> client.insert(inserts, insertTime)));
+    // The second round also merges the deletion vectors of the first
+    String previousTime = insertTime;
+    for (int round = 0; round < 2; round++) {
+      String updateTime = WriteClientTestUtils.createNewInstantTime();
+      List<HoodieRecord> updates = dataGen.generateUniqueUpdates(updateTime, 60);
+      assertDeletesAndInserts(60, 60, writeAndCommit(client, updateTime, () -> client.upsert(updates, updateTime)));
+      assertEquals(previousTime, DeletionVectorTestTableFormat.committedStateIds().get(updateTime));
+      previousTime = updateTime;
+    }
+    String deleteTime = WriteClientTestUtils.createNewInstantTime();
+    List<HoodieKey> deletedKeys = inserts.stream().limit(10).map(HoodieRecord::getKey).collect(Collectors.toList());
+    assertDeletesAndInserts(10, 0, writeAndCommit(client, deleteTime, () -> client.delete(deletedKeys, deleteTime)));
+
+    List<String> expected = inserts.stream().skip(10).map(HoodieRecord::getRecordKey).sorted().collect(Collectors.toList());
+    Map<String, String> fileIdsByKey = liveKeysOfBaseFiles(config);
+    assertEquals(expected, fileIdsByKey.keySet().stream().sorted().collect(Collectors.toList()));
+    if (recordIndex) {
+      HoodieData<String> keys = HoodieListData.eager(inserts.stream().map(HoodieRecord::getRecordKey).collect(Collectors.toList()));
+      try (HoodieTableMetadata metadata = metaClient.getTableFormat().getMetadataFactory()
+          .create(context, metaClient.getStorage(), config.getMetadataConfig(), basePath)) {
+        assertEquals(fileIdsByKey, metadata.readRecordIndexLocationsWithKeys(keys).collectAsList().stream()
+            .collect(Collectors.toMap(Pair::getKey, location -> location.getValue().getFileId())));
+      }
+    }
+    DeletionVectorTestTableFormat.clear();
+  }
+
+  /**
+   * Returns the file id by the key of the rows that the deletion vectors of the latest state do not delete. Fails if a
+   * key has two such rows.
+   */
+  private Map<String, String> liveKeysOfBaseFiles(HoodieWriteConfig config) throws IOException {
+    // With the metadata partitions the writes added to the table config
+    metaClient = HoodieTableMetaClient.reload(metaClient);
+    HoodieInstant latest = metaClient.getCommitsTimeline().filterCompletedInstants().lastInstant().get();
+    DeletionVectorSupport support = new DeletionVectorTestTableFormat().getDeletionVectorSupport().get();
+    Map<String, String> fileIdsByKey = new HashMap<>();
+    // Lists the files the way the writer does, since the table format has them by path
+    try (SyncableFileSystemView fsView = HoodieJavaTable.create(config, context, metaClient).getHoodieView()) {
+      for (String partition : dataGen.getPartitionPaths()) {
+        for (FileSlice slice : fsView.getLatestFileSlices(partition).collect(Collectors.toList())) {
+          assertFalse(slice.hasLogFiles(), "a write must not write log files: " + slice);
+          String path = slice.getBaseFile().get().getPath();
+          Option<DeletionVectorRef> ref = support.resolve(partition, Collections.singletonList(slice.getBaseFile().get()), latest).getRef(path);
+          Set<Long> deleted = ref.map(DeletionVectorTestTableFormat::positions).orElse(Collections.emptySet());
+          try (HoodieFileReader reader = HoodieIOFactory.getIOFactory(metaClient.getStorage())
+              .getReaderFactory(HoodieRecord.HoodieRecordType.AVRO)
+              .getFileReader(ConfigUtils.DEFAULT_HUDI_CONFIG_FOR_READER, new StoragePath(path));
+               ClosableIterator<String> recordKeys = reader.getRecordKeyIterator()) {
+            for (long position = 0; recordKeys.hasNext(); position++) {
+              String key = recordKeys.next();
+              if (!deleted.contains(position)) {
+                assertNull(fileIdsByKey.put(key, slice.getFileId()), key);
+              }
+            }
+          }
+        }
+      }
+    }
+    return fileIdsByKey;
   }
 
   /**

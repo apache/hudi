@@ -56,6 +56,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
@@ -326,6 +327,32 @@ class TestColumnStatsIndexer {
 
     assertEquals(1, result.size());
     assertTrue(result.get(0).indexRecords().collectAsList().isEmpty());
+  }
+
+  @Test
+  void testBuildUpdateSkipsWriteStatWithoutPath() {
+    ColumnStatsIndexer indexer = new ColumnStatsIndexer(new HoodieLocalEngineContext(getDefaultStorageConf()), writeConfig, metaClient);
+    HoodieCommitMetadata commitMetadata = new HoodieCommitMetadata();
+    commitMetadata.setOperationType(WriteOperationType.UPSERT);
+    HoodieWriteStat noFileAdded = new HoodieWriteStat();
+    noFileAdded.setPartitionPath("p1");
+    noFileAdded.setFileId("f1");
+    commitMetadata.addWriteStat("p1", noFileAdded);
+
+    try (MockedStatic<HoodieTableMetadataUtil> mockedUtil = mockStatic(HoodieTableMetadataUtil.class, CALLS_REAL_METHODS)) {
+      mockedUtil.when(() -> HoodieTableMetadataUtil.getColumnsToIndex(
+              any(HoodieCommitMetadata.class), any(HoodieTableMetaClient.class), any(HoodieMetadataConfig.class), any()))
+          .thenReturn(Collections.singletonMap("c1", mock(HoodieSchema.class)));
+
+      List<IndexPartitionAndRecords> result = indexer.buildUpdate(IndexUpdateContext.of(
+          "014",
+          mock(HoodieBackedTableMetadata.class),
+          Lazy.lazily(() -> mock(HoodieTableFileSystemView.class)),
+          commitMetadata));
+
+      assertEquals(1, result.size());
+      assertTrue(result.get(0).indexRecords().collectAsList().isEmpty());
+    }
   }
 
   @Test

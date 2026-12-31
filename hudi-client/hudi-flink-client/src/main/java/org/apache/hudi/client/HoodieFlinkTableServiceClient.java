@@ -42,6 +42,7 @@ import org.apache.hudi.storage.StorageConfiguration;
 import org.apache.hudi.table.HoodieFlinkTable;
 import org.apache.hudi.table.HoodieTable;
 import org.apache.hudi.table.action.HoodieWriteMetadata;
+import org.apache.hudi.table.action.TableServiceDeletionVectors;
 import org.apache.hudi.table.action.compact.CompactHelpers;
 import org.apache.hudi.table.marker.WriteMarkersFactory;
 
@@ -73,6 +74,7 @@ public class HoodieFlinkTableServiceClient<T> extends BaseHoodieTableServiceClie
       final HoodieInstant compactionInstant = table.getInstantGenerator().getCompactionInflightInstant(compactionCommitTime);
       try {
         this.txnManager.beginStateChange(Option.of(compactionInstant), Option.empty());
+        TableServiceDeletionVectors.validateCompactionCommit(table.getMetaClient(), metadata, compactionCommitTime);
         finalizeWrite(table, compactionCommitTime, writeStats);
         // commit to data table after committing to metadata table.
         // Do not do any conflict resolution here as we do with regular writes. We take the lock here to ensure all writes to metadata table happens within a
@@ -127,6 +129,7 @@ public class HoodieFlinkTableServiceClient<T> extends BaseHoodieTableServiceClie
       if (isPreCommitConflictResolutionRequired() || !config.getRollingMetadataKeys().isEmpty()) {
         preCommit(metadata, isPreCommitConflictResolutionRequired());
       }
+      TableServiceDeletionVectors.validateClusteringCommit(table.getMetaClient(), metadata, clusteringInstant);
       // commit to data table after committing to metadata table.
       // We take the lock here to ensure all writes to metadata table happens within a single lock (single writer).
       // Because more than one write to metadata table will result in conflicts since all of them updates the same partition.
