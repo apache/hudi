@@ -314,13 +314,13 @@ class TestSparkHandoff(unittest.TestCase):
 
 @unittest.skipUnless(importlib.util.find_spec("pyarrow"), "Install pyarrow to read local Parquet snapshots")
 class TestLocal(TempFiles):
-    def write(self, filename, **columns):
+    def write(self, filename, *, int96=False, **columns):
         import pyarrow as pa
         import pyarrow.parquet as pq
 
         path = self.root / filename
         path.parent.mkdir(parents=True, exist_ok=True)
-        pq.write_table(pa.table(columns), path)
+        pq.write_table(pa.table(columns), path, use_deprecated_int96_timestamps=int96)
         return path
 
     def test_partition_discovery_and_composite_keys(self):
@@ -353,6 +353,39 @@ class TestLocal(TempFiles):
         for path in (first, self.root / "raw"):
             invoke("key_profile", "--parquet", path, "--key", "id", error="CAPABILITY_NOT_AVAILABLE")
         invoke("key_profile", "--parquet", self.root / "missing", "--key", "id", error="TABLE_NOT_FOUND")
+
+    def test_int96_timestamp_range(self):
+        from datetime import datetime
+
+        times = [datetime.fromisoformat(s + "+00:00") for s in
+                 ("0001-01-01T00:00:00.000001", "1969-12-31T23:59:59.999999", "9999-12-31T00:00:00")]
+        src = self.write("src/day=1/a.parquet", int96=True, ts=[t.replace(tzinfo=None) for t in times])
+        dst = self.write("dst/day=1/a.parquet", ts=times)
+        for left, right in [(src, dst), (self.root / "src", self.root / "dst")]:
+            row = tool_rows("migration_validate", "--local", "--format", "parquet",
+                            "--source", left, "--target", right, "--column", "ts")[0]
+            self.assertEqual(row["outcome"], "sample_matches")
+
+    def test_mixed_int96_units(self):
+        import pyarrow as pa
+
+        self.write("a.parquet", int96=True, id=[1], ts=pa.array([1], pa.timestamp("ms")).dictionary_encode())
+        self.write("b.parquet", int96=True, id=[2], ts=pa.array([1000], pa.timestamp("us")))
+        keys = ("key_profile", "--parquet", self.root, "--key")
+        self.assertEqual(tool_rows(*keys, "ts")[0]["cardinality"], 1)
+        self.write("c.parquet", int96=True, id=[3], ts=pa.array([1], pa.timestamp("ns")))
+        self.assertTrue(tool_rows(*keys, "id")[0]["unique"])
+        invoke(*keys, "ts", error="CAPABILITY_NOT_AVAILABLE")
+
+    def test_int96_nanosecond_keys(self):
+        import pyarrow as pa
+
+        src = self.write("a.parquet", int96=True, ts=pa.array([1, 2], type=pa.timestamp("ns")))
+        dst = self.write("b.parquet", int96=True, ts=pa.array([1, 1], type=pa.timestamp("ns")))
+        self.assertEqual(tool_rows("key_profile", "--parquet", src, "--key", "ts")[0]["cardinality"], 2)
+        row = tool_rows("migration_validate", "--local", "--format", "parquet",
+                        "--source", src, "--target", dst, "--column", "ts")[0]
+        self.assertEqual(row["outcome"], "differences")
 
     def test_decimal_sample_preserves_duplicates_and_nulls(self):
         from decimal import Decimal

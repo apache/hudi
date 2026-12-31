@@ -40,7 +40,6 @@ import heapq
 import math
 import re
 from collections import Counter
-from datetime import datetime, timezone
 
 import migration_io as migration
 from design_cli import Parser, ToolError, require, result, run
@@ -49,6 +48,7 @@ from source_table_assess import location_key
 
 COLUMNS = ["sourceCount", "targetCount", "schemaDifferences", "sampleColumns", "sourceSampleRows",
            "targetSampleRows", "sourceOnlySampleRows", "targetOnlySampleRows", "outcome"]
+NS_PER_UNIT = {"s": 1_000_000_000, "ms": 1_000_000, "us": 1_000, "ns": 1}
 
 
 def queries(args, selection):
@@ -102,21 +102,23 @@ def from_spark(data, side, limit):
     return (schema, total, Counter(row["digest"] for row in sample)), details
 
 
-def sort_value(scalar):
-    # Spark ASC puts nulls first and NaNs after all other numbers.
-    value = scalar.as_py()
-    if value is None:
-        return (0,)
-    if isinstance(value, float) and math.isnan(value):
-        return (2,)
-    if isinstance(value, datetime) and value.tzinfo is not None:
-        value = value.astimezone(timezone.utc).replace(tzinfo=None)  # noqa: UP017 - support Python 3.10
-    return 1, value
-
-
 def local_sample(schema, batches, projection, limit, int96=()):
+    from pyarrow import TimestampScalar
+
     migration.check_columns(schema, projection)
     total = 0
+
+    def sort_value(scalar):
+        # Spark ASC puts nulls first and NaNs after all other numbers.
+        if not scalar.is_valid:
+            return (0,)
+        if isinstance(scalar, TimestampScalar):
+            # Integer UTC nanoseconds preserve the full range and precision.
+            return 1, scalar.value * NS_PER_UNIT[scalar.type.unit]
+        value = scalar.as_py()
+        if isinstance(value, float) and math.isnan(value):
+            return (2,)
+        return 1, value
 
     def rows():
         nonlocal total
@@ -132,7 +134,7 @@ def local_sample(schema, batches, projection, limit, int96=()):
 def from_local(path, args, notes, hudi=False):
     if not hudi:
         source, _, int96 = migration.parquet(path, args.partition_schema, notes)
-        batches = source.to_batches(columns=args.column, batch_size=8192)
+        batches = migration.parquet_batches(source, args.column, int96)
         return local_sample(source.schema, batches, args.column, args.sample_size, int96)
 
     from hudi import HudiCoreError, HudiReadOptions, HudiTable

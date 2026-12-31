@@ -39,14 +39,14 @@ COLUMNS = ["keys", "rowCount", "cardinality", "nullKeyRows", "duplicateRows", "u
 LOCAL_KEY_BUDGET = 64 * 1024 * 1024
 
 
-def local_counts(source, keys):
+def local_counts(source, keys, int96):
     import pyarrow as pa
     import pyarrow.compute as pc
 
     migration.check_columns(source.schema, keys)
     batches = []
     total = estimated = 0
-    for batch in source.to_batches(columns=keys, batch_size=8192, batch_readahead=1, fragment_readahead=1):
+    for batch in migration.parquet_batches(source, keys, int96, batch_readahead=1, fragment_readahead=1):
         # Budget the projection plus hash-table space assuming every row is distinct.
         estimated += batch.nbytes + 32 * batch.num_rows
         if estimated > LOCAL_KEY_BUDGET:
@@ -71,8 +71,8 @@ def analyze(args):
     notes = ["Cardinality excludes tuples with any null. Empty input cannot establish uniqueness."]
     if args.parquet:
         require(args.result is None, "Use --result only with --table.")
-        source, _, _ = migration.parquet(args.parquet, args.partition_schema, notes)
-        total, complete, cardinality = local_counts(source, args.key)
+        source, _, int96 = migration.parquet(args.parquet, args.partition_schema, notes)
+        total, complete, cardinality = local_counts(source, args.key, int96)
         engine = "python"
     else:
         sql = (f"SELECT count(*) AS total, count({keys}) AS complete, "

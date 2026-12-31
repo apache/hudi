@@ -16,6 +16,7 @@
 
 """Read local snapshots or exchange a fixed set of read-only queries with Spark."""
 
+import base64
 import re
 from pathlib import Path
 from urllib.parse import unquote
@@ -30,8 +31,9 @@ For registered tables, the first call returns (name, sql) rows. Run the SQL on
 fixed snapshots. Repeat the command with --result reply.json, keeping request
 unchanged and mapping each query name to its array of row objects in results.
 
-Local Parquet inputs must be plain snapshots. Directory partitions default to
-strings. Supply Arrow types in --partition-schema, e.g. {"year":"int32"}."""
+Local Parquet inputs must be plain snapshots. INT96 values need Spark or Arrow
+writer metadata to establish precision. Directory partitions default to strings.
+Supply Arrow types in --partition-schema, e.g. {"year":"int32"}."""
     if compare:
         mode = parser.add_mutually_exclusive_group()
         mode.add_argument("--local", action="store_true", help="Read local snapshots")
@@ -147,29 +149,47 @@ def parquet(path, types, notes, blockers=None):
     local = local_path(path)
     base = local if local.is_dir() else local.parent
     check_directory(base)
-    source = ds.dataset(str(local), format="parquet")
+    # Read Spark INT96 at microsecond precision so dates such as 9999-12-31 don't wrap.
+    parquet_format = ds.ParquetFileFormat(read_options=ds.ParquetReadOptions(coerce_int96_timestamp_unit="us"))
+    source = ds.dataset(str(local), format=parquet_format)
     # Arrow can discover old base files inside a nested table while skipping its hidden metadata.
     files = source.files
     directories = dict.fromkeys(Path(file).parent for file in files)
     for directory in directories:
         check_directory(directory.resolve())
     require(source.schema.names, "No Parquet schema found.")
-    # Arrow exposes both Spark INT96 and unzoned INT64 nanoseconds as timestamp[ns].
-    # Check the Parquet footers while comparing schemas, before adding partitions.
-    candidates = {field.name for field in source.schema if field.type == pa.timestamp("ns")}
+    # Only the Parquet footer distinguishes INT96 from an unzoned INT64 timestamp.
+    candidates = {f.name for f in source.schema if pa.types.is_timestamp(f.type) and not f.type.tz}
+
+    def timestamp_unit(kind):
+        if pa.types.is_dictionary(kind):
+            kind = kind.value_type
+        return kind.unit if pa.types.is_timestamp(kind) else None
 
     def int96_fields(fragment):
         if not candidates:
-            return set()
-        return {col.path for col in fragment.metadata.schema if col.physical_type == "INT96"} & candidates
+            return {}
+        names = {col.path for col in fragment.metadata.schema if col.physical_type == "INT96"} & candidates
+        meta = fragment.metadata.metadata or {}
+        if names and b"ARROW:schema" in meta:
+            original = pa.ipc.read_schema(pa.BufferReader(base64.b64decode(meta[b"ARROW:schema"])))
+            return {name: timestamp_unit(original.field(name).type) for name in names}
+        return dict.fromkeys(names, "spark" if b"org.apache.spark.version" in meta else None)
 
     fragments = source.get_fragments()
     int96 = int96_fields(next(fragments))
-    if any(f.physical_schema != source.schema or int96_fields(f) != int96 for f in fragments):
-        require(blockers is not None, "Reconcile differing Parquet schemas first.")
-        blockers.append("Parquet files have different schemas.")
+    for fragment in fragments:
+        units = int96_fields(fragment)
+        if fragment.physical_schema != source.schema or units.keys() != int96.keys():
+            require(blockers is not None, "Reconcile differing Parquet schemas first.")
+            blockers.append("Parquet files have different schemas.")
+            break
+        # Precision affects only the projected column. Spark and coarser Arrow units fit in microseconds.
+        for name, unit in units.items():
+            if unit != int96[name]:
+                int96[name] = "us" if {unit, int96[name]} <= {"s", "ms", "us", "spark"} else None
     if int96:
-        notes.append("Treating Parquet INT96 as Spark TIMESTAMP (UTC). Confirm the writer's time zone convention.")
+        notes.append("Treating Parquet INT96 as TIMESTAMP (UTC). Confirm the writer's time zone convention.")
 
     # Discover names only. Arrow's automatic Hive typing collapses '01' and '1'.
     names = list(dict.fromkeys(unquote(part.split("=", 1)[0]) for directory in directories
@@ -185,7 +205,44 @@ def parquet(path, types, notes, blockers=None):
     if not set(names) <= types.keys():
         notes.append("Partition types not supplied in --partition-schema were preserved as strings.")
     hive = ds.HivePartitioning(pa.schema([(name, types.get(name, "string")) for name in names]))
-    return ds.dataset(files, format="parquet", partitioning=hive, partition_base_dir=str(local)), names, int96
+    return ds.dataset(files, format=parquet_format, partitioning=hive, partition_base_dir=str(local)), names, int96
+
+
+def parquet_batches(source, columns, int96, **options):
+    """Preserve Arrow-written INT96 values while keeping Spark reads at microsecond precision."""
+    import pyarrow as pa
+    import pyarrow.compute as pc
+    import pyarrow.dataset as ds
+
+    options.setdefault("batch_size", 8192)
+    legacy = [name for name in columns if name in int96 and int96[name] != "spark"]
+    if not legacy:
+        yield from source.to_batches(columns=columns, **options)
+        return
+    if any(int96[name] is None for name in legacy):
+        raise ToolError("CAPABILITY_NOT_AVAILABLE", "Unknown or incompatible INT96 precision in selected columns.",
+                        "Export timestamps with an explicit Parquet timestamp unit before comparing values.")
+
+    raw = ds.dataset(source.files, format="parquet").to_batches(columns=legacy, **options)
+    if legacy == columns and all(int96[name] == "ns" for name in legacy):
+        yield from raw
+        return
+
+    # Arrow 18 can divide a negative INT96 time of day as uint64, adding
+    # floor(2**64 / 1000) microseconds. Verify against the raw nanoseconds.
+    offset = pa.scalar(2**64 // 1000, pa.duration("us"))
+    batches = source.to_batches(columns=columns, **options)
+    for batch, nanos in zip(batches, raw, strict=True):
+        for name in legacy:
+            value = ns = nanos.column(name)
+            if int96[name] != "ns":
+                us = batch.column(name)
+                # Compare low bits only, since year 9999 is outside the nanosecond range.
+                different = pc.not_equal(us.cast(ns.type, safe=False), ns)
+                value = pc.if_else(different, pc.subtract(us, offset), us)
+                require(value.cast(ns.type, safe=False).equals(ns), "Inconsistent INT96 timestamp precision.")
+            batch = batch.set_column(columns.index(name), name, value)
+        yield batch
 
 
 def arrow_fields(schema, int96=()):
