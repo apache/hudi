@@ -106,26 +106,6 @@ class TableNotFoundTest(unittest.TestCase):
             self.assertEqual((row["format"], row["supported"]), ("iceberg", None))
 
 
-class FakeTimeline:
-    def __init__(self, latest):
-        self.latest = latest
-
-    def get_latest_commit_timestamp(self):
-        return self.latest
-
-
-class InstantNotFoundTest(unittest.TestCase):
-
-    def test_a_table_without_commits_has_no_schema(self):
-        table = mock.Mock()
-        table.get_timeline.return_value = FakeTimeline(None)
-        table.hudi_options.return_value = {"hoodie.table.name": "t"}
-        fake = mock.Mock()
-        fake.HudiTable.return_value = table
-        with mock.patch.dict(sys.modules, {"hudi": fake}):
-            self.assertEqual(error_code("schema_show", "--path", "/t"), "INSTANT_NOT_FOUND")
-
-
 class FakeCatalog:
     """A catalog_client catalog over a dict of tables."""
 
@@ -400,6 +380,27 @@ class TableWithoutCommitsTest(unittest.TestCase):
                 got = self.sync_validate(tmp, meta + [("id", "int"), ("at", "int")], "001")
                 self.assertEqual(got["last_synced_commit"], ("MISMATCH", None, ""))
 
+    def test_schema_show_gives_the_schema_it_was_created_with(self):
+        for version in (6, 8):
+            with self.subTest(version=version), tempfile.TemporaryDirectory() as tmp:
+                write_empty_table(tmp, version, self.SCHEMA)
+                out, code = call("schema_show", "--path", tmp)
+                self.assertEqual(code, 0, out)
+                self.assertEqual([(r[0], r[1], r[6]) for r in out["rows"]],
+                                 [("id", "int32", None), ("at", "time32[ms]", None)])
+                self.assertIn("no completed commit", out["warnings"][0])
+                out, _ = call("schema_show", "--path", tmp, "--avro")
+                self.assertIsNone(out["rows"][0][0])
+                self.assertEqual(json.loads(out["rows"][0][1]), self.SCHEMA)
+                self.assertIn("no completed commit", out["warnings"][0])
+
+    def test_schema_show_without_any_schema(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            write_empty_table(tmp)
+            for argv in ((), ("--avro",)):
+                self.assertEqual(error_code("schema_show", "--path", tmp, *argv),
+                                 "INSTANT_NOT_FOUND")
+
     def test_sync_validate_without_any_schema(self):
         with tempfile.TemporaryDirectory() as tmp:
             write_empty_table(tmp)
@@ -407,6 +408,45 @@ class TableWithoutCommitsTest(unittest.TestCase):
             for name in ("partition_keys", "columns", "column_types"):
                 self.assertEqual(got[name], (
                     "UNCHECKED", None, "the table has no completed commit and records no schema"))
+
+
+@unittest.skipUnless(has_hudi(), "needs hudi-rs (pip install hudi==0.7.0)")
+class TableDescTest(unittest.TestCase):
+
+    def fields(self, properties):
+        with tempfile.TemporaryDirectory() as tmp:
+            write_empty_table(tmp, 9)
+            with open(Path(tmp, ".hoodie", "hoodie.properties"), "a") as handle:
+                handle.writelines("%s=%s\n" % kv for kv in properties.items())
+            out, code = call("table_desc", "--path", tmp)
+        self.assertEqual(code, 0, out)
+        return out["rows"]
+
+    def test_merge_behavior_and_meta_fields_have_their_own_rows(self):
+        payload = "org.apache.hudi.common.model.debezium.PostgresDebeziumAvroPayload"
+        prefix = "hoodie.record.merge.property.hoodie.payload.delete."
+        rows = self.fields({
+            "hoodie.record.merge.mode": "EVENT_TIME_ORDERING",
+            "hoodie.table.legacy.payload.class": payload,
+            "hoodie.table.partial.update.mode": "FILL_UNAVAILABLE",
+            prefix + "marker": "d", prefix + "field": "_change_operation_type",
+            "hoodie.meta.fields.mode": "COMMIT_TIME_ONLY", "hoodie.populate.meta.fields": "false"})
+        values = {r[0]: r[1] for r in rows if r[0] != "merge_property"}
+        self.assertEqual((values["payload_class"], values["legacy_payload_class"],
+                          values["partial_update_mode"], values["meta_fields_mode"],
+                          values["populate_meta_fields"]),
+                         (None, payload, "FILL_UNAVAILABLE", "COMMIT_TIME_ONLY", "false"))
+        self.assertEqual([r for r in rows if r[0] == "merge_property"], [
+            ["merge_property", "_change_operation_type", prefix + "field"],
+            ["merge_property", "d", prefix + "marker"]])
+
+    def test_partition_fields_are_column_names(self):
+        for stored, expected in (("segment:simple,ts:timestamp", ["segment", "ts"]),
+                                 ("region", ["region"]), ("", []), (None, None)):
+            with self.subTest(stored=stored):
+                rows = self.fields({} if stored is None else
+                                   {"hoodie.table.partition.fields": stored})
+                self.assertEqual(next(r[1] for r in rows if r[0] == "partition_fields"), expected)
 
 
 class SyncTypesTest(unittest.TestCase):

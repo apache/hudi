@@ -76,15 +76,28 @@ uv run "$HUDI/table_desc.py" --path "$path" [--all]
 **Returns** `field`, `value`, `property`: one row per field (`table_name`, `table_type`,
 `table_version`, `initial_table_version`, `timeline_layout_version`, `record_key_fields`,
 `partition_fields`, `ordering_fields`, `key_generator_type`, `key_generator_class`,
-`merge_mode`, `merge_strategy_id`, `payload_class`, `base_file_format`, `table_format`,
+`merge_mode`, `merge_strategy_id`, `payload_class`, `legacy_payload_class`,
+`partial_update_mode`, `base_file_format`, `table_format`, `meta_fields_mode`,
 `populate_meta_fields`, `hive_style_partitioning`, `partition_path_urlencoded`,
-`metadata_partitions`, `timeline_timezone`, `cdc_enabled`), with the property it came from.
+`metadata_partitions`, `timeline_timezone`, `cdc_enabled`), with the property it came from, and
+a `merge_property` row for each stored `hoodie.record.merge.property.*` setting.
 `--all` adds a `property` row for every stored property, as the `show_table_properties`
 procedure lists them.
 
 **Reading it.** List fields are arrays in their stored order; `[]` means none (an
 unpartitioned table). A null `value` means the table does not record it: never fill in a
-default. On table version 6 `merge_mode` is null with a gap: Java derives it from the payload
+default. The exception is `partition_fields`: null with a non-partitioned key generator
+(`key_generator_type` `NON_PARTITION` or `NON_PARTITION_AVRO`, or a `key_generator_class` that
+names one) also means unpartitioned, as Spark SQL `CREATE TABLE` leaves it.
+`partition_fields` are column names; `--all` shows the `field:type` form that
+`CustomKeyGenerator` stores.
+
+Read the merge behavior from all of its fields. On table version 9, `legacy_payload_class` is
+the payload class the table was created with and no longer uses, `partial_update_mode` says
+that columns are merged rather than whole records, and the `merge_property` rows carry
+settings such as delete markers; `merge_mode` alone does not show them. `meta_fields_mode`,
+when set, takes precedence over `populate_meta_fields`, which can then say `false` although
+`_hoodie_commit_time` is populated (`COMMIT_TIME_ONLY`). On table version 6 `merge_mode` is null with a gap: Java derives it from the payload
 class and ordering fields, and the tools do not. A warning says when the table version is not
 read by `hudi-rs`; the properties are still right.
 
@@ -104,8 +117,9 @@ uv run "$HUDI/schema_show.py" --path "$path" [--with-meta-fields] [--avro] [--li
 `from_instant` and `avro_schema` (the schema text) in one row instead.
 
 **Reading it.** Count top-level columns as rows with `depth` 0. `from_instant` is the commit
-the schema comes from. One schema says nothing about past changes. `INSTANT_NOT_FOUND` means
-the table has no completed commit yet. With `--with-meta-fields`, a warning says that `hudi-rs`
+the schema comes from; it is null, with a warning, when the table has no completed commit yet
+and the schema is the one it was created with. One schema says nothing about past changes.
+`INSTANT_NOT_FOUND` means the table has neither. With `--with-meta-fields`, a warning says that `hudi-rs`
 reports the `_hoodie_` columns as not nullable, while query engines read them as nullable.
 
 ## catalog_lookup.py
