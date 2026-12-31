@@ -1,0 +1,90 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "hudi-lakehouse-skills tool output",
+  "description": "What every tool prints on stdout: one result (exit code 0) or one error (exit code 1). Each row has one value per column; output_contract.py checks that and the counts, which a schema cannot.",
+  "type": "object",
+  "required": ["command", "engine"],
+  "properties": {
+    "command": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"},
+    "engine": {"enum": ["python", "spark"]}
+  },
+  "oneOf": [
+    {
+      "title": "result",
+      "required": ["columns", "rows", "row_count", "total_rows", "truncated"],
+      "not": {"required": ["error"]},
+      "if": {"required": ["total_rows"], "properties": {"total_rows": {"type": "null"}}},
+      "then": {"properties": {"truncated": {"const": true}}},
+      "properties": {
+        "columns": {
+          "type": "array",
+          "items": {"type": "string", "minLength": 1},
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "rows": {"type": "array", "items": {"type": "array"}},
+        "row_count": {"type": "integer", "minimum": 0},
+        "total_rows": {"type": ["integer", "null"], "minimum": 0},
+        "truncated": {"type": "boolean"},
+        "table": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "format": {"enum": ["hudi", "iceberg", null]},
+            "name": {"type": ["string", "null"]},
+            "type": {"enum": ["COPY_ON_WRITE", "MERGE_ON_READ", null]},
+            "version": {"type": ["string", "null"]}
+          }
+        },
+        "warnings": {"type": "array", "items": {"type": "string", "pattern": "\\S"}},
+        "gaps": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["capability", "tracked_in", "detail"],
+            "additionalProperties": false,
+            "properties": {
+              "capability": {"type": "string", "minLength": 1},
+              "tracked_in": {"type": "string", "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[0-9]+$"},
+              "detail": {"type": "string"}
+            }
+          }
+        }
+      }
+    },
+    {
+      "title": "error",
+      "required": ["error"],
+      "not": {"anyOf": [{"required": ["columns"]}, {"required": ["rows"]}]},
+      "properties": {
+        "error": {
+          "type": "object",
+          "required": ["code", "message", "remedy"],
+          "additionalProperties": false,
+          "properties": {
+            "code": {
+              "enum": [
+                "INVALID_ARGUMENT",
+                "TABLE_NOT_FOUND",
+                "INSTANT_NOT_FOUND",
+                "UNSUPPORTED_TABLE_VERSION",
+                "CAPABILITY_NOT_AVAILABLE",
+                "TABLE_NOT_READABLE",
+                "CATALOG_NOT_REACHABLE",
+                "NEEDS_SPARK",
+                "TOOL_ERROR"
+              ]
+            },
+            "message": {"type": "string", "pattern": "\\S"},
+            "remedy": {"type": "string", "pattern": "\\S"},
+            "call": {"type": "string", "pattern": "\\S"}
+          },
+          "if": {"properties": {"code": {"const": "NEEDS_SPARK"}}},
+          "then": {"required": ["call"]},
+          "else": {"not": {"required": ["call"]}}
+        }
+      }
+    }
+  ],
+  "unevaluatedProperties": false
+}
