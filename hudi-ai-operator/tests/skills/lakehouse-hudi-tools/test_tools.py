@@ -626,6 +626,21 @@ class CatalogClientTest(unittest.TestCase):
             cc.Hms("thrift://127.0.0.1:1,thrift://127.0.0.1:2").ping()
         self.assertIn("127.0.0.1:1, 127.0.0.1:2", raised.exception.message)
 
+    @unittest.skipUnless(importlib.util.find_spec("hive_metastore_client"),
+                         "needs hive-metastore-client")
+    def test_an_address_that_connects_and_does_not_answer_is_passed_over(self):
+        stalled = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(stalled.close)
+        first = "thrift://127.0.0.1:%d" % stalled.getsockname()[1]
+        with fake_metastore() as port, mock.patch.object(cc, "TIMEOUT_SECONDS", 1):
+            hms = cc.Hms("%s,thrift://127.0.0.1:%d" % (first, port))
+            self.addCleanup(hms.close)
+            self.assertEqual(hms.partitions("db", "t", 5), ([(["t"], None)], False))
+            self.assertEqual(hms.where, "127.0.0.1:%d" % port)
+            with self.assertRaises(cc.lt.ToolError) as raised:
+                cc.Hms(first + ",thrift://127.0.0.1:1").ping()
+        self.assertIn(", 127.0.0.1:1", raised.exception.message)
+
     @unittest.skipIf(os.geteuid() == 0, "root reads every file")
     def test_an_unreadable_hive_site_is_the_reason_it_is_not_configured(self):
         with tempfile.TemporaryDirectory() as conf, mock.patch.dict(os.environ, {
@@ -635,8 +650,17 @@ class CatalogClientTest(unittest.TestCase):
             self.assertEqual(cc.hive_site_uri(), ("thrift://h:1", str(site), None))
             site.chmod(0)
             out, code = call("catalog_lookup", "--table", "db.t", "--catalog", "hms")
-        self.assertEqual((code, out["rows"][0][1]), (0, "not_configured"))
-        self.assertEqual(out["rows"][0][-1], "cannot read %s: Permission denied" % site)
+            self.assertEqual((code, out["rows"][0][1]), (0, "not_configured"))
+            reason = "cannot read %s: Permission denied" % site
+            self.assertEqual(out["rows"][0][-1], reason)
+            # with another catalog that answers, the metastore is not passed over in silence
+            glue = FakeCatalog({})
+            with mock.patch.object(cc, "Glue", return_value=glue), \
+                    mock.patch("sync_validate.Storage", FakeStorage):
+                out, _ = call("sync_validate", "--path", "s3://b/t", "--table", "db.t",
+                              "--glue-region", "r")
+        self.assertEqual(out["error"]["code"], "TABLE_NOT_FOUND")
+        self.assertIn("hms not checked: " + reason, out["error"]["message"])
 
     def test_metastore_partition_limit_fits_its_integer(self):
         hms = cc.Hms("thrift://h:1")
