@@ -136,9 +136,11 @@ def spark_defaults(spark_home):
     conf_dir = os.environ.get("SPARK_CONF_DIR") or (spark_home and os.path.join(spark_home, "conf"))
     props = {}
     path = conf_dir and os.path.join(conf_dir, "spark-defaults.conf")
-    if path and os.path.isfile(path):
+    if path:
         try:
             text = Path(path).read_text(encoding="utf-8", errors="replace")
+        except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
+            return props, None
         except OSError as exc:
             return props, "cannot read %s: %s" % (path, exc.strerror)
         for line in text.splitlines():
@@ -382,9 +384,11 @@ def save_cache(path, key, rows):
 def drop_cache(path):
     try:
         path.unlink(missing_ok=True)
-        return None
+    except NotADirectoryError:                  # so there was no earlier result
+        pass
     except OSError as exc:
         return "The earlier cached result could not be removed: %s." % exc.strerror
+    return None
 
 
 def execute(args):
