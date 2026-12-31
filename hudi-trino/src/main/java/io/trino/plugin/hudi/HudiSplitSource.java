@@ -24,8 +24,6 @@ import io.trino.plugin.hive.HivePartitionKey;
 import io.trino.plugin.hive.util.AsyncQueue;
 import io.trino.plugin.hive.util.HiveUtil;
 import io.trino.plugin.hive.util.ThrottledAsyncQueue;
-import io.trino.plugin.hudi.query.HudiDirectoryLister;
-import io.trino.plugin.hudi.query.HudiSnapshotDirectoryLister;
 import io.trino.plugin.hudi.split.HudiBackgroundSplitLoader;
 import io.trino.plugin.hudi.split.HudiSplitWeightProvider;
 import io.trino.plugin.hudi.split.SizeBasedSplitWeightProvider;
@@ -123,16 +121,9 @@ public class HudiSplitSource
                             return tableMetadata;
                         });
 
-                        HudiDirectoryLister hudiDirectoryLister = new HudiSnapshotDirectoryLister(
-                                session,
-                                tableHandle,
-                                enableMetadataTable,
-                                lazyTableMetadata);
-
                         new HudiBackgroundSplitLoader(
                                 session,
                                 tableHandle,
-                                hudiDirectoryLister,
                                 queue,
                                 executor,
                                 createSplitWeightProvider(session),
