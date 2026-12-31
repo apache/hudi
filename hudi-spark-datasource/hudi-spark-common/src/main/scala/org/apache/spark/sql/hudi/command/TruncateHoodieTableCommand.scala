@@ -81,6 +81,8 @@ case class TruncateHoodieTableCommand(
       // ReInit hoodie.properties
       val metaClient = HoodieTableMetaClient.newTableBuilder()
         .fromTableConfig(tableConfig)
+        // the registry of zero copy bootstrap is deleted with the table path
+        .setRegisterOnlyBootstrapEnable(false)
         .setTableCreateSchema(currentSchema.toString)
         .initTable(
           HadoopFSUtils.getStorageConf(sparkSession.sessionState.newHadoopConf),

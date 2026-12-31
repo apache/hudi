@@ -20,6 +20,7 @@ package org.apache.hudi.utils;
 
 import org.apache.hudi.client.common.HoodieFlinkEngineContext;
 import org.apache.hudi.client.model.PartialUpdateFlinkRecordMerger;
+import org.apache.hudi.common.bootstrap.ZeroCopyBootstrapRegistry;
 import org.apache.hudi.common.config.HoodieMemoryConfig;
 import org.apache.hudi.common.model.FileSlice;
 import org.apache.hudi.common.model.HoodieRecordMerger;
@@ -46,6 +47,7 @@ import org.apache.hudi.table.format.FormatUtils;
 import org.apache.hudi.table.format.InternalSchemaManager;
 import org.apache.hudi.util.AvroToRowDataConverters;
 import org.apache.hudi.util.RowDataQueryContexts;
+import org.apache.hudi.util.StreamerUtil;
 
 import org.apache.avro.generic.GenericRecord;
 import org.apache.flink.configuration.Configuration;
@@ -73,6 +75,8 @@ import java.io.File;
 import java.io.FileFilter;
 import java.io.IOException;
 import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -82,6 +86,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Properties;
 import java.util.Set;
 import java.util.function.Function;
 import java.util.function.Predicate;
@@ -563,6 +568,24 @@ public class TestData {
         .sorted(Comparator.comparing(o -> toIdSafely(o.getString(0))))
         .map(row -> converter.toExternal(row).toString())
         .collect(Collectors.toList()).toString();
+  }
+
+  /**
+   * Registers a partition by zero copy bootstrap in the table's last completed instant; its only file is not parquet, so
+   * reading it fails. The table must not use the metadata table.
+   */
+  public static void registerUnreadablePartition(Configuration conf, File sourceBasePath, String partition) throws IOException {
+    File partitionDir = new File(sourceBasePath, partition);
+    assertTrue(partitionDir.mkdirs());
+    Files.write(new File(partitionDir, "part-00000.parquet").toPath(), "this file is not parquet".getBytes(StandardCharsets.UTF_8));
+    HoodieTableMetaClient metaClient = StreamerUtil.createMetaClient(conf);
+    Properties props = new Properties();
+    props.setProperty(HoodieTableConfig.BOOTSTRAP_BASE_PATH.key(), sourceBasePath.getAbsolutePath());
+    props.setProperty(HoodieTableConfig.REGISTER_ONLY_BOOTSTRAP_ENABLE.key(), "true");
+    HoodieTableConfig.update(metaClient.getStorage(), metaClient.getMetaPath(), props);
+    metaClient = HoodieTableMetaClient.reload(metaClient);
+    String instantTime = metaClient.getActiveTimeline().getCommitsTimeline().filterCompletedInstants().lastInstant().get().requestedTime();
+    ZeroCopyBootstrapRegistry.load(metaClient).withPartitions(Collections.singletonList(partition), instantTime).write(metaClient, instantTime);
   }
 
   /**

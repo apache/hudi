@@ -20,6 +20,7 @@ package org.apache.hudi.table.action.commit;
 
 import org.apache.hudi.avro.model.HoodieRequestedReplaceMetadata;
 import org.apache.hudi.client.WriteStatus;
+import org.apache.hudi.client.bootstrap.ZeroCopyBootstrapPartitionRegistrar;
 import org.apache.hudi.common.engine.HoodieEngineContext;
 import org.apache.hudi.common.model.FileSlice;
 import org.apache.hudi.common.model.HoodieRecordPayload;
@@ -62,6 +63,7 @@ public class FlinkDeletePartitionCommitActionExecutor<T extends HoodieRecordPayl
   @Override
   public HoodieWriteMetadata<List<WriteStatus>> execute() {
     DeletePartitionUtils.checkForPendingTableServiceActions(table, partitions);
+    ZeroCopyBootstrapPartitionRegistrar.validateWritePartitions(table.getMetaClient(), partitions, WriteOperationType.DELETE_PARTITION);
 
     try {
       HoodieTimer timer = HoodieTimer.start();

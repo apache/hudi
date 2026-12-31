@@ -20,10 +20,12 @@ package org.apache.hudi.table.action.rollback;
 
 import org.apache.hudi.avro.model.HoodieRollbackMetadata;
 import org.apache.hudi.avro.model.HoodieRollbackPlan;
+import org.apache.hudi.client.bootstrap.ZeroCopyBootstrapPartitionRegistrar;
 import org.apache.hudi.client.heartbeat.HoodieHeartbeatClient;
 import org.apache.hudi.client.transaction.TransactionManager;
 import org.apache.hudi.common.HoodieRollbackStat;
 import org.apache.hudi.common.NativeTableFormat;
+import org.apache.hudi.common.bootstrap.ZeroCopyBootstrapRegistry;
 import org.apache.hudi.common.bootstrap.index.BootstrapIndex;
 import org.apache.hudi.common.engine.HoodieEngineContext;
 import org.apache.hudi.common.model.HoodieTableType;
@@ -266,6 +268,25 @@ public abstract class BaseRollbackActionExecutor<T, I, K, O> extends BaseActionE
     return RollbackHelperFactory.getRollbackHelper(table, config).performRollback(context, instantTime, instantToRollback, rollbackPlan.getRollbackRequests());
   }
 
+  /**
+   * Rolling back a completed unregistration of zero copy bootstrap registers its partitions again.
+   */
+  protected void restoreZeroCopyBootstrapRegistry() {
+    if (!instantToRollback.isCompleted() || !HoodieTimeline.REPLACE_COMMIT_ACTION.equals(instantToRollback.getAction())) {
+      return;
+    }
+    if (!skipLocking) {
+      this.txnManager.beginStateChange(Option.empty(), Option.empty());
+    }
+    try {
+      ZeroCopyBootstrapPartitionRegistrar.restoreRegistryBefore(table.getMetaClient(), instantToRollback);
+    } finally {
+      if (!skipLocking) {
+        this.txnManager.endStateChange(Option.empty());
+      }
+    }
+  }
+
   protected void finishRollback(HoodieInstant inflightInstant, HoodieRollbackMetadata rollbackMetadata) throws HoodieIOException {
     boolean enableLocking = (!skipLocking && !skipTimelinePublish);
     try {
@@ -279,8 +300,15 @@ public abstract class BaseRollbackActionExecutor<T, I, K, O> extends BaseActionE
         writeTableMetadata(rollbackMetadata);
       }
 
+      ZeroCopyBootstrapRegistry.deleteSnapshot(table.getMetaClient(), resolvedInstant.requestedTime());
+
       // Then we delete the inflight instant in the data table timeline if enabled
       deleteInflightAndRequestedInstant(deleteInstants, table.getActiveTimeline(), resolvedInstant);
+
+      // a restore does this once, after its last rollback
+      if (!skipTimelinePublish && HoodieTimeline.REPLACE_COMMIT_ACTION.equals(resolvedInstant.getAction())) {
+        ZeroCopyBootstrapPartitionRegistrar.removeIfNothingRegistered(table.getMetaClient());
+      }
 
       // If publish the rollback to the timeline, we finally transition the inflight rollback
       // to complete in the data table timeline

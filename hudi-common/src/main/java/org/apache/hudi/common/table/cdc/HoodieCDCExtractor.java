@@ -18,6 +18,7 @@
 
 package org.apache.hudi.common.table.cdc;
 
+import org.apache.hudi.common.bootstrap.ZeroCopyBootstrapRegistry;
 import org.apache.hudi.common.fs.FSUtils;
 import org.apache.hudi.common.model.FileSlice;
 import org.apache.hudi.common.model.HoodieBaseFile;
@@ -262,7 +263,8 @@ public class HoodieCDCExtractor {
               throw new HoodieIOException(e.getMessage());
             }
             return Pair.of(instant, commitMetadata);
-          }).filter(pair ->
+          }).filter(pair -> !ZeroCopyBootstrapRegistry.changesRegistration(pair.getRight()))
+          .filter(pair ->
               WriteOperationType.yieldChanges(pair.getRight().getOperationType())
                   || (this.consumeChangesFromCompaction && pair.getRight().getOperationType() == WriteOperationType.COMPACT)
           ).collect(Collectors.toMap(Pair::getLeft, Pair::getRight));
