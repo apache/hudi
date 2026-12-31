@@ -23,6 +23,7 @@ import org.apache.hudi.aws.utils.DynamoTableUtils;
 import org.apache.hudi.common.config.LockConfiguration;
 import org.apache.hudi.common.lock.LockProvider;
 import org.apache.hudi.common.lock.LockState;
+import org.apache.hudi.common.util.CloseableUtils;
 import org.apache.hudi.common.util.StringUtils;
 import org.apache.hudi.config.DynamoDbBasedLockConfig;
 import org.apache.hudi.exception.HoodieLockException;
@@ -44,6 +45,7 @@ import software.amazon.awssdk.services.dynamodb.model.KeySchemaElement;
 import software.amazon.awssdk.services.dynamodb.model.KeyType;
 import software.amazon.awssdk.services.dynamodb.model.ProvisionedThroughput;
 import software.amazon.awssdk.services.dynamodb.model.ScalarAttributeType;
+import software.amazon.awssdk.utils.IoUtils;
 
 import javax.annotation.concurrent.NotThreadSafe;
 
@@ -76,6 +78,8 @@ public abstract class DynamoDBBasedLockProviderBase implements LockProvider<Lock
   protected final String dynamoDBPartitionKey;
   @Getter
   protected volatile LockItem lock;
+  // Only set when this provider built the client itself; an injected client is closed by its owner.
+  private final DynamoDbClient ownedDynamoDBClient;
 
   protected DynamoDBBasedLockProviderBase(final LockConfiguration lockConfiguration, final StorageConfiguration<?> conf, DynamoDbClient dynamoDB) {
     this.dynamoDbBasedLockConfig = DynamoDbBasedLockConfig.from(lockConfiguration.getConfig());
@@ -84,19 +88,31 @@ public abstract class DynamoDBBasedLockProviderBase implements LockProvider<Lock
     dynamoDBPartitionKey = getDynamoDBPartitionKey(lockConfiguration);
     if (dynamoDB == null) {
       dynamoDB = getDynamoDBClient(dynamoDbBasedLockConfig);
+      this.ownedDynamoDBClient = dynamoDB;
+    } else {
+      this.ownedDynamoDBClient = null;
     }
-    // build the dynamoDb lock client
-    this.client = new AmazonDynamoDBLockClient(
-        AmazonDynamoDBLockClientOptions.builder(dynamoDB, tableName)
-            .withTimeUnit(TimeUnit.MILLISECONDS)
-            .withLeaseDuration(leaseDuration)
-            .withHeartbeatPeriod(leaseDuration / 3)
-            .withCreateHeartbeatBackgroundThread(true)
-            .build());
+    AmazonDynamoDBLockClient lockClient = null;
+    try {
+      // build the dynamoDb lock client
+      lockClient = new AmazonDynamoDBLockClient(
+          AmazonDynamoDBLockClientOptions.builder(dynamoDB, tableName)
+              .withTimeUnit(TimeUnit.MILLISECONDS)
+              .withLeaseDuration(leaseDuration)
+              .withHeartbeatPeriod(leaseDuration / 3)
+              .withCreateHeartbeatBackgroundThread(true)
+              .build());
 
-    if (!this.client.lockTableExists()) {
-      createLockTableInDynamoDB(dynamoDB, tableName);
+      if (!lockClient.lockTableExists()) {
+        createLockTableInDynamoDB(dynamoDB, tableName);
+      }
+    } catch (Throwable e) {
+      // the lock client starts its heartbeat thread in its constructor
+      CloseableUtils.closeSuppressing(lockClient, e);
+      CloseableUtils.closeSuppressing(ownedDynamoDBClient, e);
+      throw e;
     }
+    this.client = lockClient;
   }
 
   public abstract String getDynamoDBPartitionKey(LockConfiguration lockConfiguration);
@@ -155,6 +171,10 @@ public abstract class DynamoDBBasedLockProviderBase implements LockProvider<Lock
         this.client.close();
       } catch (Exception ex) {
         log.warn("Failed to close AmazonDynamoDBLockClient after failed lock release", ex);
+      }
+      if (ownedDynamoDBClient != null) {
+        // AmazonDynamoDBLockClient.close() does not close the DynamoDbClient it was built with.
+        IoUtils.closeQuietly(ownedDynamoDBClient, log);
       }
     }
   }
