@@ -168,7 +168,7 @@ if __name__ == "__main__":
 
 | Tool | Returns | Replaces |
 |---|---|---|
-| `commits_show.py` | Totals of each completed commit; `--compare-path` lists the commits only one of two tables has | `commits show`, `commits showarchived`, `commits compare`; `show_commits`, `show_archived_commits` |
+| `commits_show.py` | Totals of each completed commit; `--compare-path` lists the commits only one of two tables has | `commits show`, `commits showarchived`, `commits compare`; `show_commits`, `show_archived_commits`, `commits_compare` |
 
 `timeline_support.py` is the module they share. The listings take `--start`/`--end` (both
 included), `--include-archived` (its completed entries) and `--limit`, and list newest first. Tests:

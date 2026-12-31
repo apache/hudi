@@ -45,8 +45,9 @@ Every tool prints one JSON object (see the [README](../README.md)). In all of th
 | `commits_show.py` | `write-activity` | What each completed commit wrote |
 
 The tools from `commits_show.py` on read the timeline through `hudi-rs` calls that no release has
-yet. With `hudi-rs` 0.7.0 they return `CAPABILITY_NOT_AVAILABLE`: offer the Spark SQL procedure
-that each entry names.
+yet. With `hudi-rs` 0.7.0, which they pin like the other tools, they return
+`CAPABILITY_NOT_AVAILABLE`: offer the Spark SQL procedure that each entry names. The pins of all
+tools are raised together once a release has the calls.
 
 ## table_detect.py
 
@@ -249,7 +250,8 @@ expect it to take longer on a table with many partitions. Hand the mismatches to
 
 **When.** For recent write activity, or for the commits that two copies of a table do not share.
 Port of hudi-cli `commits show`, `commits showarchived` and `commits compare`; the procedures are
-`show_commits` and `show_archived_commits`.
+`show_commits` and `show_archived_commits`, and `commits_compare` (`table`, `path`) in place of
+`--compare-path`.
 
 ```sh
 uv run "$HUDI/commits_show.py" --path "$path" [--limit N] [--start T] [--end T] [--action deltacommit]
@@ -262,10 +264,13 @@ uv run "$HUDI/commits_show.py" --path "$path" --compare-path "$other"
 `total_bytes_written`, `total_files_added`, `total_files_updated`, `total_partitions_written`,
 `total_records_written`, `total_inserts`, `total_update_records_written`, `total_deletes`,
 `total_errors`. `--compare-path` returns `instant`, `action`, `in_this_table`, `in_other_table`
-for the commits that only one of the two tables has.
+for the commits that only one of the two tables has. It always reads the active and archived
+timelines of both; `--archived-only` with it is `INVALID_ARGUMENT`.
 
 **Reading it.** A completed compaction is a `commit` and a completed clustering a
 `replacecommit`. Instant times are in the table's timeline timezone; `--start` and `--end` are
 both included. Null totals mean that the commit's metadata could not be read, with a warning; an
 empty metadata file counts as zero, also with a warning. On table version 6 `completion_time` is
 null with a gap. No row in a comparison means the two tables have the same commits.
+`commits_compare` answers less: only the commits after the latest one of the table that is
+behind, as one text column, so a commit missing in the middle is not shown.
