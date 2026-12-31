@@ -1,0 +1,165 @@
+{
+  "schemaVersion": 1,
+  "appliesTo": {"hudiVersion": "1.2.1"},
+  "lastVerified": "2026-12-31",
+  "entries": [
+    {
+      "id": "HUDI-RCA-003",
+      "verified": false,
+      "signature": "MissingSchemaFieldException|Fields missing from incoming schema|Parquet/Avro schema mismatch: Avro field '[^']+' not found|Incoming batch schema is not compatible",
+      "phase": "schema validation",
+      "debugger": "schema-evolution-debugger",
+      "cause": "The batch may omit a stored field or change its type.",
+      "mitigations": [
+        "Compare the incoming and last recorded schemas for missing fields and type changes.",
+        "Confirm the affected field and restore its original name and compatible type before retrying."
+      ]
+    },
+    {
+      "id": "HUDI-RCA-001",
+      "verified": false,
+      "signature": "SchemaCompat(?:ibility|ability)Exception|HoodieAvroSchemaException|Cannot encode decimal with precision|Parquet/Avro schema mismatch",
+      "phase": "schema evolution",
+      "debugger": "schema-evolution-debugger",
+      "cause": "The writer and stored records may use incompatible types.",
+      "mitigations": [
+        "Diff the schemas around the first failure.",
+        "Check decimal scale and range against existing values before changing precision."
+      ]
+    },
+    {
+      "id": "HUDI-RCA-002",
+      "verified": false,
+      "signature": "HoodieKeyException: (?:recordKey value|Record key has to be non-null)|field not found in record\\. Acceptable fields",
+      "phase": "key generation",
+      "debugger": "write-failure-debugger",
+      "cause": "A key or ordering field may be missing, misnamed or null.",
+      "mitigations": [
+        "Compare key and ordering fields with the incoming field names and case.",
+        "Check null or empty values in the failing batch."
+      ]
+    },
+    {
+      "id": "HUDI-RCA-006",
+      "verified": false,
+      "signature": "HoodieLockException|HoodieWriteConflictException|IllegalArgumentException: ALREADY_ACQUIRED\\b|Cannot resolve conflicts for overlapping writes",
+      "phase": "transaction",
+      "debugger": "concurrency-debugger",
+      "cause": "A writer could not acquire the lock or encountered a write conflict.",
+      "mitigations": [
+        "Check competing writer heartbeats and lock windows.",
+        "Compare provider and lock scope across writers and check whether a retry succeeded."
+      ]
+    },
+    {
+      "id": "HUDI-RCA-007",
+      "verified": false,
+      "signature": "HoodieHiveSyncException|Could not sync using the meta sync class|Unable to instantiate org\\.apache\\.hadoop\\.hive\\.ql\\.metadata\\.SessionHiveMetaStoreClient",
+      "phase": "catalog sync",
+      "debugger": "catalog-sync-debugger",
+      "cause": "The catalog update may have failed after a successful write.",
+      "mitigations": [
+        "Check whether the instant already committed before retrying.",
+        "Verify catalog connectivity, permissions and the registered location."
+      ]
+    },
+    {
+      "id": "HUDI-RCA-008",
+      "verified": false,
+      "signature": "Config conflict\\s*\\(key\\s+current value\\s+existing value\\)",
+      "phase": "writer initialization",
+      "debugger": "write-failure-debugger",
+      "cause": "The writer disagrees with a stored table property.",
+      "mitigations": [
+        "Compare the conflicting key with the persisted value.",
+        "Restore the writer setting used to create the table."
+      ]
+    },
+    {
+      "id": "HUDI-RCA-015",
+      "verified": false,
+      "signature": "OutOfMemoryError",
+      "frame": "ExternalSpillableMap|HoodieMergedLogRecordScanner|BoundedInMemoryExecutor",
+      "phase": "merge",
+      "debugger": "write-failure-debugger",
+      "cause": "The merge may have exhausted executor memory.",
+      "mitigations": [
+        "Check task skew, spill and GC in the event log.",
+        "Identify the largest file groups and check merge parallelism."
+      ]
+    },
+    {
+      "id": "HUDI-RCA-024",
+      "verified": false,
+      "signature": "(?:SdkClientException|AmazonClientException).*Timeout waiting for connection from pool",
+      "phase": "storage access",
+      "debugger": "write-failure-debugger",
+      "cause": "Concurrent requests may exceed the storage client's connection pool.",
+      "mitigations": [
+        "Compare request concurrency with the effective connector limits.",
+        "Reduce concurrent requests before resizing the connection pool."
+      ]
+    },
+    {
+      "id": "HUDI-RCA-026",
+      "verified": false,
+      "signature": "Validation of latest file slices for partition \\S+ failed|Validation of record index content failed|File system-based listing: \\d+ & MDT-based listing:",
+      "phase": "metadata validation",
+      "debugger": "metadata-debugger",
+      "cause": "The metadata index may disagree with the table.",
+      "mitigations": [
+        "Compare listings at the same completed instant.",
+        "Check index initialization and pending metadata writes."
+      ]
+    },
+    {
+      "id": "HUDI-RCA-027",
+      "verified": false,
+      "signature": "HoodieRollbackException: Failed to rollback",
+      "frame": "rollbackFailedWrites|BaseHoodie(?:Write|TableService)Client\\.rollback",
+      "phase": "failed write cleanup",
+      "debugger": "table-service-debugger",
+      "cause": "A failed rollback may block new writes.",
+      "mitigations": [
+        "Find the original failed instant and the pending rollback.",
+        "Check locks and marker availability for that instant."
+      ]
+    },
+    {
+      "id": "HUDI-RCA-031",
+      "verified": false,
+      "signature": "Failed to create marker file|Failed to read MARKERS file",
+      "phase": "marker creation",
+      "debugger": "write-failure-debugger",
+      "cause": "The writer could not persist or read its markers.",
+      "mitigations": [
+        "Inspect this instant's markers and the driver log.",
+        "Check timeline server reachability and storage permissions."
+      ]
+    },
+    {
+      "id": "HUDI-RCA-035",
+      "verified": false,
+      "signature": "NoSuchMethodError: (?:scala\\.|org\\.apache\\.hadoop\\.)|NoClassDefFoundError: (?:org/apache/hudi/|scala/)",
+      "phase": "class loading",
+      "debugger": "engine-compatibility-analysis",
+      "cause": "The runtime may have mismatched bundles.",
+      "mitigations": [
+        "Collect the engine, Scala and bundle versions.",
+        "Check the driver and executor classpaths for conflicting jars."
+      ]
+    },
+    {
+      "id": "HUDI-RCA-039",
+      "verified": false,
+      "signature": "Failing commit \\d+ due to presence of spurious data files in addition to markers",
+      "phase": "commit validation",
+      "debugger": "write-failure-debugger",
+      "cause": "Task retries may have produced extra data files.",
+      "mitigations": [
+        "Check whether the next run succeeded.",
+        "If repeated, compare task attempts and marker targets for the affected file groups."
+      ]
+    }
+  ]
+}

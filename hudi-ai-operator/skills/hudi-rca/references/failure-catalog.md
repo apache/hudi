@@ -42,12 +42,12 @@ own as a troubleshooting reference.
 
 ## Three rules that govern every row
 
-**1. Match the innermost `Caused by`, never the wrapper.** In the public tracker the wrapper classes
+**1. Start with the innermost `Caused by`.** In the public tracker the wrapper classes
 dominate the counts — bare `HoodieException` 498 occurrences, `HoodieUpsertException` 189 — while the
 classes that actually identify the fault barely appear: `SchemaCompatabilityException` 1,
-`HoodieAvroSchemaException` 2, `HoodieKeyGeneratorException` 3. Users paste the wrapper. Every regex
-below is written against the innermost cause plus the first Hudi frame, because a classifier keyed on
-the top-level exception class will mostly see wrappers and learn nothing.
+`HoodieAvroSchemaException` 2, `HoodieKeyGeneratorException` 3. Match each exception with its own
+first Hudi frame, working outward until a signature matches. An outer message can identify a
+marker or catalog sync operation when the inner exception reports only an I/O failure.
 
 **2. The stacktrace is the weakest signal, not the backbone.** For a large share of these the terminal
 exception is generic and the real cause is table state or config sizing several steps removed. A
@@ -420,8 +420,7 @@ data or config; nothing is wrong with Hudi or the cluster.
 
 - **Category:** `input/config` · **Discoverability:** `self-evident` when the guard fires, **`silent`** when it does not
 - **Signature:**
-  - `HoodieException: Config conflict \(key, current value, existing value\): ` — when Hudi's guard
-    catches it
+  - `Config conflict\s*\(key\s+current value\s+existing value\):` when Hudi's guard catches it
   - When the guard does not catch it: **no exception**. Duplicates, no-op deletes, or an unqueryable
     table.
 - **Symptom:** A pipeline that ran for months starts failing, or silently producing duplicates, after
@@ -1256,7 +1255,8 @@ user's mistake, and saying so plainly is part of the job.
 - **Category:** `defect` · **Discoverability:** `needs-expertise`
 - **Signature** (innermost cause):
   - `org\.apache\.hudi\.exception\.HoodieRollbackException: Failed to rollback \S+ commits \d+`
-  - Frames: `BaseHoodieWriteClient.rollback` ← `rollbackFailedWrites` ← `CleanerUtils.rollbackFailedWrites`
+  - Frames include `BaseHoodieTableServiceClient.rollback` on 1.x. Older traces show
+    `BaseHoodieWriteClient.rollback` ← `rollbackFailedWrites` ← `CleanerUtils.rollbackFailedWrites`
     ← `BaseHoodieWriteClient.startCommitWithTime`
 - **Symptom:** Every subsequent run fails at startup while trying to clean up a previous failed write.
   Self-perpetuating — the job can never get past commit start.

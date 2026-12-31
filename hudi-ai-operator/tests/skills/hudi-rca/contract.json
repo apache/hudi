@@ -1,0 +1,35 @@
+{
+  "type": "object",
+  "required": ["command"],
+  "properties": {"command": {"type": "string", "minLength": 1}},
+  "oneOf": [
+    {
+      "required": ["engine", "table", "columns", "rows", "row_count", "total_rows", "truncated"],
+      "not": {"required": ["error"]},
+      "properties": {
+        "engine": {"enum": ["python", "hudi-rs"]},
+        "table": {"oneOf": [
+          {"type": "null"},
+          {"type": "object", "required": ["path", "name", "type", "version"]}
+        ]},
+        "columns": {"type": "array", "items": {"type": "string"}, "minItems": 1, "uniqueItems": true},
+        "rows": {"type": "array", "items": {"type": "array"}},
+        "row_count": {"type": "integer", "minimum": 0},
+        "total_rows": {"type": "integer", "minimum": 0},
+        "truncated": {"type": "boolean"},
+        "notes": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    {
+      "required": ["error"],
+      "not": {"required": ["rows"]},
+      "properties": {
+        "error": {
+          "type": "object",
+          "required": ["code", "message", "remedy"],
+          "additionalProperties": {"type": "string", "minLength": 1}
+        }
+      }
+    }
+  ]
+}
