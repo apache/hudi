@@ -139,6 +139,14 @@
       <artifactId>pdfbox</artifactId>
       <version>${pdfbox.version}</version>
     </dependency>
+    <!-- jtokkit: pure-Java port of OpenAI's tiktoken BPE tokenizers (MIT, no dependencies), used to size chunks and validate
+         inputs for OpenAI embedding models. The utilities bundles do not include it: a job that uses the OpenAI BPE tokenizer
+         adds the jtokkit jar to its classpath at launch. -->
+    <dependency>
+      <groupId>com.knuddels</groupId>
+      <artifactId>jtokkit</artifactId>
+      <version>${jtokkit.version}</version>
+    </dependency>
     <!-- JCodec: pure-Java H.264/MP4 decoding for video keyframe sampling. BSD license,
          no native binaries, so decode failures stay catchable per file. -->
     <dependency>
