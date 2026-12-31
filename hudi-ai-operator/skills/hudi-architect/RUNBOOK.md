@@ -51,24 +51,10 @@ Any Claude Code plan works. No Hudi installation, cluster, or cloud access is re
 
 ## 2. Installation
 
-Copy the `hudi-architect` directory into a Claude Code skills location:
-
-```bash
-# The skill ships inside a Hudi checkout at:
-#   hudi-ai-operator/skills/hudi-architect
-SKILL=/path/to/hudi/hudi-ai-operator/skills/hudi-architect
-
-# Option A — user-level: available in every project on your machine
-mkdir -p ~/.claude/skills
-cp -r "$SKILL" ~/.claude/skills/
-
-# Option B — project-level: available to everyone who clones your repo
-#   (run this from the root of YOUR pipelines repo, not the Hudi checkout)
-mkdir -p .claude/skills
-cp -r "$SKILL" .claude/skills/
-```
-
-For a data platform team, **Option B checked into your pipelines repo** is the recommended pattern: every engineer who opens Claude Code in that repo gets the same design advisor, and skill upgrades ship through your normal review process.
+Follow the [installation instructions](README.md#as-a-claude-code-skill) to copy
+both the skill and its shared table change rules. Use `~/.claude` for a user
+installation. For a team installation, set `DEST` to your pipelines repository's
+`.claude` directory and commit the skill and rules together.
 
 Verify: start `claude` and type `/hudi-architect` — it should appear in the slash-command autocomplete.
 

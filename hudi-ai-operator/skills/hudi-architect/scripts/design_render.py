@@ -35,19 +35,18 @@ groups for compatibility review. No settings are applied.
 
 import json
 import sys
-from pathlib import Path
 
 from design_cli import (
+    SKILL_DIR,
     Parser,
     ToolError,
-    maintained_list,
     read_json,
     require,
     result,
     run,
 )
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(SKILL_DIR))
 from redact_sensitive_values import SENSITIVE_KEY, redact_sensitive_text
 
 COLUMNS = ["decisionRecord", "bundle"]
@@ -100,7 +99,7 @@ def render(args):
 
     require(args.requirements != "-" or args.design != "-", "Only one input may use stdin.")
     facts = read_json(args.requirements)
-    schema = maintained_list("requirements.schema.json")
+    schema = read_json(SKILL_DIR / "references" / "requirements.schema.json")
     error = next(Draft202012Validator(schema).iter_errors(facts), None)
     if error is not None:
         # Schema paths are trusted. Instance values and keys may contain secrets.

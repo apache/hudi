@@ -60,17 +60,15 @@ For scripts with inline dependencies, `uv run` installs them in an isolated envi
 
 ### As a Claude Code Skill
 
-Copy this directory into your Claude Code skills location:
+Install the skill and the [shared table change rules](../../knowledge-base/lists/table-change-rules.json)
+under the same Claude Code directory. The workload schema stays in the skill's `references/` directory.
 
 ```bash
-# From the root of a Hudi checkout.
-SKILL=hudi-ai-operator/skills/hudi-architect
-
-# User-level (available in every project)
-mkdir -p ~/.claude/skills && cp -r "$SKILL" ~/.claude/skills/
-
-# Or project-level, in the repo where your pipelines live
-mkdir -p .claude/skills && cp -r "$SKILL" .claude/skills/
+# From the root of a Hudi checkout. For a project install, set DEST to /path/to/project/.claude.
+DEST="$HOME/.claude"
+mkdir -p "$DEST/skills" "$DEST/knowledge-base/lists"
+cp -r hudi-ai-operator/skills/hudi-architect "$DEST/skills/"
+cp hudi-ai-operator/knowledge-base/lists/table-change-rules.json "$DEST/knowledge-base/lists/"
 ```
 
 Then in Claude Code:

@@ -22,6 +22,9 @@ import sys
 from pathlib import Path
 from textwrap import fill
 
+SKILL_DIR = Path(__file__).resolve().parents[1]
+LISTS_DIR = SKILL_DIR.parents[1] / "knowledge-base" / "lists"
+
 
 class ToolError(Exception):
     def __init__(self, code, message, remedy):
@@ -60,10 +63,6 @@ def read_json(path):
 
 def _invalid_number(_):
     raise ValueError("Invalid JSON number")
-
-
-def maintained_list(name):
-    return read_json(Path(__file__).resolve().parents[1] / "references" / name)
 
 
 def result(columns, rows, engine="python", notes=()):

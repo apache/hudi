@@ -22,10 +22,10 @@
 The classification distinguishes writer settings, table properties and changes
 requiring a new table. Read route and consequence for the suggested next step.
 Review unknown or unverified transitions against the target release. Rules live
-in references/table-change-rules.json.
+in hudi-ai-operator/knowledge-base/lists/table-change-rules.json.
 """
 
-from design_cli import Parser, maintained_list, require, result, run
+from design_cli import LISTS_DIR, Parser, ToolError, read_json, require, result, run
 
 COLUMNS = ["property", "classification", "route", "consequence", "verified"]
 ROUTES = {"writer_config": "config-review", "table_property": "table-property-update",
@@ -33,34 +33,40 @@ ROUTES = {"writer_config": "config-review", "table_property": "table-property-up
 UNKNOWN = ("unknown", "review", "No matching rule. Verify the format, release and transition.", False)
 
 
-def classify(rules, key, old, new):
-    for rule in rules:
-        if key not in rule["keys"]:
+def classify(entries, fmt, key, old, new):
+    prefix = f"{fmt.upper()}-TC-"
+    for rule in entries:
+        if not rule["id"].startswith(prefix) or key not in rule["keys"]:
             continue
+        verified = bool(rule.get("source")) and rule.get("verified", True)
         if "swappable" in rule or key in ("hoodie.table.type", "hoodie.datasource.write.table.type"):
             old, new = old.strip().upper(), new.strip().upper()
         if old == new:
-            return "unchanged", None, "No change requested.", True
+            return "unchanged", None, "No change requested.", verified
         if "swappable" in rule:
             pair = {old, new}
             if not pair.issubset(rule["swappable"] + rule["otherIndexes"]):
                 return UNKNOWN
             if "BUCKET" in pair:
-                return "new_table", ROUTES["new_table"], rule["bucketConsequence"], True
+                return "new_table", ROUTES["new_table"], rule["bucketConsequence"], verified
             if not pair.issubset(rule["swappable"]):
                 return UNKNOWN
         kind = rule["class"]
-        return kind, rule.get("route", ROUTES[kind]), rule["consequence"], rule.get("verified", True)
+        return kind, rule.get("route", ROUTES[kind]), rule["consequence"], verified
     return UNKNOWN
 
 
 def analyze(args):
-    rules = maintained_list("table-change-rules.json")
+    path = LISTS_DIR / "table-change-rules.json"
+    if not path.is_file():
+        raise ToolError("INPUT_ERROR", "Missing shared table change rules.",
+                        "Install knowledge-base/lists/table-change-rules.json alongside the skills directory.")
+    rules = read_json(path)
     require(rules["schemaVersion"] == 1, "Unsupported change rule version.")
     require(args.property.strip() and "=" not in args.property, "Supply the property name only.")
     if args.property == "hoodie.index.type":
         require(args.current.strip() and args.proposed.strip(), "Both index types are required.")
-    change = classify(rules[args.format], args.property, args.current, args.proposed)
+    change = classify(rules["entries"], args.format, args.property, args.current, args.proposed)
     return result(COLUMNS, [[args.property, *change]], notes=["Advisory only. Check the target release before acting."])
 
 

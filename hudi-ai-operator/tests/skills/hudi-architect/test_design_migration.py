@@ -26,8 +26,8 @@ from pathlib import Path
 
 from jsonschema import Draft202012Validator
 
-SCRIPTS = Path(__file__).resolve().parents[3] / "skills/hudi-architect/scripts"
-LISTS = SCRIPTS.parent / "references"
+OPERATOR = Path(__file__).resolve().parents[3]
+SCRIPTS = OPERATOR / "skills/hudi-architect/scripts"
 DESCRIPTION = [{"col_name": "id", "data_type": "bigint"}, {"col_name": "region", "data_type": "string"}]
 # Validate both CLI envelopes until #21205 publishes the shared schema.
 CONTRACT = Draft202012Validator({
@@ -121,7 +121,7 @@ class TestDesignRender(TempFiles):
         self.assertEqual(bundle, self.design["bundle"])
 
     def test_shared_cutover_schema(self):
-        schema = json.loads((LISTS / "requirements.schema.json").read_text())
+        schema = json.loads((SCRIPTS.parent / "references/requirements.schema.json").read_text())
         Draft202012Validator.check_schema(schema)
         req = {**self.requirements, "format": "iceberg", "cutover": {"boundary": "offset 12", "rollback": "old reader"}}
         design = {"decisions": ["Existing catalog"], "bundle": {"table": {"write.format.default": "parquet"}}}
@@ -191,10 +191,9 @@ class TestDesign(unittest.TestCase):
         self.assertEqual(self.change("partition-spec", "day", "hour", "iceberg")["route"],
                          "partition-evolution-execution")
         self.assertEqual(self.change("hoodie.index.type", "BUCKET", "SIMPLE", "iceberg")["classification"], "unknown")
-        rules = json.loads((LISTS / "table-change-rules.json").read_text())
-        for fmt in ("hudi", "iceberg"):
-            keys = [key for rule in rules[fmt] for key in rule["keys"]]
-            self.assertEqual(len(keys), len(set(keys)))
+        rules = json.loads((OPERATOR / "knowledge-base/lists/table-change-rules.json").read_text())
+        keys = [(rule["id"].split("-")[0], key) for rule in rules["entries"] for key in rule["keys"]]
+        self.assertEqual(len(keys), len(set(keys)))
 
 
 class TestSparkHandoff(unittest.TestCase):
