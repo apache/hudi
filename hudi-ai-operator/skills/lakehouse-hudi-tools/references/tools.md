@@ -126,7 +126,7 @@ names one) also means unpartitioned, as Spark SQL `CREATE TABLE` leaves it.
 `partition_fields` are column names; `--all` shows the `field:type` form that
 `CustomKeyGenerator` stores.
 
-Read the merge behavior from all of its fields. On table version 9, `legacy_payload_class` is
+Read the merge behavior from all of its fields. On table version 9 and later, `legacy_payload_class` is
 the payload class the table was created with and no longer uses, `partial_update_mode` says
 that columns are merged rather than whole records, and the `merge_property` rows carry
 settings such as delete markers; `merge_mode` alone does not show them. `meta_fields_mode`,
@@ -153,9 +153,10 @@ Pasted text goes on standard input, never as an argument. `--format` (`propertie
 
 **Reading it.** Use rows with `effective: true`; when a key is set twice, a warning names the
 lines and the last one wins, as in Spark and in Java properties. In Flink SQL the last one wins
-within its own `WITH` clause: when the text has several, a warning gives the line where the
-options of each start, so match the rows to their table by `line`. Commented-out options are
-left out. `redacted: true` means the
+within its own clause, the `WITH` of a table, the `SET` of an `ALTER TABLE` or an `OPTIONS` hint:
+when the text has several, a warning gives the line where the options of each start, so match the
+rows to their table by `line`, and let an `ALTER TABLE` change the table it names. Session settings
+(`SET 'key' = 'value'`) are apart from table options. Commented-out options are left out. `redacted: true` means the
 value was changed before it was shown: all of it is `***` when the key names a secret or a
 credential (such as `basic.auth.user.info`), or a credential inside it was replaced by `***`
 (as in `https://***@host`). A warning lists lines that were not understood,
