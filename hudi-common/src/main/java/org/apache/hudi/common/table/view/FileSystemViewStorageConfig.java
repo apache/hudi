@@ -29,6 +29,7 @@ import java.io.FileReader;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.Locale;
 import java.util.Properties;
 import java.util.stream.Collectors;
 
@@ -183,6 +184,13 @@ public class FileSystemViewStorageConfig extends HoodieConfig {
       .withDocumentation("Config to control whether backup needs to be configured if clients were not able to reach"
           + " timeline service.");
 
+  public static final ConfigProperty<String> LOST_WRITE_CHECK_MODE = ConfigProperty
+      .key("hoodie.filesystem.view.lost.write.check.mode")
+      .defaultValue(LostWriteCheckMode.OFF.name())
+      .markAdvanced()
+      .sinceVersion("1.3.0")
+      .withDocumentation(LostWriteCheckMode.class);
+
   public static FileSystemViewStorageConfig.Builder newBuilder() {
     return new Builder();
   }
@@ -275,6 +283,10 @@ public class FileSystemViewStorageConfig extends HoodieConfig {
 
   public FileSystemViewStorageType getSecondaryStorageType() {
     return FileSystemViewStorageType.valueOf(getString(SECONDARY_VIEW_TYPE));
+  }
+
+  public LostWriteCheckMode getLostWriteCheckMode() {
+    return LostWriteCheckMode.valueOf(getStringOrDefault(LOST_WRITE_CHECK_MODE).toUpperCase(Locale.ROOT));
   }
 
   public String getRemoteResponseCharset() {
@@ -385,6 +397,11 @@ public class FileSystemViewStorageConfig extends HoodieConfig {
 
     public Builder withRocksDBPath(String basePath) {
       fileSystemViewStorageConfig.setValue(ROCKSDB_BASE_PATH, basePath);
+      return this;
+    }
+
+    public Builder withLostWriteCheckMode(LostWriteCheckMode mode) {
+      fileSystemViewStorageConfig.setValue(LOST_WRITE_CHECK_MODE, mode.name());
       return this;
     }
 

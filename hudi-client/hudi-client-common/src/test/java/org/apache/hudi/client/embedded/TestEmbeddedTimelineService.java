@@ -23,6 +23,7 @@ import org.apache.hudi.common.engine.HoodieEngineContext;
 import org.apache.hudi.common.engine.HoodieLocalEngineContext;
 import org.apache.hudi.common.table.marker.MarkerType;
 import org.apache.hudi.common.table.view.FileSystemViewStorageConfig;
+import org.apache.hudi.common.table.view.LostWriteCheckMode;
 import org.apache.hudi.common.testutils.HoodieCommonTestHarness;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.timeline.service.TimelineService;
@@ -90,6 +91,7 @@ public class TestEmbeddedTimelineService extends HoodieCommonTestHarness {
         .withEmbeddedTimelineServerReuseEnabled(true)
         .withFileSystemViewConfig(FileSystemViewStorageConfig.newBuilder()
             .withRemoteTimelineClientRetry(true)
+            .withLostWriteCheckMode(LostWriteCheckMode.FAIL)
             .build())
         .build();
     EmbeddedTimelineService.TimelineServiceCreator mockCreator2 = Mockito.mock(EmbeddedTimelineService.TimelineServiceCreator.class);
@@ -100,6 +102,8 @@ public class TestEmbeddedTimelineService extends HoodieCommonTestHarness {
     // Test client properties are not overridden
     assertFalse(service1.getRemoteFileSystemViewConfig(writeConfig1).isRemoteTimelineClientRetryEnabled());
     assertTrue(service1.getRemoteFileSystemViewConfig(writeConfig2).isRemoteTimelineClientRetryEnabled());
+    assertEquals(LostWriteCheckMode.OFF, service1.getRemoteFileSystemViewConfig(writeConfig1).getLostWriteCheckMode());
+    assertEquals(LostWriteCheckMode.FAIL, service1.getRemoteFileSystemViewConfig(writeConfig2).getLostWriteCheckMode());
 
     // test shutdown happens after the last path is removed
     service1.stopForBasePath(writeConfig2.getBasePath());
