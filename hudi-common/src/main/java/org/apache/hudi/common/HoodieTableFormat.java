@@ -25,6 +25,7 @@ import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.timeline.TimelineFactory;
 import org.apache.hudi.common.table.view.FileSystemViewManager;
+import org.apache.hudi.common.util.Option;
 import org.apache.hudi.metadata.TableMetadataFactory;
 
 import java.io.Serializable;
@@ -178,6 +179,14 @@ public interface HoodieTableFormat extends Serializable {
    */
   default List<FormatMetaColumn> getFormatMetaColumns() {
     return Collections.emptyList();
+  }
+
+  /**
+   * Returns the deletion vectors of the table format, or empty, the default, for a table format that does not store
+   * the deletes of a base file as deletion vectors.
+   */
+  default Option<DeletionVectorSupport> getDeletionVectorSupport() {
+    return Option.empty();
   }
 
   /**
