@@ -41,6 +41,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 import java.util.TreeMap;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 import static org.apache.hudi.common.table.timeline.HoodieTimeline.SCHEMA_COMMIT_ACTION;
@@ -54,6 +55,10 @@ import static org.apache.hudi.common.util.StringUtils.getUTF8Bytes;
 public class FileBasedInternalSchemaStorageManager extends AbstractInternalSchemaStorageManager {
 
   public static final String SCHEMA_NAME = ".schema";
+  // HoodieStorage.createImmutableFileInPath appends a random UUID until it publishes the instant by rename.
+  private static final Pattern TEMP_SCHEMA_FILE = Pattern.compile(
+      "\\d+(?:_\\d+)?\\.schemacommit(?:\\.(?:requested|inflight))?\\."
+          + "[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}");
   private final StoragePath baseSchemaPath;
   private final HoodieStorage storage;
   private HoodieTableMetaClient metaClient;
@@ -98,13 +103,19 @@ public class FileBasedInternalSchemaStorageManager extends AbstractInternalSchem
     log.info("persist history schema success on commit time: {}", instantTime);
   }
 
+  private List<String> listSchemaFilesForCleanup() throws IOException {
+    return storage.listDirectEntries(baseSchemaPath).stream()
+        .filter(file -> file.isFile())
+        .map(file -> file.getPath().getName())
+        .filter(name -> !TEMP_SCHEMA_FILE.matcher(name).matches())
+        .collect(Collectors.toList());
+  }
+
   private void cleanResidualFiles() {
     List<String> validateCommits = getValidInstants();
     try {
       if (storage.exists(baseSchemaPath)) {
-        List<String> candidateSchemaFiles = storage.listDirectEntries(baseSchemaPath).stream()
-            .filter(f -> f.isFile())
-            .map(file -> file.getPath().getName()).collect(Collectors.toList());
+        List<String> candidateSchemaFiles = listSchemaFilesForCleanup();
         List<String> residualSchemaFiles =
             candidateSchemaFiles.stream().filter(f -> !validateCommits.contains(getMetaClient().getInstantFileNameParser().extractTimestamp(f)))
                 .collect(Collectors.toList());
@@ -125,9 +136,7 @@ public class FileBasedInternalSchemaStorageManager extends AbstractInternalSchem
   public void cleanOldFiles(List<String> validateCommits) {
     try {
       if (storage.exists(baseSchemaPath)) {
-        List<String> candidateSchemaFiles = storage.listDirectEntries(baseSchemaPath).stream()
-            .filter(f -> f.isFile())
-            .map(file -> file.getPath().getName()).collect(Collectors.toList());
+        List<String> candidateSchemaFiles = listSchemaFilesForCleanup();
         List<String> validateSchemaFiles =
             candidateSchemaFiles.stream().filter(f -> validateCommits.contains(getMetaClient().getInstantFileNameParser().extractTimestamp(f)))
                 .collect(Collectors.toList());

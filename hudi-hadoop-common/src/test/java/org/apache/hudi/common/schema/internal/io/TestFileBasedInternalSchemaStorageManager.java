@@ -26,18 +26,24 @@ import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
 import org.apache.hudi.common.testutils.HoodieCommonTestHarness;
 import org.apache.hudi.common.util.Option;
+import org.apache.hudi.storage.StoragePath;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.Collections;
 
 import static org.apache.hudi.common.testutils.HoodieTestUtils.INSTANT_GENERATOR;
 import static org.apache.hudi.common.testutils.HoodieTestUtils.TIMELINE_FACTORY;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -97,6 +103,38 @@ public class TestFileBasedInternalSchemaStorageManager extends HoodieCommonTestH
     assertEquals(currentSchema, fm.getSchemaByKey("0").get());
     assertEquals(secondSchema, fm.getSchemaByKey("1").get());
     assertEquals(lastSchema, fm.getSchemaByKey("3").get());
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"0002.schemacommit", "0002_0003.schemacommit"})
+  public void testCleanupDuringSchemaPublication(String fileName) {
+    FileBasedInternalSchemaStorageManager manager = new FileBasedInternalSchemaStorageManager(metaClient);
+    StoragePath folder = new StoragePath(metaClient.getSchemaFolderName());
+    StoragePath legacy = new StoragePath(folder, "0001.schemacommit");
+    metaClient.getStorage().createImmutableFileInPath(legacy, Option.of(out -> out.write("previous".getBytes(StandardCharsets.UTF_8))), true);
+    simulateCommit("0001");
+    metaClient.reloadActiveTimeline();
+
+    StoragePath current = new StoragePath(folder, fileName);
+    // Run cleanup while the writer still owns the temporary file, before the atomic rename.
+    metaClient.getStorage().createImmutableFileInPath(current, Option.of(out -> {
+      out.write("current".getBytes(StandardCharsets.UTF_8));
+      manager.persistHistorySchemaStr("0004", "pending");
+      manager.cleanOldFiles(Collections.emptyList());
+      assertEquals("previous", manager.getHistorySchemaStrByGivenValidCommits(Arrays.asList("0001", "0002")));
+    }), true);
+    assertEquals("current", manager.getHistorySchemaStrByGivenValidCommits(Arrays.asList("0001", "0002")));
+    assertEquals("previous", manager.getHistorySchemaStr());
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"0001.schemacommit.1234", "invalid.schemacommit.4ba6c4d9-53b1-4abf-9fb1-f42e87d8239b"})
+  public void testMalformedSchemaFileStillFailsCleanup(String fileName) throws IOException {
+    StoragePath malformed = new StoragePath(metaClient.getSchemaFolderName(), fileName);
+    metaClient.getStorage().createNewFile(malformed);
+    FileBasedInternalSchemaStorageManager manager = new FileBasedInternalSchemaStorageManager(metaClient);
+    assertThrows(IllegalArgumentException.class, () -> manager.persistHistorySchemaStr("0002", "pending"));
+    assertThrows(IllegalArgumentException.class, () -> manager.cleanOldFiles(Collections.emptyList()));
   }
 
   private void simulateCommit(String commitTime) {
