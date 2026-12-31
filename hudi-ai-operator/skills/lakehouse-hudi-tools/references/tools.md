@@ -92,7 +92,7 @@ names one) also means unpartitioned, as Spark SQL `CREATE TABLE` leaves it.
 `partition_fields` are column names; `--all` shows the `field:type` form that
 `CustomKeyGenerator` stores.
 
-Read the merge behavior from all of its fields. On table version 9, `legacy_payload_class` is
+Read the merge behavior from all of its fields. On table version 9 and later, `legacy_payload_class` is
 the payload class the table was created with and no longer uses, `partial_update_mode` says
 that columns are merged rather than whole records, and the `merge_property` rows carry
 settings such as delete markers; `merge_mode` alone does not show them. `meta_fields_mode`,
