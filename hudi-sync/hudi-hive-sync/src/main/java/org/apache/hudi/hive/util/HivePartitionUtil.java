@@ -32,6 +32,7 @@ import org.apache.thrift.TException;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 
 import static org.apache.hudi.sync.common.HoodieSyncConfig.META_SYNC_DATABASE_NAME;
 import static org.apache.hudi.sync.common.HoodieSyncConfig.META_SYNC_DECODE_PARTITION;
@@ -66,7 +67,7 @@ public class HivePartitionUtil {
         // This is a decode operator for encode in KeyGenUtils#getRecordPartitionPath
         partitionValue = PartitionPathEncodeUtils.unescapePathName(partitionValue);
       }
-      partBuilder.add(partitionKeys.get(i).toLowerCase() + "=" + partitionValue);
+      partBuilder.add(partitionKeys.get(i).toLowerCase(Locale.ROOT) + "=" + partitionValue);
     }
     return String.join("/", partBuilder);
   }

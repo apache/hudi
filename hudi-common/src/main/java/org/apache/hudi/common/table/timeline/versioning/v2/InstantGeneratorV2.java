@@ -26,6 +26,7 @@ import org.apache.hudi.common.util.StringUtils;
 import org.apache.hudi.storage.StoragePathInfo;
 
 import java.util.Date;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -73,7 +74,7 @@ public class InstantGeneratorV2 implements InstantGenerator {
       } else {
         action = matcher.group(3).replaceFirst(DELIMITER, StringUtils.EMPTY_STRING);
         if (matcher.groupCount() == 4 && matcher.group(4) != null) {
-          state = HoodieInstant.State.valueOf(matcher.group(4).replaceFirst(DELIMITER, StringUtils.EMPTY_STRING).toUpperCase());
+          state = HoodieInstant.State.valueOf(matcher.group(4).replaceFirst(DELIMITER, StringUtils.EMPTY_STRING).toUpperCase(Locale.ROOT));
         } else {
           // Like 20230104152218702.commit
           state = HoodieInstant.State.COMPLETED;

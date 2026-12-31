@@ -27,6 +27,7 @@ import lombok.Getter;
 
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Locale;
 import java.util.Map;
 import java.util.function.Function;
 import java.util.stream.Collectors;
@@ -59,7 +60,7 @@ public enum CompressionCodec {
 
   public static CompressionCodec findCodecByName(String name) {
     CompressionCodec codec =
-        NAME_TO_COMPRESSION_CODEC_MAP.get(name.toLowerCase());
+        NAME_TO_COMPRESSION_CODEC_MAP.get(name.toLowerCase(Locale.ROOT));
     ValidationUtils.checkArgument(
         codec != null, String.format("Cannot find compression codec: %s", name));
     return codec;

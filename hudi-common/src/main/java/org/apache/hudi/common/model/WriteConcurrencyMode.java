@@ -62,6 +62,6 @@ public enum WriteConcurrencyMode {
   }
 
   public static boolean isNonBlockingConcurrencyControl(String name) {
-    return WriteConcurrencyMode.valueOf(name.toUpperCase()).isNonBlockingConcurrencyControl();
+    return WriteConcurrencyMode.valueOf(name.toUpperCase(Locale.ROOT)).isNonBlockingConcurrencyControl();
   }
 }

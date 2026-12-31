@@ -21,6 +21,8 @@ package org.apache.hudi.common.model;
 import org.apache.hudi.common.config.EnumDescription;
 import org.apache.hudi.common.config.EnumFieldDescription;
 
+import java.util.Locale;
+
 /**
  * Policy for running clean and/or rollback of failed writes before starting a new ingestion commit
  * (when startCommit or startCommitWithTime is invoked).
@@ -69,6 +71,6 @@ public enum HoodiePreWriteCleanerPolicy {
     if ("clean".equalsIgnoreCase(normalized)) {
       return CLEAN;
     }
-    return HoodiePreWriteCleanerPolicy.valueOf(normalized.toUpperCase());
+    return HoodiePreWriteCleanerPolicy.valueOf(normalized.toUpperCase(Locale.ROOT));
   }
 }

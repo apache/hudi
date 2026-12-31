@@ -25,6 +25,8 @@ import org.apache.hudi.common.config.HoodieConfig;
 
 import javax.annotation.concurrent.Immutable;
 
+import java.util.Locale;
+
 import static org.apache.hudi.common.util.ConfigUtils.STREAMER_CONFIG_PREFIX;
 
 /**
@@ -209,7 +211,7 @@ public class KinesisSourceConfig extends HoodieConfig {
     LATEST;
 
     public static KinesisStartingPositionStrategy fromString(String value) {
-      String normalized = value.toUpperCase().replace("TRIM_HORIZON", "EARLIEST");
+      String normalized = value.toUpperCase(Locale.ROOT).replace("TRIM_HORIZON", "EARLIEST");
       return valueOf(normalized);
     }
   }

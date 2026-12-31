@@ -21,6 +21,8 @@ package org.apache.hudi.common.config;
 
 import org.apache.hudi.common.util.StringUtils;
 
+import java.util.Locale;
+
 @EnumDescription("Determines the logic of merging updates")
 public enum RecordMergeMode {
   @EnumFieldDescription("Using transaction time to merge records, i.e., the record from later "
@@ -40,6 +42,6 @@ public enum RecordMergeMode {
     if (StringUtils.isNullOrEmpty(mergeMode)) {
       return null;
     }
-    return RecordMergeMode.valueOf(mergeMode.toUpperCase());
+    return RecordMergeMode.valueOf(mergeMode.toUpperCase(Locale.ROOT));
   }
 }
