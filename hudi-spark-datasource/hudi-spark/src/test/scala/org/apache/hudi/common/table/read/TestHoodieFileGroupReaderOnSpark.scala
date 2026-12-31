@@ -427,6 +427,8 @@ class TestHoodieFileGroupReaderOnSpark extends TestHoodieFileGroupReaderBase[Int
     schema
   }
 
+  override protected def getFieldCount(record: InternalRow): Int = record.numFields
+
   override def assertRecordMatchesSchema(schema: HoodieSchema, record: InternalRow): Unit = {
     val structType = HoodieInternalRowUtils.getCachedSchema(schema)
     assertRecordMatchesSchema(structType, record)

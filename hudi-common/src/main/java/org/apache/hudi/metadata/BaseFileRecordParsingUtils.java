@@ -19,16 +19,24 @@
 
 package org.apache.hudi.metadata;
 
+import org.apache.hudi.common.DeletedPositions;
+import org.apache.hudi.common.DeletionVectorRef;
+import org.apache.hudi.common.DeletionVectorSupport;
+import org.apache.hudi.common.DeletionVectorWriteResult;
 import org.apache.hudi.common.fs.FSUtils;
 import org.apache.hudi.common.fs.FileNameParser;
+import org.apache.hudi.common.model.HoodieDeltaWriteStat;
 import org.apache.hudi.common.model.HoodieFileFormat;
+import org.apache.hudi.common.model.HoodieKey;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.model.HoodieWriteStat;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.util.ExternalFilePathUtil;
 import org.apache.hudi.common.util.FileFormatUtils;
+import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.StringUtils;
 import org.apache.hudi.common.util.VisibleForTesting;
+import org.apache.hudi.common.util.collection.ClosableIterator;
 import org.apache.hudi.core.io.storage.HoodieIOFactory;
 import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StoragePath;
@@ -43,9 +51,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Function;
+import java.util.function.LongPredicate;
 import java.util.stream.Stream;
 
 import static java.util.stream.Collectors.toList;
+import static org.apache.hudi.common.util.ValidationUtils.checkState;
 
 public class BaseFileRecordParsingUtils {
 
@@ -219,6 +229,67 @@ public class BaseFileRecordParsingUtils {
     return getRecordKeysFromBaseFile(storage, basePath, dataFilePath, generateRecordKeys).stream()
         .map(recordKey -> HoodieMetadataPayload.createRecordIndexDelete(recordKey, partition, isPartitionedRLI))
         .iterator();
+  }
+
+  /**
+   * Generates RLI Metadata delete records for the rows that a write deleted with a deletion vector: the rows of the base
+   * file its new deletion vector deletes and the one it replaces does not. A row deleted before is left out, since its
+   * key can be in another file group by now.
+   *
+   * @param writeStat          write stat with the deletion vector
+   * @param support            deletion vector support of the table format
+   * @param storage            storage of the table
+   * @param isPartitionedRLI   whether the record index is partitioned
+   * @return the delete {@link HoodieRecord}s for the RLI Metadata partition
+   */
+  public static Iterator<HoodieRecord> generateRLIMetadataHoodieRecordsForDeletionVectors(HoodieDeltaWriteStat writeStat,
+                                                                                          DeletionVectorSupport support,
+                                                                                          HoodieStorage storage,
+                                                                                          boolean isPartitionedRLI) {
+    DeletedPositions deletedBefore = writeStat.getPreviousDeletionVector() == null
+        ? position -> false : readDeletedPositions(writeStat.getPreviousDeletionVector(), support, storage);
+    List<HoodieRecord> deletes = new ArrayList<>();
+    for (DeletionVectorWriteResult deletionVector : writeStat.getDeletionVectors()) {
+      DeletedPositions deleted = readDeletedPositions(deletionVector.ref(), support, storage);
+      deletes.addAll(createRecordIndexDeletes(storage, new StoragePath(deletionVector.dataFilePath()), writeStat.getPartitionPath(),
+          position -> deleted.isDeleted(position) && !deletedBefore.isDeleted(position), isPartitionedRLI));
+    }
+    checkState(deletes.size() == writeStat.getNumDeletes(), () -> "The deletion vectors of file group " + writeStat.getFileId()
+        + " delete " + deletes.size() + " rows instead of the " + writeStat.getNumDeletes() + " the write deleted");
+    return deletes.iterator();
+  }
+
+  /**
+   * Generates RLI Metadata delete records for the rows of a replaced base file that its deletion vector does not delete.
+   * The key of a deleted row can be in another file group by now.
+   */
+  public static Iterator<HoodieRecord> generateRLIMetadataHoodieRecordsForReplacedBaseFile(String partition,
+                                                                                           StoragePath dataFilePath,
+                                                                                           DeletionVectorRef deletionVector,
+                                                                                           DeletionVectorSupport support,
+                                                                                           HoodieStorage storage,
+                                                                                           boolean isPartitionedRLI) {
+    DeletedPositions deleted = readDeletedPositions(deletionVector, support, storage);
+    return createRecordIndexDeletes(storage, dataFilePath, partition, position -> !deleted.isDeleted(position), isPartitionedRLI).iterator();
+  }
+
+  private static List<HoodieRecord> createRecordIndexDeletes(HoodieStorage storage, StoragePath dataFilePath, String partition,
+                                                             LongPredicate positionFilter, boolean isPartitionedRLI) {
+    FileFormatUtils fileFormatUtils = HoodieIOFactory.getIOFactory(storage).getFileFormatUtils(HoodieFileFormat.PARQUET);
+    List<HoodieRecord> deletes = new ArrayList<>();
+    try (ClosableIterator<HoodieKey> keys = fileFormatUtils.getHoodieKeyIterator(storage, dataFilePath, Option.empty(), Option.of(partition))) {
+      for (long position = 0; keys.hasNext(); position++) {
+        HoodieKey key = keys.next();
+        if (positionFilter.test(position)) {
+          deletes.add(HoodieMetadataPayload.createRecordIndexDelete(key.getRecordKey(), partition, isPartitionedRLI));
+        }
+      }
+    }
+    return deletes;
+  }
+
+  private static DeletedPositions readDeletedPositions(DeletionVectorRef ref, DeletionVectorSupport support, HoodieStorage storage) {
+    return ref.deletesAllRows() ? position -> true : support.read(storage, ref);
   }
 
   private static Set<String> getRecordKeysFromBaseFile(HoodieStorage storage, String basePath, String partition, String fileName, boolean generateRecordKeys) {

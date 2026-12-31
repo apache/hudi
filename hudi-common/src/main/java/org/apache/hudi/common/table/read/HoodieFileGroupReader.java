@@ -19,6 +19,9 @@
 
 package org.apache.hudi.common.table.read;
 
+import org.apache.hudi.common.DeletedPositions;
+import org.apache.hudi.common.DeletionVectorRef;
+import org.apache.hudi.common.DeletionVectorSupport;
 import org.apache.hudi.common.config.HoodieReaderConfig;
 import org.apache.hudi.common.config.RecordMergeMode;
 import org.apache.hudi.common.config.TypedProperties;
@@ -45,10 +48,12 @@ import org.apache.hudi.common.util.HoodieStorageUtils;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.ValidationUtils;
 import org.apache.hudi.common.util.collection.ClosableIterator;
+import org.apache.hudi.common.util.collection.CloseableFilterIterator;
 import org.apache.hudi.common.util.collection.CloseableMappingIterator;
 import org.apache.hudi.common.util.collection.EmptyIterator;
 import org.apache.hudi.common.util.collection.Pair;
 import org.apache.hudi.exception.HoodieIOException;
+import org.apache.hudi.exception.HoodieNotSupportedException;
 import org.apache.hudi.metadata.HoodieTableMetadata;
 import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StoragePath;
@@ -67,6 +72,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.UnaryOperator;
 import java.util.stream.Stream;
 
@@ -115,7 +121,13 @@ public final class HoodieFileGroupReader<T> implements HoodieRecordReader<T> {
    * next record of the base file.
    */
   private final FormatMetaColumnHandler<T> formatMetaColumnHandler;
+  // Reads the deletion vector of the base file; may be null when no deleted row has to be read
+  private final DeletionVectorSupport deletionVectorSupport;
 
+  /**
+   * @param deletionVector the deletion vector of the base file as resolved by the caller, empty when it has none; left
+   *                       unset when the caller did not resolve it, which a table with deletion vectors refuses
+   */
   @Builder(setterPrefix = "with")
   private HoodieFileGroupReader(
       HoodieReaderContext<T> readerContext,
@@ -139,7 +151,9 @@ public final class HoodieFileGroupReader<T> implements HoodieRecordReader<T> {
       Boolean sortOutput,
       Option<BaseFileUpdateCallback<T>> fileGroupUpdateCallback,
       FileGroupRecordBufferLoader<T> recordBufferLoader,
-      Option<FormatMetaColumnHandler<T>> formatMetaColumnHandler) {
+      Option<FormatMetaColumnHandler<T>> formatMetaColumnHandler,
+      Option<DeletionVectorRef> deletionVector,
+      DeletionVectorSupport deletionVectorSupport) {
 
     // Validations
     ValidationUtils.checkArgument(readerContext != null, "Reader context is required");
@@ -218,6 +232,7 @@ public final class HoodieFileGroupReader<T> implements HoodieRecordReader<T> {
         .partitionPath(partitionPath)
         .start(start)
         .length(length)
+        .deletionVector(deletionVector)
         .build();
 
     // Initialize fields
@@ -242,6 +257,25 @@ public final class HoodieFileGroupReader<T> implements HoodieRecordReader<T> {
     boolean isSkipMerge = ConfigUtils.getStringWithAltKeys(props, HoodieReaderConfig.MERGE_TYPE, true).equalsIgnoreCase(HoodieReaderConfig.REALTIME_SKIP_MERGE);
     readerContext.setShouldMergeUseRecordPosition(readerParameters.shouldUseRecordPosition() && !isSkipMerge && readerContext.getHasLogFiles() && inputSplit.isParquetBaseFile());
     readerContext.setHasBootstrapBaseFile(inputSplit.getBaseFileOption().flatMap(HoodieBaseFile::getBootstrapBaseFile).isPresent());
+    boolean filtersDeletedRows = inputSplit.getDeletionVector().isPresent() && !inputSplit.getDeletionVector().get().deletesAllRows();
+    if (inputSplit.getDeletionVector().isPresent()) {
+      ValidationUtils.checkArgument(!readerContext.getHasBootstrapBaseFile(), "A deletion vector cannot be applied to a bootstrap base file");
+    }
+    if (tableConfig.isDeletionVectorsEnabled() && inputSplit.getBaseFileOption().isPresent() && deletionVector == null) {
+      // The deletes of the base file may live only in its deletion vector, which the caller did not resolve
+      throw new HoodieNotSupportedException("Table " + tablePath + " has " + HoodieTableConfig.DELETION_VECTORS_ENABLE.key()
+          + "=true and base file " + inputSplit.getBaseFileOption().get().getPath() + " is read without resolving its deletion vector");
+    }
+    if (filtersDeletedRows) {
+      ValidationUtils.checkArgument(deletionVectorSupport != null, "Reading a deletion vector needs the deletion vector support of the table format");
+      // A reader without a row index tells the position of a row only if it skips no row, such as by row group statistics
+      ValidationUtils.checkArgument(inputSplit.isParquetBaseFile() && (readerContext.getRecordContext().supportsParquetRowIndex()
+              || (readerContext.returnsAllRowsInFileOrder() && inputSplit.getStart() == 0)),
+          () -> "The rows a deletion vector deletes are skipped by their Parquet row index, or by their order if the reader returns every row of"
+              + " the whole Parquet base file, and this reader does neither for " + inputSplit.getBaseFileOption().get().getPath());
+    }
+    this.deletionVectorSupport = deletionVectorSupport;
+    readerContext.setFiltersDeletedRowsByRowIndex(filtersDeletedRows && readerContext.getRecordContext().supportsParquetRowIndex());
     readerContext.setSchemaHandler(readerContext.getRecordContext().supportsParquetRowIndex()
         ? new ParquetRowIndexBasedSchemaHandler<>(readerContext, dataSchema, requestedSchema, internalSchemaOpt, props, tableState)
         : new FileGroupReaderSchemaHandler<>(readerContext, dataSchema, requestedSchema, internalSchemaOpt, props, tableState));
@@ -324,10 +358,15 @@ public final class HoodieFileGroupReader<T> implements HoodieRecordReader<T> {
         readerContext.getSchemaHandler().getRequiredSchema(), readerContext.getRecordContext(), orderingFieldNames);
 
     HoodieBaseFile baseFile = inputSplit.getBaseFileOption().get();
+    if (inputSplit.getDeletionVector().map(DeletionVectorRef::deletesAllRows).orElse(false)) {
+      return new EmptyIterator<>();
+    }
     if (baseFile.getBootstrapBaseFile().isPresent()) {
       return makeBootstrapBaseFileIterator(baseFile);
     }
 
+    // Read before the base file is opened, so a failed read leaves no open file behind
+    Option<DeletedPositions> deletedPositions = inputSplit.getDeletionVector().map(ref -> deletionVectorSupport.read(storage, ref));
     StoragePathInfo baseFileStoragePathInfo = baseFile.getPathInfo();
     final ClosableIterator<T> recordIterator;
     if (baseFileStoragePathInfo != null) {
@@ -343,11 +382,37 @@ public final class HoodieFileGroupReader<T> implements HoodieRecordReader<T> {
     }
     // Resolved before any filter applies, as the values are resolved from the position of a record in the base file,
     // which needs every record of the file: the read must not push predicates down or skip row groups
-    ClosableIterator<T> baseFileRecords = formatMetaColumnHandler == null ? recordIterator
+    ClosableIterator<T> resolvedRecords = formatMetaColumnHandler == null ? recordIterator
         : formatMetaColumnHandler.resolveBaseFileRecords(recordIterator, readerContext.getSchemaHandler().getRequiredSchema());
+    ClosableIterator<T> baseFileRecords = deletedPositions.isPresent() ? skipDeletedRows(resolvedRecords, deletedPositions.get()) : resolvedRecords;
     return readerContext.getInstantRange().isPresent()
         ? readerContext.applyInstantRangeFilter(baseFileRecords)
         : baseFileRecords;
+  }
+
+  /**
+   * Skips the records of the base file whose position the deletion vector of the base file deletes: their Parquet row
+   * index, or their ordinal for a reader without one, which then returns every row of the file in order. The rows are
+   * skipped before the base file records merge with the log records, so a log record of a deleted row reads as an
+   * insert: the deletion vector deletes the row as the base file wrote it, before any update in the log files.
+   */
+  private ClosableIterator<T> skipDeletedRows(ClosableIterator<T> baseFileRecords, DeletedPositions deletedPositions) {
+    HoodieSchema requiredSchema = readerContext.getSchemaHandler().getRequiredSchema();
+    boolean hasRowIndex = readerContext.isFiltersDeletedRowsByRowIndex();
+    AtomicLong ordinal = new AtomicLong();
+    return new CloseableFilterIterator<>(baseFileRecords, record -> {
+      long position = hasRowIndex ? readerContext.getRecordContext()
+          .extractRecordPosition(record, requiredSchema, PositionBasedFileGroupRecordBuffer.ROW_INDEX_TEMPORARY_COLUMN_NAME, -1L)
+          : ordinal.getAndIncrement();
+      boolean deleted = deletedPositions.isDeleted(position);
+      if (deleted) {
+        if (recordBuffer != null) {
+          recordBuffer.onSkippedBaseRecord();
+        }
+        fileGroupUpdateCallback.ifPresent(BaseFileUpdateCallback::onDeletedByDeletionVector);
+      }
+      return !deleted;
+    });
   }
 
   private ClosableIterator<T> makeBootstrapBaseFileIterator(HoodieBaseFile baseFile) throws IOException {
@@ -568,6 +633,8 @@ public final class HoodieFileGroupReader<T> implements HoodieRecordReader<T> {
     Option<HoodieBaseFile> baseFile = inputSplit.getBaseFileOption();
     return !skipMerge
         && (!baseFile.isPresent() || (inputSplit.isParquetBaseFile() && !baseFile.get().getBootstrapBaseFile().isPresent()))
+        // Base file batches are read without the deletion vector, which only the row-based read applies
+        && !inputSplit.getDeletionVector().isPresent()
         && !readerContext.getInstantRange().isPresent()
         && !readerParameters.isEmitDeletes()
         && !readerParameters.isSortOutputs()
@@ -702,10 +769,13 @@ public final class HoodieFileGroupReader<T> implements HoodieRecordReader<T> {
    * {@link HoodieReaderContext#getShouldMergeUseRecordPosition()} is true after this call, and by record key
    * otherwise.
    * The map is valid until this reader is closed, and this reader is not iterated after this call.
-   * A reader built with {@link FileGroupRecordBufferLoader#createReusable} is rejected.
+   * A reader built with {@link FileGroupRecordBufferLoader#createReusable}, or for a file slice with a deletion vector, is
+   * rejected.
    */
   public Map<Serializable, BufferedRecord<T>> getLogRecordsByPositionOrKey() throws IOException {
     ValidationUtils.checkState(recordBuffer == null && baseFileIterator == null, "The log records of this reader are already read");
+    // the caller merges the log records into base file rows it reads itself, which would not skip the deleted rows
+    ValidationUtils.checkArgument(!inputSplit.getDeletionVector().isPresent(), "Log records are not returned for a file slice with a deletion vector");
     ValidationUtils.checkArgument(!readerParameters.isSortOutputs(), "Log records are not returned for sorted output");
     // the reusable loader shares one map of log records across readers, and its buffers do not expose that map
     ValidationUtils.checkArgument(!(recordBufferLoader instanceof ReusableFileGroupRecordBufferLoader),

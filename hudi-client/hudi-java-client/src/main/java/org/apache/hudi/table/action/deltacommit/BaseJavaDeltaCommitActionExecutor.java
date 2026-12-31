@@ -83,7 +83,7 @@ abstract class BaseJavaDeltaCommitActionExecutor<T> extends BaseJavaCommitAction
       if (table.requireSortedRecords()) {
         recordItr = sortRecordsByRecordKey(recordItr);
       }
-      HoodieAppendHandle<?, ?, ?, ?> appendHandle = new AppendHandleFactory()
+      HoodieAppendHandle<?, ?, ?, ?> appendHandle = new AppendHandleFactory(deletionVectors)
           .create(config, instantTime, table, partitionPath, fileId, recordItr, taskContextSupplier);
       appendHandle.doAppend();
       return Collections.singletonList(appendHandle.close()).iterator();

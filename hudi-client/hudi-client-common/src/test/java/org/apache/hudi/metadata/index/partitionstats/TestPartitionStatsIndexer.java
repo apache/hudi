@@ -48,6 +48,7 @@ import org.mockito.MockedStatic;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -91,6 +92,13 @@ class TestPartitionStatsIndexer {
     writeStat.setPartitionPath("p1");
     writeStat.setPath("p1/new.parquet");
     commit.addWriteStat("p1", writeStat);
+    // Writes that added no file have no path. They add nothing to the statistics of p1 and leave those of p2 as they are.
+    for (String partition : Arrays.asList("p1", "p2")) {
+      HoodieWriteStat noFileAdded = new HoodieWriteStat();
+      noFileAdded.setPartitionPath(partition);
+      noFileAdded.setFileId("f1");
+      commit.addWriteStat(partition, noFileAdded);
+    }
     Map<String, HoodieSchema> columns = new HashMap<>();
     columns.put("age", HoodieSchema.create(HoodieSchemaType.INT));
     columns.put("name", HoodieSchema.create(HoodieSchemaType.STRING));
@@ -122,6 +130,7 @@ class TestPartitionStatsIndexer {
 
       List<HoodieRecord> records = PartitionStatsIndexer.convertMetadataToPartitionStatsRecords(
           commit, "002", engineContext, writeConfig, metaClient, tableMetadata, metadataConfig, Option.empty(), false).collectAsList();
+      assertEquals(columns.size(), records.size());
       Map<String, HoodieMetadataColumnStats> result = records.stream()
           .map(record -> ((HoodieMetadataPayload) record.getData()).getColumnStatMetadata().get())
           .collect(Collectors.toMap(HoodieMetadataColumnStats::getColumnName, stats -> stats));

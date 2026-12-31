@@ -21,6 +21,7 @@ package org.apache.hudi.client;
 
 import org.apache.hudi.common.data.HoodieData;
 import org.apache.hudi.common.engine.HoodieEngineContext;
+import org.apache.hudi.common.model.HoodieWriteStat;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.data.HoodieJavaRDD;
@@ -30,6 +31,7 @@ import org.apache.hudi.table.HoodieTable;
 import org.apache.hudi.testutils.SparkClientFunctionalTestHarness;
 
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
@@ -37,6 +39,7 @@ import org.junit.jupiter.params.provider.MethodSource;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -81,6 +84,28 @@ public class TestSparkStreamingMetadataWriteHandler extends SparkClientFunctiona
     HoodieData<WriteStatus> allWriteStatuses = metadataWriteHandler.streamWriteToMetadataTable(mockHoodieTable, dataTableWriteStatus, "00001",
         coalesceDividentForDataTableWrites);
     assertEquals(Math.max(1, numDataTableWriteStatuses / coalesceDividentForDataTableWrites) + numMdtWriteStatus, allWriteStatuses.getNumPartitions());
+  }
+
+  @Test
+  void testCoalesceWriteStatusWithoutPath() {
+    List<WriteStatus> writeStatuses = new ArrayList<>();
+    for (String path : new String[] {"p1/f1.parquet", null}) {
+      HoodieWriteStat stat = new HoodieWriteStat();
+      stat.setFileId("f" + (writeStatuses.size() + 1));
+      stat.setPath(path);
+      WriteStatus writeStatus = new WriteStatus();
+      writeStatus.setStat(stat);
+      writeStatuses.add(writeStatus);
+    }
+    HoodieTableMetadataWriter mdtWriter = mock(HoodieTableMetadataWriter.class);
+    when(mdtWriter.streamWriteToMetadataPartitions(any(), any())).thenReturn(HoodieJavaRDD.of(jsc().<WriteStatus>emptyRDD()));
+
+    // Two partitions after the coalesce, since a single one does not look at the key
+    List<WriteStatus> result = new MockSparkStreamingMetadataWriteHandler(mdtWriter).streamWriteToMetadataTable(
+        mockHoodieTable, HoodieJavaRDD.of(jsc().parallelize(writeStatuses, 2)), "00001", 1).collectAsList();
+
+    assertEquals(Arrays.asList("f1", "f2"),
+        result.stream().map(status -> status.getStat().getFileId()).sorted().collect(Collectors.toList()));
   }
 
   private HoodieData<WriteStatus> mockWriteStatuses(int size) {

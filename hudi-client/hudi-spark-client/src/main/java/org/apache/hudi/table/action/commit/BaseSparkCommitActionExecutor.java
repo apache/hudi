@@ -246,6 +246,7 @@ public abstract class BaseSparkCommitActionExecutor<T> extends
 
     WorkloadProfile workloadProfile = prepareWorkloadProfile(inputRecordsWithClusteringUpdate);
     validateNoPositionalDeletesUnderPendingCompaction(workloadProfile);
+    resolveDeletionVectors(workloadProfile);
     Long sourceReadAndIndexDurationMs = null;
     if (sourceReadAndIndexTimer.isPresent()) {
       sourceReadAndIndexDurationMs = sourceReadAndIndexTimer.get().endTimer();

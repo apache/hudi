@@ -70,6 +70,7 @@ import org.apache.hudi.metadata.HoodieTableMetadataUtil;
 import org.apache.hudi.storage.StorageConfiguration;
 import org.apache.hudi.table.HoodieTable;
 import org.apache.hudi.table.action.HoodieWriteMetadata;
+import org.apache.hudi.table.action.TableServiceDeletionVectors;
 import org.apache.hudi.table.action.compact.CompactHelpers;
 import org.apache.hudi.table.action.rollback.RollbackUtils;
 import org.apache.hudi.table.marker.WriteMarkersFactory;
@@ -412,6 +413,7 @@ public abstract class BaseHoodieTableServiceClient<I, T, O> extends BaseHoodieCl
           WriterHeartbeatUtils.abortIfHeartbeatExpired(compactionCommitTime, table, heartbeatClient, config);
         }
         preCommit(metadata, false);
+        TableServiceDeletionVectors.validateCompactionCommit(table.getMetaClient(), metadata, compactionCommitTime);
         finalizeWrite(table, compactionCommitTime, writeStats);
         // commit to data table after committing to metadata table.
         writeToMetadataTable(table, compactionCommitTime, metadata, partialMetadataWriteStats);
@@ -625,6 +627,7 @@ public abstract class BaseHoodieTableServiceClient<I, T, O> extends BaseHoodieCl
       if (isPreCommitConflictResolutionRequired() || !config.getRollingMetadataKeys().isEmpty()) {
         preCommit(replaceCommitMetadata, isPreCommitConflictResolutionRequired());
       }
+      TableServiceDeletionVectors.validateClusteringCommit(table.getMetaClient(), replaceCommitMetadata, clusteringInstant);
       // Update table's metadata (table)
       writeToMetadataTable(table, clusteringInstant.requestedTime(), replaceCommitMetadata, partialMetadataWriteStats);
 

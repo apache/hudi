@@ -64,6 +64,8 @@ class IncrementalRelationV1(val sqlContext: SQLContext,
 
   private val log = LoggerFactory.getLogger(classOf[IncrementalRelationV1])
 
+  HoodieBaseRelation.refuseDeletionVectors(metaClient, "The incremental read")
+
   val skeletonSchema: StructType = HoodieSparkUtils.getMetaSchema
   private val basePath = metaClient.getBasePath
   // TODO : Figure out a valid HoodieWriteConfig

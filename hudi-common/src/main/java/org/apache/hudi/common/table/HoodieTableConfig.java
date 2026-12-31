@@ -260,6 +260,15 @@ public class HoodieTableConfig extends HoodieConfig {
       .defaultValue(NativeTableFormat.TABLE_FORMAT)
       .withDocumentation("Table format name used when writing to the table.");
 
+  public static final ConfigProperty<Boolean> DELETION_VECTORS_ENABLE = ConfigProperty
+      .key("hoodie.table.deletion.vectors.enable")
+      .defaultValue(false)
+      .sinceVersion("1.3.0")
+      .withDocumentation("Whether the deletes of the table live in the deletion vectors of its table format rather than "
+          + "in log files. Every reader and writer must apply them, so it is a table property. It requires table version "
+          + "10, a merge-on-read table with Parquet base files and the default storage layout, and a table format that "
+          + "supports deletion vectors (" + TABLE_FORMAT.key() + "). Once on, it cannot be turned off.");
+
   public static final ConfigProperty<RecordMergeMode> RECORD_MERGE_MODE = ConfigProperty
       .key("hoodie.record.merge.mode")
       .defaultValue((RecordMergeMode) null,
@@ -449,7 +458,9 @@ public class HoodieTableConfig extends HoodieConfig {
       KEY_GENERATOR_TYPE.key(),
       // records what the data of a table at any version carries, so it must survive on older versions too
       COMPLEX_KEYGEN_ENCODING.key(),
-      TIMESTAMP_PARTITION_FRACTIONAL_SECONDS.key()
+      TIMESTAMP_PARTITION_FRACTIONAL_SECONDS.key(),
+      // a reader of an older table that ignored it would return the rows its deletion vectors delete
+      DELETION_VECTORS_ENABLE.key()
   ));
 
   public static final ConfigProperty<String> TABLE_CHECKSUM = ConfigProperty
@@ -587,6 +598,27 @@ public class HoodieTableConfig extends HoodieConfig {
     recoverIfNeeded(storage, cfgPath, backupCfgPath);
   }
 
+  /**
+   * Fails, before anything is written, when the modified config turns on deletion vectors for a table that cannot hold
+   * them, so the table can still be loaded, or turns them off once they are on.
+   */
+  private static void checkModifiable(TypedProperties props, Properties modifyProps, BiConsumer<Properties, Properties> propsToUpdate,
+                                      Set<String> propsToDelete) {
+    HoodieTableConfig current = new HoodieTableConfig();
+    current.getProps().putAll(props);
+    HoodieTableConfig modified = new HoodieTableConfig();
+    modified.getProps().putAll(props);
+    propsToUpdate.accept(modified.getProps(), modifyProps);
+    propsToDelete.forEach(propToDelete -> modified.getProps().remove(propToDelete));
+    if (current.isDeletionVectorsEnabled() && !modified.isDeletionVectorsEnabled()) {
+      // a slice whose deletes live only in its deletion vector would get its deleted rows back from the next compaction
+      throw new HoodieException("Cannot turn off " + DELETION_VECTORS_ENABLE.key() + " once it is on");
+    }
+    if (modified.isDeletionVectorsEnabled()) {
+      modified.getTableFormat(modified.getTimelineLayoutVersion().orElse(TimelineLayoutVersion.CURR_LAYOUT_VERSION));
+    }
+  }
+
   private static void modify(HoodieStorage storage, StoragePath metadataFolder, Properties modifyProps, BiConsumer<Properties, Properties> propsToUpdate,
                              Set<String> propsToDelete) {
     StoragePath cfgPath = new StoragePath(metadataFolder, HOODIE_PROPERTIES_FILE);
@@ -597,6 +629,7 @@ public class HoodieTableConfig extends HoodieConfig {
 
       // 1. Read the existing config
       TypedProperties props = fetchConfigs(storage, metadataFolder, HOODIE_PROPERTIES_FILE, HOODIE_PROPERTIES_FILE_BACKUP, MAX_READ_RETRIES, READ_RETRY_DELAY_MSEC);
+      checkModifiable(props, modifyProps, propsToUpdate, propsToDelete);
 
       // 2. backup the existing properties.
       try (OutputStream out = storage.create(backupCfgPath, false)) {
@@ -862,14 +895,38 @@ public class HoodieTableConfig extends HoodieConfig {
       for (HoodieTableFormat tableFormatImpl : loader) {
         if (tableFormat.equalsIgnoreCase(tableFormatImpl.getName())) {
           tableFormatImpl.init(props);
-          return tableFormatImpl;
+          return checkDeletionVectorsSupported(tableFormatImpl);
         }
         foundFormats.add(tableFormatImpl.getName());
       }
       throw new HoodieException(String.format("Table format '%s' set by %s matches none of the table formats found %s; "
           + "add the jar that provides it to the classpath", tableFormat, TABLE_FORMAT.key(), foundFormats));
     }
-    return new NativeTableFormat(layoutVersion);
+    return checkDeletionVectorsSupported(new NativeTableFormat(layoutVersion));
+  }
+
+  private HoodieTableFormat checkDeletionVectorsSupported(HoodieTableFormat tableFormat) {
+    if (isDeletionVectorsEnabled()) {
+      if (!getTableVersion().greaterThanOrEquals(HoodieTableVersion.TEN)) {
+        throw new HoodieException(DELETION_VECTORS_ENABLE.key() + " requires table version 10, the table has version "
+            + getTableVersion().versionCode());
+      }
+      if (getTableType() != HoodieTableType.MERGE_ON_READ) {
+        throw new HoodieException(DELETION_VECTORS_ENABLE.key() + " requires a merge-on-read table, the table is " + getTableType());
+      }
+      if (getBaseFileFormat() != HoodieFileFormat.PARQUET) {
+        throw new HoodieException(DELETION_VECTORS_ENABLE.key() + " requires Parquet base files, the table has " + getBaseFileFormat());
+      }
+      if (isLSMTreeStorageLayout()) {
+        throw new HoodieException(DELETION_VECTORS_ENABLE.key() + " requires the default storage layout, the table has "
+            + getTableStorageLayout().configValue());
+      }
+      if (!tableFormat.getDeletionVectorSupport().isPresent()) {
+        throw new HoodieException(DELETION_VECTORS_ENABLE.key() + " requires a table format that supports deletion vectors, "
+            + tableFormat.getName() + " does not");
+      }
+    }
+    return tableFormat;
   }
 
   /**
@@ -1381,6 +1438,13 @@ public class HoodieTableConfig extends HoodieConfig {
 
   public boolean isCDCEnabled() {
     return getBooleanOrDefault(CDC_ENABLED);
+  }
+
+  /**
+   * Whether the deletes of the table live in the deletion vectors of its table format, see {@link #DELETION_VECTORS_ENABLE}.
+   */
+  public boolean isDeletionVectorsEnabled() {
+    return getBooleanOrDefault(DELETION_VECTORS_ENABLE);
   }
 
   public HoodieCDCSupplementalLoggingMode cdcSupplementalLoggingMode() {

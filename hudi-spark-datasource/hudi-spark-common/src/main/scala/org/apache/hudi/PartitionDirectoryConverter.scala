@@ -29,7 +29,7 @@ object PartitionDirectoryConverter extends SparkAdapterSupport {
   /**
    * Converts the file slices of one partition into partition directories.
    *
-   * File slices that are read as a whole (with log files or a bootstrap base) each get their own
+   * File slices that are read as a whole (with log files, a bootstrap base or a deletion vector) each get their own
    * directory whose partition values carry only that slice, so that a task is shipped just the slice
    * it reads. Base-file-only slices need no such mapping and share a single directory per partition,
    * so that consumers of the file index see one entry per partition for the common copy-on-write case.
@@ -60,9 +60,7 @@ object PartitionDirectoryConverter extends SparkAdapterSupport {
     }
   }
 
-  private def shouldReadAsFileSlice(fileSlice: FileSlice): Boolean = {
-    fileSlice.hasLogFiles || fileSlice.hasBootstrapBase
-  }
+  private def shouldReadAsFileSlice(fileSlice: FileSlice): Boolean = fileSlice.requiresFileGroupReader
 
   /**
    * Generates a delegate file for the file slice, which spark uses to optimize rdd partition parallelism based on data such as file size
