@@ -231,7 +231,7 @@ Emit the concrete OCC block from config-templates.md → Concurrency for the dep
 **Triggered when:** the Glue sync tool is selected AND commit cadence is hourly or faster.
 
 **Message:**
-> "Glue sync writes a new catalog version on every commit by default. At your cadence that's roughly `<commits/day>` versions a day for a table whose schema mostly isn't changing. Setting `hoodie.datasource.meta_sync.condition.sync=true` syncs only when the schema or partitions actually change, which is what you want for a steady pipeline."
+> "Glue sync updates the catalog table on every commit by default. At your cadence that's roughly `<commits/day>` updates a day for a table whose schema mostly isn't changing. Glue keeps no old version for them unless `hoodie.datasource.meta.sync.glue.skip_table_archive` was set to `false`. Setting `hoodie.datasource.meta_sync.condition.sync=true` syncs only when the schema or partitions actually change, which is what you want for a steady pipeline."
 
 **When fires:** immediately on selecting Glue, with the commits-per-day figure computed from the answered cadence rather than left abstract. Not a hard block.
 
@@ -240,7 +240,7 @@ Emit the concrete OCC block from config-templates.md → Concurrency for the dep
 **Triggered when:** any catalog sync is enabled.
 
 **Message:**
-> "One operational note: a sync failure doesn't fail the write. The commit succeeds and the catalog quietly falls behind, so readers see a stale schema — or miss new partitions — with nothing in the writer's logs pointing at it. Worth an alert on sync errors, and worth knowing that 'the table looks wrong in Athena' usually means the catalog, not the data."
+> "One operational note: catalog sync runs after the commit. If it fails, the job reports an error, but the data is already written. Until a sync succeeds, readers see a stale schema or miss new partitions. Run the sync again rather than the write, and set an alert on sync errors. It also helps to know that 'the table looks wrong in Athena' usually means the catalog, not the data."
 
 **When fires:** once, at catalog-sync derivation. Informational — it belongs in the ADR's operational playbook rather than the dialogue's critical path.
 

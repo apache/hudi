@@ -739,11 +739,12 @@ Hudi detects the Polaris catalog and delegates table registration to it; the def
 `org.apache.polaris.spark.SparkCatalog`, so `hoodie.spark.polaris.catalog.class` needs setting
 only for a custom implementation.
 
-### MOR registers two tables
+### MOR registers three tables
 
-A MOR table with catalog sync produces `<table>_ro` (base files only — cheaper, staler) and
-`<table>_rt` (merges log files — current, slower). Name **both** in the ADR and say which
-consumers should use which; pointing a consumer at the wrong suffix gives stale data or
+A MOR table with catalog sync produces `<table>_ro` (base files only — cheaper, staler),
+`<table>_rt` (merges log files — current, slower) and `<table>`, which reads the same as `_rt`.
+Name them in the ADR and say which consumers should use which; pointing a consumer at the wrong
+name gives stale data or
 unexpected latency with no error either way. `--skip-ro-suffix` on the standalone sync tool
 suppresses the `_ro` suffix, which exists for backward compatibility and should not be a
 default choice.

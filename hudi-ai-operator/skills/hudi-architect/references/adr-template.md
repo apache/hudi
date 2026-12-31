@@ -91,7 +91,7 @@ metadata_table: enabled
 catalog_sync: none                  # or: hms / glue / bigquery (+ datahub)
 # when synced, also record:
 #   database + table registered
-#   for MOR: both <table>_ro and <table>_rt, and which consumers use which
+#   for MOR: <table>, <table>_ro and <table>_rt, and which consumers use which
 concurrency: SINGLE_WRITER          # or OPTIMISTIC_CONCURRENCY_CONTROL / NON_BLOCKING_CONCURRENCY_CONTROL
 # when multi-writer, also record:
 #   writers: <inventory>
@@ -137,7 +137,7 @@ Structured table listing every one-way decision:
 | Partition column(s) + granularity | Fixed at table creation — including the choice to be unpartitioned | New table + full data rewrite (no ALTER path) | If dominant read filter shifts, or projected size crosses ~500GB while unpartitioned |
 | Record key column(s) | Cannot change | Table rewrite | If key semantic changes |
 | Bucket count (BUCKET index only) | Fixed at creation | Table rewrite | If key cardinality outgrows the bucket count |
-| RLI file-group count (RLI only) | Fixed when the index initializes | Table rewrite | If record count approaches the sized projection |
+| RLI file-group count (RLI only) | Fixed when the index initializes | Drop and rebuild the index | If record count approaches the sized projection |
 | ...include only decisions relevant to this design... |
 
 **Concurrency mode is NOT a durable decision — but NBCC eligibility is.** `hoodie.write.concurrency.mode` can be changed on a live table, so it does not belong in this table. What does, when the design is NBCC, is the bucket count that makes NBCC legal at all: NBCC requires MOR + simple bucket index, and the bucket count is fixed at creation. Record it as the bucket-count row, and note in §5 that the concurrency mode is riding on a durable decision even though the mode itself is switchable. Never let this reasoning run backwards — reshaping a table to make NBCC possible trades a reversible choice for an irreversible one.
