@@ -41,12 +41,17 @@ COLUMNS = ["key", "value", "scope", "source_format", "line", "effective", "redac
 MAX_BYTES = 1 << 20
 FORMATS = ("auto", "properties", "spark-submit", "sql-set", "flink-with", "json")
 FLINK_PAIR = re.compile(r"'((?:[^']|'')+)'\s*=\s*'((?:[^']|'')*)'")
-# A clause that holds options: WITH of a table, or the OPTIONS hint of one use of a table.
-FLINK_TOKEN = re.compile(FLINK_PAIR.pattern + r"|'(?:[^']|'')*'|`[^`]*`|"
-                         r"(?P<clause>\b(?i:WITH|OPTIONS)\s*\()")
-# A SQL comment, or quoted text, in which -- and /* start none. /*+ starts a hint.
-SQL_COMMENT = re.compile(r"'(?:[^']|'')*'|`[^`]*`|\"[^\"]*\"|(?P<comment>--[^\n]*|"
-                         r"/\*(?!\+).*?(?:\*/|\Z))", re.DOTALL)
+# WITH of a table, OPTIONS of a hint, or SET of ALTER TABLE.
+_CLAUSE = r"(?P<clause>\b(?i:WITH|OPTIONS|SET)\s*\()"
+_COMMENT = r"--[^\n]*|/\*(?!\+)(?s:.*?)(?:\*/|\Z)"     # /*+ starts a hint
+# Outside a clause the text can be prose or code, whose apostrophes open no string. A pair there
+# is a session setting: SET 'key' = 'value'.
+_PLAIN_PAIR = r"'(?P<key>[\w.\-]{1,200})'\s*=\s*'"
+FLINK_OUTSIDE = re.compile(r"(?P<comment>" + _COMMENT + r")|`[^`\n(]*`|" + _PLAIN_PAIR +
+                           r"(?P<value>(?:[^']|'')*)'|" + _CLAUSE + r"|(?P<quote>')|\n")
+# In a clause: an option, other quoted text, a comment of SQL or of the code around it, the end.
+FLINK_INSIDE = re.compile(FLINK_PAIR.pattern + r"|'(?:[^']|'')*'|(?P<comment>" + _COMMENT +
+                          r"|//[^\n]*|#[^\n]*)|(?P<end>[);])|" + _CLAUSE)
 SQL_SET = re.compile(r"^\s*SET\s+([^=\s]+)\s*=\s*(.*?)\s*$", re.IGNORECASE | re.DOTALL)
 # Keys that hold a credential without naming it a secret, beside the helper's secret keys.
 CREDENTIAL_KEY = re.compile(r"(?i)user[_.\-]?info|basic[_.\-]?auth|jaas[_.\-]?config")
@@ -84,7 +89,7 @@ def detect(text):
     if re.search(r"(^|\s)(--conf|--hoodie-conf|--props-override)(\s|=)", text) or \
             re.search(r"(?m)^\s*(spark-submit|spark-sql|pyspark)\b", text):
         return "spark-submit"
-    if FLINK_PAIR.search(text) and re.search(r"\bWITH\s*\(", text, re.IGNORECASE):
+    if re.search(_PLAIN_PAIR, text) and re.search(_CLAUSE, text):
         return "flink-with"
     if any(SQL_SET.match(s) for line in text.splitlines() for s in statements(line)):
         return "sql-set"
@@ -293,19 +298,35 @@ def parse_sql_set(text):
 
 
 def parse_flink_with(text):
-    """The options of every clause, as (key, value, line, clause). Commented-out options are not
-    read. An option of one table does not replace the same option of another."""
-    text = SQL_COMMENT.sub(lambda m: "\n" * m.group().count("\n") or " "
-                           if m.group("comment") else m.group(), text)
-    entries, line, counted, clause = [], 1, 0, 0
-    for m in FLINK_TOKEN.finditer(text):
+    """The options of every clause, as (key, value, line, clause), and the session settings, whose
+    clause is 0. An option of one table does not replace the same option of another. Quotes count
+    only inside a clause, so an apostrophe in the text around the SQL hides no option, and
+    commented-out options are not read."""
+    entries, line, counted, clause, clauses, open_quote, pos = [], 1, 0, 0, 0, False, 0
+
+    def add(offset, key, value):
+        nonlocal line, counted
+        line += text.count("\n", counted, offset)
+        counted = offset
+        entries.append((key.replace("''", "'"), value.replace("''", "'"), line, clause))
+
+    while m := (FLINK_INSIDE if clause else FLINK_OUTSIDE).search(text, pos):
+        pos = m.end()
         if m.group("clause"):
-            clause += 1
-        elif m.group(1) is not None:
-            line += text.count("\n", counted, m.start())
-            counted = m.start()
-            entries.append((m.group(1).replace("''", "'"), m.group(2).replace("''", "'"), line,
-                            clause))
+            clauses += 1
+            clause = clauses
+        elif clause:
+            if m.group("end"):
+                clause, open_quote = 0, False
+            elif m.group(1) is not None:
+                add(m.start(), m.group(1), m.group(2))
+        elif m.group("comment"):
+            if open_quote:
+                pos = m.start() + 2             # quoted text that holds -- or /*
+        elif m.group("key"):
+            add(m.start(), m.group("key"), m.group("value"))
+        else:                                   # a quote is followed within its line only
+            open_quote = m.group("quote") is not None and not open_quote
     return entries, []
 
 
@@ -424,10 +445,12 @@ def execute(args):
         warnings.append("%d entries skipped: the key is not a configuration name." % unnumbered)
     starts = {}
     for _, _, line, clause in entries:
-        starts.setdefault(clause, line)
+        if clause:
+            starts.setdefault(clause, line)
     if len(starts) > 1:
         warnings.append("The input has the options of %d clauses, whose first options are on lines "
-                        "%s. Each clause has its own effective rows."
+                        "%s. Each clause has its own effective rows; ALTER TABLE ... SET changes "
+                        "the options of the table it names."
                         % (len(starts), ", ".join(map(str, starts.values()))))
     last = {}
     for index, (key, _, _, clause) in enumerate(entries):
