@@ -20,6 +20,7 @@ package org.apache.hudi.table.action.cluster.strategy;
 
 import org.apache.hudi.avro.model.HoodieClusteringPlan;
 import org.apache.hudi.common.FormatMetaColumn;
+import org.apache.hudi.common.config.HoodieReaderConfig;
 import org.apache.hudi.common.config.TypedProperties;
 import org.apache.hudi.common.engine.HoodieEngineContext;
 import org.apache.hudi.common.engine.HoodieReaderContext;
@@ -141,6 +142,7 @@ public abstract class ClusteringExecutionStrategy<T, I, K, O> implements Seriali
     // Without this, reading source file groups with a CUSTOM merge mode fails to resolve the
     // configured merger (HUDI-18980). This mirrors the compaction read path.
     TypedProperties props = TypedProperties.copy(config.getProps());
+    props.setProperty(HoodieReaderConfig.MERGE_TYPE.key(), HoodieReaderConfig.REALTIME_PAYLOAD_COMBINE);
     // Don't pin SPILLABLE_MAP_BASE_PATH here: this runs on the driver, and props flow into
     // executor task closures, so a value resolved here (e.g. via FileIOUtils.getDefaultSpillableMapBasePath())
     // would apply to every executor regardless of its own local disks. Leaving it unset lets each

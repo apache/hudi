@@ -24,8 +24,12 @@ import org.apache.hudi.client.WriteClientTestUtils;
 import org.apache.hudi.client.WriteStatus;
 import org.apache.hudi.client.clustering.plan.strategy.JavaSizeBasedClusteringPlanStrategy;
 import org.apache.hudi.client.clustering.run.strategy.JavaSortAndSizeExecutionStrategy;
+import org.apache.hudi.common.config.HoodieReaderConfig;
 import org.apache.hudi.common.fs.FSUtils;
 import org.apache.hudi.common.model.HoodieCommitMetadata;
+import org.apache.hudi.common.model.HoodieFileFormat;
+import org.apache.hudi.common.model.HoodieKey;
+import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.model.WriteOperationType;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
@@ -40,6 +44,7 @@ import org.apache.hudi.config.HoodieClusteringConfig;
 import org.apache.hudi.config.HoodieCompactionConfig;
 import org.apache.hudi.config.HoodieWriteCommitCallbackConfig;
 import org.apache.hudi.config.HoodieWriteConfig;
+import org.apache.hudi.core.io.storage.HoodieIOFactory;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.hadoop.fs.HadoopFSUtils;
 import org.apache.hudi.hadoop.fs.RecordingLocalFileSystem;
@@ -62,6 +67,8 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Properties;
+import java.util.TreeMap;
 import java.util.function.BiConsumer;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
@@ -72,6 +79,7 @@ import static org.apache.hudi.testutils.GenericRecordValidationTestUtils.assertD
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -118,6 +126,85 @@ public class TestHoodieJavaClientOnMergeOnReadStorage extends HoodieJavaClientTe
     metaClient.reloadActiveTimeline();
     Map<String, GenericRecord> recordMap = GenericRecordValidationTestUtils.getRecordsMap(config, storageConf, dataGen);
     assertEquals(75, recordMap.size());
+  }
+
+  @Test
+  void testCompactionMergesRecordsWithSkipMergeInWriteConfig() throws Exception {
+    HoodieWriteConfig config = skipMergeConfig();
+    HoodieJavaWriteClient client = getHoodieWriteClient(config);
+    Map<String, String> expected = writeInsertsUpdatesAndDeletes(client);
+
+    compact(client);
+
+    assertEquals(expected, readBaseFileRows());
+  }
+
+  @Test
+  void testClusteringMergesRecordsWithSkipMergeInWriteConfig() throws Exception {
+    HoodieWriteConfig config = skipMergeConfig();
+    HoodieJavaWriteClient client = getHoodieWriteClient(config);
+    Map<String, String> expected = writeInsertsUpdatesAndDeletes(client);
+
+    Option<String> clusteringTime = client.scheduleClustering(Option.empty());
+    assertTrue(clusteringTime.isPresent());
+    client.cluster(clusteringTime.get(), true);
+
+    assertEquals(expected, readBaseFileRows());
+  }
+
+  private HoodieWriteConfig skipMergeConfig() {
+    Properties mergeType = new Properties();
+    mergeType.setProperty(HoodieReaderConfig.MERGE_TYPE.key(), HoodieReaderConfig.REALTIME_SKIP_MERGE);
+    return getConfigBuilder(HoodieTestDataGenerator.TRIP_EXAMPLE_SCHEMA, HoodieIndex.IndexType.SIMPLE)
+        .withCompactionConfig(HoodieCompactionConfig.newBuilder().withMaxNumDeltaCommitsBeforeCompaction(1).build())
+        .withClusteringConfig(HoodieClusteringConfig.newBuilder()
+            .withClusteringSortColumns("_row_key")
+            .withClusteringTargetPartitions(0)
+            .withClusteringPlanStrategyClass(JavaSizeBasedClusteringPlanStrategy.class.getName())
+            .withClusteringExecutionStrategyClass(JavaSortAndSizeExecutionStrategy.class.getName())
+            .build())
+        .withProps(mergeType)
+        .build();
+  }
+
+  private Map<String, String> writeInsertsUpdatesAndDeletes(HoodieJavaWriteClient client) throws Exception {
+    Map<String, String> riders = new TreeMap<>();
+    String insertTime = client.startCommit();
+    List<HoodieRecord> inserts = dataGen.generateInserts(insertTime, 20);
+    inserts.forEach(record -> riders.put(record.getRecordKey(), "rider-" + insertTime));
+    client.commit(insertTime, client.insert(inserts, insertTime));
+
+    String updateTime = client.startCommit();
+    List<HoodieRecord> updates = dataGen.generateUniqueUpdates(updateTime, 10);
+    updates.forEach(record -> riders.put(record.getRecordKey(), "rider-" + updateTime));
+    client.commit(updateTime, client.upsert(updates, updateTime));
+
+    String deleteTime = client.startCommit();
+    List<HoodieKey> deletes = dataGen.generateUniqueDeletes(5);
+    deletes.forEach(key -> riders.remove(key.getRecordKey()));
+    client.commit(deleteTime, client.delete(deletes, deleteTime));
+    return riders;
+  }
+
+  private void compact(HoodieJavaWriteClient client) {
+    Option<String> compactionTime = client.scheduleCompaction(Option.empty());
+    assertTrue(compactionTime.isPresent());
+    client.commitCompaction(compactionTime.get(), client.compact(compactionTime.get()), Option.empty());
+  }
+
+  private Map<String, String> readBaseFileRows() throws Exception {
+    metaClient.reloadActiveTimeline();
+    Map<String, String> riders = new TreeMap<>();
+    try (SyncableFileSystemView fileSystemView = getFileSystemView(metaClient)) {
+      for (String partition : dataGen.getPartitionPaths()) {
+        fileSystemView.getLatestBaseFiles(partition).forEach(baseFile ->
+            HoodieIOFactory.getIOFactory(storage).getFileFormatUtils(HoodieFileFormat.PARQUET)
+                .readAvroRecords(storage, baseFile.getStoragePath())
+                .forEach(row -> assertNull(riders.put(row.get("_row_key").toString(), row.get("rider").toString()),
+                    "duplicate row for key " + row.get("_row_key"))));
+      }
+    }
+    return riders;
   }
 
   @Test
