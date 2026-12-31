@@ -104,7 +104,7 @@ class TestConfigSubskills(unittest.TestCase):
                     self.assertEqual([row["requestedKey"] for row in pair["rows"]], [first, second])
                     self.assertEqual(pair["rows"][0], single)
 
-    def test_spark_base_file_format_recommendation(self):
+    def test_spark_datasource_base_file_format_recommendation(self):
         table, writer = self.invoke("config-recommendation", "--compare", engine="spark",
                                     first="hoodie.table.base.file.format", second="hoodie.base.file.format")["rows"]
         self.assertIn(table["effectiveDefault"]["value"], ("HoodieFileFormat.PARQUET", "PARQUET"))
@@ -119,6 +119,14 @@ class TestConfigSubskills(unittest.TestCase):
         for row in (writer, gate):
             self.assertIn(("CommonClientUtils", "getBaseFileFormat"),
                           [(site["class"], site["method"]) for site in row["readSites"]])
+
+        operation, row_writer = self.invoke("config-recommendation", "--compare", engine="spark",
+                                            first="hoodie.datasource.write.operation",
+                                            second="hoodie.datasource.write.row.writer.enable")["rows"]
+        self.assertEqual(operation["effectiveDefault"]["value"], "upsert")
+        self.assertIn("bulk_insert", operation["validValues"])
+        self.assertEqual(row_writer["effectiveDefault"]["value"], "true")
+        self.assertIs(row_writer["hasInferFunction"], True)
 
     def test_unresolved_allowed_values_keep_enum_evidence(self):
         key = "hoodie.example"
