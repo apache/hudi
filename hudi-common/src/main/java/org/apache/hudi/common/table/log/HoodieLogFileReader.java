@@ -141,6 +141,54 @@ public class HoodieLogFileReader implements HoodieLogFormat.Reader {
       return createCorruptBlock(blockStartPos);
     }
 
+    try {
+      return readBlockAfterSize(blockSize);
+    } catch (IOException e) {
+      // isBlockCorrupted() is skipped on write-transactional storage (e.g. GCS), yet a killed writer can
+      // still publish a truncated last block there. An EOF means the block claims bytes past the end of the file.
+      if (!isCausedByEof(e)) {
+        throw e;
+      }
+      // A short read can also surface as EOF. Skip the block only if it really runs past the end of the file.
+      long fileLength;
+      try {
+        fileLength = storage.getPathInfo(logFile.getPath()).getLength();
+      } catch (IOException pathInfoError) {
+        // The file may have been deleted or replaced since it was opened; keep the EOF as the primary error.
+        e.addSuppressed(pathInfoError);
+        throw e;
+      }
+      if (!isBlockPastEndOfFile(blockStartPos, blockSize, fileLength)) {
+        throw e;
+      }
+      log.warn("Log {} (length {}) is truncated inside the block at {} (block size {}); treating it as a corrupt block",
+          logFile, fileLength, blockStartPos, blockSize, e);
+      return createCorruptBlock(blockStartPos);
+    }
+  }
+
+  /**
+   * Returns true if a block that starts at {@code blockStartPos} (the position of its size field) and declares
+   * {@code blockSize} bytes after that 8-byte size field ends beyond {@code fileLength}.
+   */
+  private static boolean isBlockPastEndOfFile(long blockStartPos, int blockSize, long fileLength) {
+    return blockStartPos + Long.BYTES + blockSize > fileLength;
+  }
+
+  private static boolean isCausedByEof(Throwable throwable) {
+    for (Throwable cause = throwable; cause != null; cause = cause.getCause()) {
+      if (cause instanceof EOFException) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Reads the rest of a block once its total size is known: version, type, header, content, footer and
+   * the trailing block length. Throws {@link EOFException} (possibly wrapped) if the file ends mid-block.
+   */
+  private HoodieLogBlock readBlockAfterSize(int blockSize) throws IOException {
     // 2. Read the version for this log format
     HoodieLogFormat.LogFormatVersion nextBlockVersion = readVersion();
 
