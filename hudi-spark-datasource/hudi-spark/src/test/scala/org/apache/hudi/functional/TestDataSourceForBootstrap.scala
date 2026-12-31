@@ -47,7 +47,7 @@ import org.junit.jupiter.api.{AfterEach, BeforeEach, Test}
 import org.junit.jupiter.api.Assertions.{assertEquals, assertTrue}
 import org.junit.jupiter.api.io.TempDir
 import org.junit.jupiter.params.ParameterizedTest
-import org.junit.jupiter.params.provider.{CsvSource, EnumSource}
+import org.junit.jupiter.params.provider.{CsvSource, EnumSource, ValueSource}
 
 import java.time.Instant
 import java.util.Collections
@@ -466,6 +466,63 @@ class TestDataSourceForBootstrap {
       assertEquals(expected, read(dataSkipping = true, filter), filter)
     }
     spark.sql(s"drop table $tableName")
+  }
+
+  /**
+   * Data skipping on a metadata-only bootstrapped table read with data queries only must keep the bootstrapped file
+   * slices the column stats index lookup returns as candidates.
+   */
+  @ParameterizedTest
+  @ValueSource(strings = Array("COPY_ON_WRITE", "MERGE_ON_READ"))
+  def testMetadataBootstrapDataQueriesOnlyWithDataSkipping(tableType: String): Unit = {
+    val timestamp = Instant.now.toEpochMilli
+    val jsc = JavaSparkContext.fromSparkContext(spark.sparkContext)
+
+    val sourceDF = TestBootstrap.generateTestRawTripDataset(timestamp, 0, numRecords, partitionPaths.asJava, jsc,
+      spark.sqlContext)
+
+    sourceDF.write.format("parquet")
+      .partitionBy("datestr")
+      .mode(SaveMode.Overwrite)
+      .save(srcPath)
+
+    val writeOpts = commonOpts ++ Map(
+      DataSourceWriteOptions.HIVE_STYLE_PARTITIONING.key -> "true",
+      DataSourceWriteOptions.PARTITIONPATH_FIELD.key -> "datestr"
+    )
+    runBootstrapAndVerifyCommit(tableType, writeOpts, classOf[SimpleKeyGenerator].getName)
+
+    // Inserting into a new partition leaves the bootstrapped file groups untouched and initializes the column stats
+    // index over all of them, on the timestamp column only
+    val insertTimestamp = Instant.now.toEpochMilli
+    val insertDF = TestBootstrap.generateTestRawTripDataset(insertTimestamp, numRecords, numRecords + numRecordsUpdate,
+      Collections.singletonList("2020-04-04"), jsc, spark.sqlContext)
+    insertDF.write
+      .format("hudi")
+      .options(writeOpts)
+      .option(HoodieMetadataConfig.ENABLE_METADATA_INDEX_COLUMN_STATS.key, "true")
+      .option(HoodieMetadataConfig.COLUMN_STATS_INDEX_FOR_COLUMNS.key, "timestamp")
+      .option(DataSourceWriteOptions.OPERATION.key, DataSourceWriteOptions.UPSERT_OPERATION_OPT_VAL)
+      .option(DataSourceWriteOptions.TABLE_TYPE.key, tableType)
+      .mode(SaveMode.Append)
+      .save(basePath)
+    assertTrue(HoodieTestUtils.createMetaClient(storage, basePath).getTableConfig
+      .getMetadataPartitions.contains(HoodieTableMetadataUtil.PARTITION_NAME_COLUMN_STATS))
+
+    val readOpts = Map(
+      HoodieMetadataConfig.ENABLE.key -> "true",
+      HoodieMetadataConfig.ENABLE_METADATA_INDEX_COLUMN_STATS.key -> "true",
+      DataSourceReadOptions.ENABLE_DATA_SKIPPING.key -> "true",
+      HoodieBootstrapConfig.DATA_QUERIES_ONLY.key -> "true"
+    )
+    val allDF = sourceDF.union(insertDF)
+    Seq("_row_key = 'trip_7'", "rider in ('rider_7', 'rider_105')", "driver >= 'driver_5'", s"timestamp = $timestamp")
+      .foreach { filter =>
+        val expected = sort(allDF.filter(filter)).collectAsList()
+        assertTrue(expected.size() > 0)
+        assertEquals(expected,
+          sort(dropMetaCols(spark.read.format("hudi").options(readOpts).load(basePath).filter(filter))).collectAsList())
+      }
   }
 
   @Test

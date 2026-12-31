@@ -478,7 +478,8 @@ case class HoodieFileIndex(spark: SparkSession,
    * pruned.
    */
   private def isCandidateFileSlice(fileSlice: FileSlice, candidateFileNames: Set[String]): Boolean = {
-    val baseFileName = getBaseFileInfo(Option.apply(fileSlice.getBaseFile.orElse(null))).map(_.getPath.getName)
+    // Index entries are keyed by the file slice's own base file name, the skeleton file of a bootstrapped file group
+    val baseFileName = Option.apply(fileSlice.getBaseFile.orElse(null)).map(_.getFileName)
     baseFileName.exists(candidateFileNames.contains) ||
       fileSlice.getLogFiles.iterator().asScala.exists(logFile => candidateFileNames.contains(logFile.getPath.getName))
   }
