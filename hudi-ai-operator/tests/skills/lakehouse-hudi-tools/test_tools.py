@@ -297,11 +297,58 @@ class WriterPropsSecretsTest(unittest.TestCase):
         entries, _ = importlib.import_module("writer_props_read").parse_flink_with(text)
         self.assertLess(time.monotonic() - start, 3)
         self.assertEqual((entries[0], entries[-1]), (("k0", "v", 2, 1), ("k59999", "v", 60001, 1)))
-        for text in ("'" * 200001, "/*" * 100000, "`" * 200001, "'a'=" * 50000, "--" * 100000,
-                     "WITH (" * 40000):
-            start = time.monotonic()
-            importlib.import_module("writer_props_read").parse_flink_with(text)
-            self.assertLess(time.monotonic() - start, 3, text[:6])
+        for text in ("'", "/*", "''a", "'a'=", "--", "' --", "WITH (", "'k'=''a", "#", "('"):
+            for clause in ("", "WITH ("):
+                start = time.monotonic()
+                importlib.import_module("writer_props_read").parse_flink_with(
+                    clause + text * (200000 // len(text)))
+                self.assertLess(time.monotonic() - start, 3, clause + text)
+
+    def test_flink_options_in_prose_and_code(self):
+        table = "CREATE TABLE a (id INT) WITH ('path'='p',%s'index.type'='BUCKET')"
+        plain = table % ""
+        both = [("path", "p", True), ("index.type", "BUCKET", True)]
+        old = "'index.type'='FLINK_STATE'"
+        for label, text, expected in (
+                ("apostrophe on its line", "This one's right:\n" + plain, both),
+                ("apostrophe before it", "Here's my table: " + plain, both),
+                ("between two tables", plain + ";\nIt's fine\n" + plain, both + both),
+                ("python comment", "# don't change\nt.execute_sql(\"%s\")" % plain, both),
+                ("triple quotes", 't.execute_sql("""\n%s\n""")' % (
+                    table % ("\n -- %s,\n" % old)), both),
+                ("java strings", '"%s"' % (table % ('" +\n // "%s," +\n "' % old)), both),
+                ("python strings", '"%s"' % (table % ('"\n # "%s,"\n "' % old)), both),
+                ("commented table", "-- %s\n/* %s */\n%s" % (plain, plain, plain), both),
+                ("column comment", plain.replace("INT", "INT COMMENT 'a -- b'"), both),
+                ("clause never closed", plain[:-1] + "\n" + plain, both + both)):
+            with self.subTest(label):
+                out, rows = self.rows(text)
+                self.assertEqual([(r["key"], r["value"], r["effective"]) for r in rows], expected)
+                self.assertEqual("warnings" in out, len(expected) > 2)
+
+    def test_a_large_paste_is_detected_and_read_in_linear_time(self):
+        for text in ("''a", "'k'=''a", "'", "'k' = "):
+            with self.subTest(text):
+                start = time.monotonic()
+                self.rows("WITH (" + text * (400000 // len(text)))
+                self.assertLess(time.monotonic() - start, 10)
+
+    def test_flink_session_settings_are_apart_from_table_options(self):
+        out, rows = self.rows(
+            "SET 'table.exec.x' = '1';\nCREATE TABLE a WITH ('index.type'='BUCKET');\n"
+            "SET 'table.exec.x' = '2';\n")
+        self.assertEqual([(r["key"], r["value"], r["effective"]) for r in rows], [
+            ("table.exec.x", "1", False), ("index.type", "BUCKET", True),
+            ("table.exec.x", "2", True)])
+        self.assertEqual(out["warnings"], [
+            "table.exec.x is set 2 times (line 1, line 3); the last one is effective."])
+        out, rows = self.rows(
+            "CREATE TABLE a WITH ('index.type'='BUCKET');\n"
+            "CREATE TABLE b WITH ('index.type'='SIMPLE');\n"
+            "ALTER TABLE a SET ('index.type'='FLINK_STATE');\n")
+        self.assertEqual([r["effective"] for r in rows], [True, True, True])
+        self.assertIn("on lines 1, 2, 3", out["warnings"][0])
+        self.assertIn("ALTER TABLE ... SET changes the options", out["warnings"][0])
 
     def test_each_flink_table_has_its_own_options(self):
         out, rows = self.rows(
@@ -317,7 +364,8 @@ class WriterPropsSecretsTest(unittest.TestCase):
             ("path", "s3://b/c", 9, True)])
         self.assertEqual(out["warnings"], [
             "The input has the options of 3 clauses, whose first options are on lines 2, 8, 9. "
-            "Each clause has its own effective rows.",
+            "Each clause has its own effective rows; ALTER TABLE ... SET changes the options of "
+            "the table it names.",
             "note is set 2 times (line 6, line 6); the last one is effective."])
 
     def test_ordinary_values_are_shown_as_given(self):
@@ -976,6 +1024,21 @@ class CatalogClientTest(unittest.TestCase):
             cc.Hms("thrift://127.0.0.1:1,thrift://127.0.0.1:2").ping()
         self.assertIn("127.0.0.1:1, 127.0.0.1:2", raised.exception.message)
 
+    @unittest.skipUnless(importlib.util.find_spec("hive_metastore_client"),
+                         "needs hive-metastore-client")
+    def test_an_address_that_connects_and_does_not_answer_is_passed_over(self):
+        stalled = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(stalled.close)
+        first = "thrift://127.0.0.1:%d" % stalled.getsockname()[1]
+        with fake_metastore() as port, mock.patch.object(cc, "TIMEOUT_SECONDS", 1):
+            hms = cc.Hms("%s,thrift://127.0.0.1:%d" % (first, port))
+            self.addCleanup(hms.close)
+            self.assertEqual(hms.partitions("db", "t", 5), ([(["t"], None)], False))
+            self.assertEqual(hms.where, "127.0.0.1:%d" % port)
+            with self.assertRaises(cc.lt.ToolError) as raised:
+                cc.Hms(first + ",thrift://127.0.0.1:1").ping()
+        self.assertIn(", 127.0.0.1:1", raised.exception.message)
+
     @unittest.skipIf(os.geteuid() == 0, "root reads every file")
     def test_an_unreadable_hive_site_is_the_reason_it_is_not_configured(self):
         with tempfile.TemporaryDirectory() as conf, mock.patch.dict(os.environ, {
@@ -985,8 +1048,17 @@ class CatalogClientTest(unittest.TestCase):
             self.assertEqual(cc.hive_site_uri(), ("thrift://h:1", str(site), None))
             site.chmod(0)
             out, code = call("catalog_lookup", "--table", "db.t", "--catalog", "hms")
-        self.assertEqual((code, out["rows"][0][1]), (0, "not_configured"))
-        self.assertEqual(out["rows"][0][-1], "cannot read %s: Permission denied" % site)
+            self.assertEqual((code, out["rows"][0][1]), (0, "not_configured"))
+            reason = "cannot read %s: Permission denied" % site
+            self.assertEqual(out["rows"][0][-1], reason)
+            # with another catalog that answers, the metastore is not passed over in silence
+            glue = FakeCatalog({})
+            with mock.patch.object(cc, "Glue", return_value=glue), \
+                    mock.patch("sync_validate.Storage", FakeStorage):
+                out, _ = call("sync_validate", "--path", "s3://b/t", "--table", "db.t",
+                              "--glue-region", "r")
+        self.assertEqual(out["error"]["code"], "TABLE_NOT_FOUND")
+        self.assertIn("hms not checked: " + reason, out["error"]["message"])
 
     def test_metastore_partition_limit_fits_its_integer(self):
         hms = cc.Hms("thrift://h:1")
