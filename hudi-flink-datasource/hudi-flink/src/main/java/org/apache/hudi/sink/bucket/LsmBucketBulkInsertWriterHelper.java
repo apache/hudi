@@ -60,11 +60,10 @@ public class LsmBucketBulkInsertWriterHelper extends BucketBulkInsertWriterHelpe
 
   @Override
   public void write(RowData sortRow) throws IOException {
-    String fileId = sortRow.getString(0).toString();
     String recordKey = sortRow.getString(1).toString();
     RowData record = sortRow.getRow(2, recordArity);
     String partitionPath = keyGen.getPartitionPath(record);
-    writeRecord(recordKey, partitionPath, fileId, record);
+    writeRecord(recordKey, partitionPath, sortRow.getString(0), record);
   }
 
   public static RowData rowWithFileIdAndKey(

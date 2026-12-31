@@ -19,6 +19,7 @@
 package org.apache.hudi.sink.bucket;
 
 import org.apache.hudi.config.HoodieWriteConfig;
+import org.apache.hudi.configuration.OptionsResolver;
 import org.apache.hudi.index.bucket.BucketIdentifier;
 import org.apache.hudi.index.bucket.partition.NumBucketsFunction;
 import org.apache.hudi.io.storage.row.HoodieRowDataCreateHandle;
@@ -29,14 +30,19 @@ import org.apache.hudi.table.HoodieTable;
 
 import lombok.extern.slf4j.Slf4j;
 import org.apache.flink.configuration.Configuration;
+import org.apache.flink.core.memory.MemorySegment;
+import org.apache.flink.core.memory.MemorySegmentFactory;
 import org.apache.flink.table.api.DataTypes;
 import org.apache.flink.table.data.GenericRowData;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.data.StringData;
+import org.apache.flink.table.data.binary.BinarySegmentUtils;
+import org.apache.flink.table.data.binary.BinaryStringData;
 import org.apache.flink.table.types.logical.LogicalType;
 import org.apache.flink.table.types.logical.RowType;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
 
@@ -51,10 +57,26 @@ public class BucketBulkInsertWriterHelper extends BulkInsertWriterHelper {
 
   private String lastFileId; // for efficient code path
 
+  /**
+   * Whether the binary file ID cache may be used: only for sorted input with ordinary generated file IDs.
+   * Unsorted input, fixed NBCC file IDs and non-binary representations keep the {@code String} path.
+   */
+  private final boolean binaryFileIdCacheEnabled;
+
+  private byte[] cachedFileIdBytes = new byte[0];
+
+  private int cachedFileIdLength = -1;
+
+  // Reused one-element segment array so comparisons do not allocate per row.
+  private final MemorySegment[] cachedFileIdSegments =
+      new MemorySegment[] {MemorySegmentFactory.wrap(cachedFileIdBytes)};
+
   public BucketBulkInsertWriterHelper(Configuration conf, HoodieTable<?, ?, ?, ?> hoodieTable, HoodieWriteConfig writeConfig,
                                       String instantTime, int taskPartitionId, long taskId, long taskEpochId, RowType rowType) {
     super(conf, hoodieTable, writeConfig, instantTime, taskPartitionId, taskId, taskEpochId, rowType);
     this.recordArity = rowType.getFieldCount();
+    this.binaryFileIdCacheEnabled = Boolean.TRUE.equals(isInputSorted)
+        && !OptionsResolver.isNonBlockingConcurrencyControl(conf);
   }
 
   public void write(RowData tuple) throws IOException {
@@ -62,8 +84,7 @@ public class BucketBulkInsertWriterHelper extends BulkInsertWriterHelper {
       RowData record = tuple.getRow(1, this.recordArity);
       String recordKey = keyGen.getRecordKey(record);
       String partitionPath = keyGen.getPartitionPath(record);
-      String fileId = tuple.getString(0).toString();
-      writeRecord(recordKey, partitionPath, fileId, record);
+      writeRecord(recordKey, partitionPath, tuple.getString(0), record);
     } catch (Throwable throwable) {
       IOException ioException = new IOException("Exception happened when bulk insert.", throwable);
       log.error("Global error thrown while trying to write records in HoodieRowDataCreateHandle", ioException);
@@ -71,16 +92,62 @@ public class BucketBulkInsertWriterHelper extends BulkInsertWriterHelper {
     }
   }
 
+  /**
+   * Returns whether the given file ID should be compared through the binary cache instead of being decoded per row.
+   */
+  protected boolean canUseBinaryFileIdCache(StringData fileId) {
+    return binaryFileIdCacheEnabled && fileId instanceof BinaryStringData;
+  }
+
+  /**
+   * Writes a record and resolves the current file ID handle.
+   *
+   * <p>Both representations share {@code lastFileId} as the current handle key: a binary row is
+   * compared through the writer-owned byte cache and decoded only on a miss, while a non-binary
+   * row invalidates the cache so a following binary row re-routes through {@code lastFileId}.
+   * This keeps mixed callers from reusing a handle that belongs to another representation.
+   */
   protected void writeRecord(
       String recordKey,
       String partitionPath,
-      String fileId,
+      StringData fileId,
       RowData record) throws IOException {
-    if ((lastFileId == null) || !lastFileId.equals(fileId)) {
-      handle = getRowCreateHandle(partitionPath, fileId);
-      lastFileId = fileId;
+    if (canUseBinaryFileIdCache(fileId)) {
+      BinaryStringData binaryFileId = (BinaryStringData) fileId;
+      MemorySegment[] segments = binaryFileId.getSegments();
+      int offset = binaryFileId.getOffset();
+      int length = binaryFileId.getSizeInBytes();
+      if (matchesCachedFileId(segments, offset, length)) {
+        handle.write(recordKey, partitionPath, record);
+        return;
+      }
+      if (cachedFileIdBytes.length < length) {
+        cachedFileIdBytes = new byte[length];
+        cachedFileIdSegments[0] = MemorySegmentFactory.wrap(cachedFileIdBytes);
+      }
+      BinarySegmentUtils.copyToBytes(segments, offset, cachedFileIdBytes, 0, length);
+      cachedFileIdLength = length;
+      String decoded = new String(cachedFileIdBytes, 0, length, StandardCharsets.UTF_8);
+      if (!decoded.equals(lastFileId)) {
+        handle = getRowCreateHandle(partitionPath, decoded);
+        lastFileId = decoded;
+      }
+    } else {
+      String decoded = fileId.toString();
+      // A non-binary row leaves the binary cache stale; invalidate it so the next binary row
+      // re-routes through lastFileId instead of trusting cached bytes.
+      cachedFileIdLength = -1;
+      if (!decoded.equals(lastFileId)) {
+        handle = getRowCreateHandle(partitionPath, decoded);
+        lastFileId = decoded;
+      }
     }
     handle.write(recordKey, partitionPath, record);
+  }
+
+  private boolean matchesCachedFileId(MemorySegment[] segments, int offset, int length) {
+    return cachedFileIdLength == length
+        && BinarySegmentUtils.equals(segments, offset, cachedFileIdSegments, 0, length);
   }
 
   private HoodieRowDataCreateHandle getRowCreateHandle(String partitionPath, String fileId) throws IOException {
