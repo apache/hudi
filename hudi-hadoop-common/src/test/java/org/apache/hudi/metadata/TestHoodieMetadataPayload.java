@@ -399,7 +399,7 @@ public class TestHoodieMetadataPayload extends HoodieCommonTestHarness {
     assertInstanceOf(HoodieMetadataRecord.class, payload.getInsertValue(equalCopy).get());
 
     // So does a schema without meta fields that differs from the class schema, such as an older one without the last
-    // field, SecondaryIndexMetadata.
+    // field, VectorIndexMetadata.
     Schema classSchema = HoodieMetadataRecord.getClassSchema();
     List<Schema.Field> olderFields = new ArrayList<>();
     for (Schema.Field field : classSchema.getFields().subList(0, classSchema.getFields().size() - 1)) {
@@ -407,7 +407,7 @@ public class TestHoodieMetadataPayload extends HoodieCommonTestHarness {
     }
     Schema olderSchema = Schema.createRecord(
         classSchema.getName(), classSchema.getDoc(), classSchema.getNamespace(), false, olderFields);
-    assertNull(olderSchema.getField("SecondaryIndexMetadata"));
+    assertNull(olderSchema.getField("VectorIndexMetadata"));
     IndexedRecord fromOlderSchema = payload.getInsertValue(olderSchema).get();
     assertInstanceOf(HoodieMetadataRecord.class, fromOlderSchema);
     assertEquals(payload.getBloomFilterMetadata().get(), ((HoodieMetadataRecord) fromOlderSchema).getBloomFilterMetadata());
