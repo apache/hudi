@@ -19,7 +19,7 @@
 
 package org.apache.hudi
 
-import org.apache.hudi.RecordLevelIndexSupport.filterQueryWithRecordKey
+import org.apache.hudi.RecordLevelIndexSupport.{filterQueryWithRecordKey, getSecondaryKeyLiteralGenerator}
 import org.apache.hudi.SecondaryIndexSupport.filterQueriesWithSecondaryKey
 import org.apache.hudi.common.config.HoodieMetadataConfig
 import org.apache.hudi.common.data.HoodieListData
@@ -112,7 +112,7 @@ object SecondaryIndexSupport {
     var secondaryKeys: List[String] = List.empty
     if (secondaryKeyConfigOpt.isDefined) {
       for (query <- queryFilters) {
-        filterQueryWithRecordKey(query, secondaryKeyConfigOpt).foreach({
+        filterQueryWithRecordKey(query, secondaryKeyConfigOpt, getSecondaryKeyLiteralGenerator()).foreach({
           case (exp: Expression, recKeys: List[String]) =>
             secondaryKeys = secondaryKeys ++ recKeys
             secondaryKeyQueries = secondaryKeyQueries :+ exp
