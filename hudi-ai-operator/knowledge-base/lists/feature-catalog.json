@@ -4,9 +4,11 @@
   "appliesTo": {
     "hudiVersion": "1.3.0-SNAPSHOT"
   },
-  "features": [
+  "lastVerified": "2026-12-31",
+  "entries": [
     {
-      "name": "metadata-table",
+      "id": "metadata-table",
+      "source": "hudi-common/src/main/java/org/apache/hudi/common/config/HoodieMetadataConfig.java#ENABLE",
       "sinceVersion": "0.7.0",
       "config": "hoodie.metadata.enable",
       "benefit": "Serve file listings from the metadata table.",
@@ -14,7 +16,8 @@
       "cost": "Bootstrap scans existing files. Each commit maintains file listings and the metadata table needs compaction and cleaning."
     },
     {
-      "name": "inline-clustering",
+      "id": "inline-clustering",
+      "source": "hudi-client/hudi-client-common/src/main/java/org/apache/hudi/config/HoodieClusteringConfig.java#INLINE_CLUSTERING",
       "sinceVersion": "0.7.0",
       "config": "hoodie.clustering.inline",
       "benefit": "Consolidate small files and improve data locality.",
@@ -22,7 +25,8 @@
       "cost": "The writer waits for selected file groups to be rewritten. Old file versions occupy space until cleaning."
     },
     {
-      "name": "column-stats",
+      "id": "column-stats",
+      "source": "hudi-common/src/main/java/org/apache/hudi/common/config/HoodieMetadataConfig.java#ENABLE_METADATA_INDEX_COLUMN_STATS",
       "sinceVersion": "0.11.0",
       "config": "hoodie.metadata.index.column.stats.enable",
       "benefit": "Skip files on selective predicates over indexed columns with narrow value ranges.",
@@ -30,7 +34,8 @@
       "cost": "Writers collect bounds per file and indexed column. Index size grows with both counts."
     },
     {
-      "name": "bloom-filter-index",
+      "id": "bloom-filter-index",
+      "source": "hudi-common/src/main/java/org/apache/hudi/common/config/HoodieMetadataConfig.java#ENABLE_METADATA_INDEX_BLOOM_FILTER",
       "sinceVersion": "0.11.0",
       "config": "hoodie.metadata.index.bloom.filter.enable",
       "benefit": "Look up file Bloom filters in the metadata table.",
@@ -38,7 +43,8 @@
       "cost": "Bootstrap reads file filters. The metadata table stores and refreshes a filter per indexed file."
     },
     {
-      "name": "global-record-level-index",
+      "id": "global-record-level-index",
+      "source": "hudi-common/src/main/java/org/apache/hudi/common/config/HoodieMetadataConfig.java#GLOBAL_RECORD_LEVEL_INDEX_ENABLE_PROP",
       "sinceVersion": "0.14.0",
       "config": "hoodie.metadata.global.record.level.index.enable",
       "benefit": "Locate an existing record by key across partitions.",
@@ -46,7 +52,8 @@
       "cost": "Bootstrap indexes existing records. Writers maintain one location per key and must size index file groups for growth."
     },
     {
-      "name": "partition-stats",
+      "id": "partition-stats",
+      "source": "hudi-common/src/main/java/org/apache/hudi/common/config/HoodieMetadataConfig.java#ENABLE_METADATA_INDEX_PARTITION_STATS",
       "sinceVersion": "1.0.0",
       "config": "hoodie.metadata.index.partition.stats.enable",
       "benefit": "Prune entire partitions using aggregated column ranges.",
@@ -54,7 +61,8 @@
       "cost": "Writers aggregate column statistics for affected partitions and persist the aggregates."
     },
     {
-      "name": "secondary-index",
+      "id": "secondary-index",
+      "source": "hudi-common/src/main/java/org/apache/hudi/common/config/HoodieMetadataConfig.java#SECONDARY_INDEX_ENABLE_PROP",
       "sinceVersion": "1.0.0",
       "config": "hoodie.metadata.index.secondary.enable",
       "benefit": "Find record keys for selective lookups on a non-key column.",
@@ -62,7 +70,8 @@
       "cost": "Each secondary index needs a backfill and ongoing maintenance of value-to-key mappings."
     },
     {
-      "name": "partitioned-record-level-index",
+      "id": "partitioned-record-level-index",
+      "source": "hudi-common/src/main/java/org/apache/hudi/common/config/HoodieMetadataConfig.java#RECORD_LEVEL_INDEX_ENABLE_PROP",
       "sinceVersion": "1.1.0",
       "config": "hoodie.metadata.record.level.index.enable",
       "benefit": "Locate records by partition and key.",

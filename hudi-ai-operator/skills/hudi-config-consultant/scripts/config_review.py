@@ -345,19 +345,21 @@ def check_table(settings):
             yield ["CONTRADICTION", "writer", key, persisted, "Writer and table settings differ."]
 
 
-def spark_global_record_index_flag(settings):
-    """Return the catalog key for the built-in index selected by SparkHoodieIndexFactory."""
+def spark_record_index(settings):
+    """Return the enable key and fallback for the built-in Spark record index."""
     kind = settings.writer.get("hoodie.index.type")
-    if not settings.spark or kind not in ("GLOBAL_RECORD_LEVEL_INDEX", "RECORD_INDEX"):
+    if not settings.spark or kind not in ("GLOBAL_RECORD_LEVEL_INDEX", "RECORD_INDEX", "RECORD_LEVEL_INDEX"):
         return None
     # Both the SQL merge proxy and a custom index class take precedence over the type.
     prepped = settings.raw_writer.get("_hoodie.spark.sql.merge.into.prepped")
     if settings.get("hoodie.index.class") or str(prepped).lower() == "true":
         return None
+    if kind == "RECORD_LEVEL_INDEX":
+        return "hoodie.metadata.record.level.index.enable", "SIMPLE"
     enabled = "hoodie.metadata.global.record.level.index.enable"
     if kind == "RECORD_INDEX" and enabled not in settings.catalog.entries:
-        return "hoodie.metadata.record.index.enable"
-    return enabled
+        enabled = "hoodie.metadata.record.index.enable"
+    return enabled, "GLOBAL_SIMPLE"
 
 
 def metadata_gates(settings):
@@ -373,20 +375,21 @@ def metadata_gates(settings):
     streaming = "hoodie.metadata.streaming.write.enabled"
     concurrency = "hoodie.metadata.write.concurrency.mode"
 
-    global_index = spark_global_record_index_flag(settings)
-    if global_index:
+    record_index = spark_record_index(settings)
+    if record_index:
+        enabled, fallback = record_index
         if flag(metadata) == "false":
             yield ["GATE_OFF", "writer", "hoodie.index.type", metadata,
-                   "The global record index requires the metadata table."]
-        elif flag(global_index) == "false":
+                   "The selected record index requires the metadata table."]
+        elif flag(enabled) == "false":
             # Spark can still use a completed record_index partition protected from automatic deletion.
             built = table.get("hoodie.table.metadata.partitions") or ""
             retained = (flag("hoodie.metadata.auto.delete.partitions") == "false"
                         and "record_index" in map(str.strip, built.split(",")))
             if not retained:
-                yield ["GATE_OFF", "writer", "hoodie.index.type", global_index,
-                       "The writer does not enable the global record index. "
-                       "Spark may fall back to GLOBAL_SIMPLE if the index is unavailable."]
+                yield ["GATE_OFF", "writer", "hoodie.index.type", enabled,
+                       "The writer does not enable the selected record index. "
+                       f"Spark may fall back to {fallback} if the index is unavailable."]
 
     version = settings.version
     fields = table.get("hoodie.table.partition.fields", writer.get(PARTITION_PATH))
@@ -538,11 +541,11 @@ def review(catalog, writer_props, table_config, engine):
                         f"Supported table versions are {', '.join(REVIEWED_TABLE_VERSIONS)}.")
         # Preserve the distinction between a skipped version and an omitted one.
         table[TABLE_VERSION] = None
+    if writer_props and engine is None:
+        warnings.append("No writer engine supplied. Only shared checks apply. "
+                        "Specify --engine to include engine-specific checks.")
     if writer:
         settings = ConfigSettings(catalog, writer, table, engine, writer_props)
-        if table and engine is None:
-            warnings.append("No writer engine supplied. Only shared writer/table checks apply. "
-                            "Specify --engine to include engine-specific checks.")
         findings.extend(check_table(settings))
         findings.extend(metadata_gates(settings))
         findings.extend(concurrency_conflicts(settings))

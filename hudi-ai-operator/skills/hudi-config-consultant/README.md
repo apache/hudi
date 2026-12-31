@@ -98,8 +98,9 @@ python3 hudi-ai-operator/skills/hudi-config-consultant/scripts/config_catalog_di
 ## Feature catalog scope
 
 The [feature catalog](../../knowledge-base/lists/feature-catalog.json) describes the Hudi
-version named in `appliesTo.hudiVersion`. Each entry's `sinceVersion` records when the
-feature first appeared. Its `config` names the enabling property in the scoped version.
+version named in `appliesTo.hudiVersion`. Each item in `entries` has a stable `id`.
+`sinceVersion` records when the feature first appeared and `config` names the enabling
+property in the scoped version. Cite the entry's `source` or disclose `verified: false`.
 For a different release, verify the property and prerequisites against that release's
 configuration catalog and source before recommending it.
 
@@ -107,7 +108,8 @@ Check the table version separately. For example, partition statistics and second
 indexes require table version 8 or later in this build. See
 [`MetadataPartitionType.getValidValues`](../../../hudi-common/src/main/java/org/apache/hudi/metadata/MetadataPartitionType.java).
 When updating the scope, check each key against the bundled catalog and review the
-prerequisites, benefit and cost against the source.
+prerequisites, benefit and cost against the source. Update `lastVerified` (YYYY-MM-DD)
+after checking the entire list.
 
 ## Testing the tools
 

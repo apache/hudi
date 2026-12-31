@@ -209,8 +209,9 @@ An unsupported or malformed version produces a warning and skips those checks.
 Other checks still run. The review never infers a missing table version from
 `hoodie.write.table.version` or a catalog default.
 
-Pass `--engine` when the writer is known. With both inputs and no engine, the tool warns
-that only shared writer/table checks apply. All writers must agree with the table's
+Pass `--engine` when the writer is known. Without it, a review of writer settings warns
+that engine-specific checks are skipped, even when only `--writer-props` is supplied.
+A table-only review needs no engine. All writers must agree with the table's
 resolved meta field mode. Supply the full table configuration for this check.
 `hoodie.meta.fields.mode` takes precedence over `hoodie.populate.meta.fields`.
 When the mode is absent, a false flag means `NONE` and a true or absent flag means `ALL`.
@@ -239,13 +240,18 @@ metadata indexes, streaming metadata writes, compaction triggers, cleaning and a
 conflicting aliases and writer/table mismatches. The review leaves arbitrary Java gate
 expressions unevaluated. Zero findings apply only to the supplied settings and checked rules.
 
-To build Spark's `GLOBAL_RECORD_LEVEL_INDEX` (formerly `RECORD_INDEX`), enable both
-`hoodie.metadata.enable` and `hoodie.metadata.global.record.level.index.enable`.
-The latter defaults to false and accepts the legacy key `hoodie.metadata.record.index.enable`.
+With `--engine spark`, `GATE_OFF` identifies a disabled prerequisite for a built-in
+record index. Building either index requires `hoodie.metadata.enable` and the corresponding
+flag below. Both index flags default to false.
+
+| Writer index type | Enable flag | Fallback when unavailable |
+| --- | --- | --- |
+| `GLOBAL_RECORD_LEVEL_INDEX` (formerly `RECORD_INDEX`) | `hoodie.metadata.global.record.level.index.enable` | `GLOBAL_SIMPLE` |
+| `RECORD_LEVEL_INDEX` | `hoodie.metadata.record.level.index.enable` | `SIMPLE` |
+
+The legacy key `hoodie.metadata.record.index.enable` enables the global index.
 With metadata enabled and `hoodie.metadata.auto.delete.partitions=false`, Spark can reuse
-a completed `record_index` partition listed in `hoodie.table.metadata.partitions`.
-`GATE_OFF` identifies the disabled prerequisite. Spark can fall back to `GLOBAL_SIMPLE`
-when the index is unavailable.
+a compatible, completed `record_index` partition listed in `hoodie.table.metadata.partitions`.
 
 The concurrency checks follow `HoodieWriteConfig.Builder.validate()`. Early conflict
 detection requires optimistic concurrency control. Non-blocking concurrency control

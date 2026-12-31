@@ -23,6 +23,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import date
 from pathlib import Path
 
 OPERATOR = Path(__file__).resolve().parents[3]
@@ -330,6 +331,15 @@ class ExampleConfig {
                          {"UNKNOWN_KEY", "DEPRECATED", "NO_CONSUMER_FOUND", "OUT_OF_SCOPE", "AMBIGUOUS_ALIAS"})
 
     def test_review_without_engine(self):
+        props = {INDEX: "GLOBAL_RECORD_LEVEL_INDEX", "hoodie.metadata.enable": False}
+        result = self.invoke(REVIEW, "--writer-props", "-", stdin=json.dumps(props))
+        self.assertEqual(result["rows"], [])
+        warning, = result["warnings"]
+        self.assertIn("--engine", warning)
+        rows, warnings = review(BUNDLED, {"spark.sql.caseSensitive": "true"}, {}, None)
+        self.assertEqual(rows[0][0], "OUT_OF_SCOPE")
+        self.assertIn("--engine", warnings[0])
+
         name, fmt = "hoodie.table.name", "hoodie.table.base.file.format"
         writer = self.write("writer.json", {name: "ORDERS", fmt: "ORC", "hoodie.compact.inline": True,
                                             "hoodie.compact.schedule.inline": True})
@@ -429,12 +439,16 @@ class ExampleConfig {
     def test_feature_catalog(self):
         path = OPERATOR / "knowledge-base/lists/feature-catalog.json"
         data = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(data["schemaVersion"], 1)
         self.assertEqual(data["format"], "hudi")
         self.assertEqual(data["appliesTo"]["hudiVersion"], BUNDLED.source["hudiVersion"])
-        entries = data["features"]
+        self.assertEqual(date.fromisoformat(data["lastVerified"]).isoformat(), data["lastVerified"])
+        entries = data["entries"]
         self.assertTrue(entries)
-        self.assertEqual(len(entries), len({item["name"] for item in entries}))
+        self.assertEqual(len(entries), len({item["id"] for item in entries}))
         for entry in entries:
+            self.assertRegex(entry["id"], r"^[a-z0-9]+(-[a-z0-9]+)*$")
+            self.assertTrue(entry.get("source") or entry.get("verified") is False)
             self.assertEqual(entry["sinceVersion"], BUNDLED.entries[entry["config"]]["sinceVersion"])
             for key in ("benefit", "prerequisites", "cost"):
                 self.assertTrue(entry[key])
@@ -650,8 +664,9 @@ class TestReview(unittest.TestCase):
                 with self.subTest(props=props, engine=engine):
                     rows, warnings = review(BUNDLED, props, {}, engine)
                     self.assertEqual(rows, [])
-                    warning, = warnings
-                    for term in ("Flink SQL", MIN, MAX):
+                    self.assertEqual(len(warnings), 2 if engine is None else 1)
+                    warning, = (w for w in warnings if "Flink SQL" in w)
+                    for term in (MIN, MAX):
                         self.assertIn(term, warning)
         for engine in ("spark", "java"):
             rows, warnings = review(BUNDLED, {RETAIN: 45, MIN: 52}, {}, engine)
@@ -694,7 +709,7 @@ class TestReview(unittest.TestCase):
                 ({}, enabled), ({enabled: "false"}, enabled), ({INDEX: "RECORD_INDEX"}, enabled),
                 ({enabled: "true", metadata: "false"}, metadata), ({legacy: "true", metadata: "false"}, metadata),
                 ({enabled: "true"}, None), ({legacy: "true"}, None), ({enabled: "false", legacy: "true"}, None),
-                ({"hoodie.index.class": "custom.Index"}, None), ({INDEX: "RECORD_LEVEL_INDEX"}, None),
+                ({"hoodie.index.class": "custom.Index"}, None),
                 ({"_hoodie.spark.sql.merge.into.prepped": "true"}, None)]:
             with self.subTest(extra=extra):
                 rows, _ = review(BUNDLED, {**writer, **extra}, {}, "spark")
@@ -707,14 +722,31 @@ class TestReview(unittest.TestCase):
         rows, _ = review(old, {INDEX: "RECORD_INDEX"}, {}, "spark")
         self.assertEqual([r[:4] for r in rows], [["GATE_OFF", "writer", INDEX, legacy]])
 
+    def test_spark_partitioned_record_index_gate(self):
+        writer = {INDEX: "RECORD_LEVEL_INDEX"}
+        enabled = "hoodie.metadata.record.level.index.enable"
+        metadata = "hoodie.metadata.enable"
+        for extra in ({}, {enabled: "false"}, {"hoodie.metadata.global.record.level.index.enable": "true"}):
+            rows, warnings = review(BUNDLED, {**writer, **extra}, {}, "spark")
+            self.assertEqual(warnings, [])
+            row, = rows
+            self.assertEqual(row[:4], ["GATE_OFF", "writer", INDEX, enabled])
+            self.assertIn("SIMPLE", row[4].split())
+        self.assertEqual(findings({**writer, enabled: "true"}), set())
+        rows, _ = review(BUNDLED, {**writer, enabled: "true", metadata: "false"}, {}, "spark")
+        self.assertEqual([r[:4] for r in rows], [["GATE_OFF", "writer", INDEX, metadata]])
+        for engine in (None, "flink", "java"):
+            self.assertNotIn(("GATE_OFF", INDEX), findings(writer, engine=engine))
+
     def test_spark_existing_record_index(self):
-        writer = {INDEX: "GLOBAL_RECORD_LEVEL_INDEX", "hoodie.metadata.auto.delete.partitions": "false"}
         partitions = "hoodie.table.metadata.partitions"
         stored = {partitions: "files, record_index"}
-        self.assertNotIn(("GATE_OFF", INDEX), findings(writer, stored))
-        self.assertIn(("GATE_OFF", INDEX), findings({**writer, "hoodie.metadata.enable": "false"}, stored))
-        self.assertIn(("GATE_OFF", INDEX), findings({INDEX: "GLOBAL_RECORD_LEVEL_INDEX"}, stored))
-        self.assertIn(("GATE_OFF", INDEX), findings(writer, {partitions + ".inflight": "record_index"}))
+        for kind in ("GLOBAL_RECORD_LEVEL_INDEX", "RECORD_LEVEL_INDEX"):
+            writer = {INDEX: kind, "hoodie.metadata.auto.delete.partitions": "false"}
+            self.assertNotIn(("GATE_OFF", INDEX), findings(writer, stored))
+            self.assertIn(("GATE_OFF", INDEX), findings({**writer, "hoodie.metadata.enable": "false"}, stored))
+            self.assertIn(("GATE_OFF", INDEX), findings({INDEX: kind}, stored))
+            self.assertIn(("GATE_OFF", INDEX), findings(writer, {partitions + ".inflight": "record_index"}))
 
     def test_metadata_gates(self):
         streaming = "hoodie.metadata.streaming.write.enabled"
