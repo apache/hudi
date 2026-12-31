@@ -807,6 +807,19 @@ def hudi_call(what, fn, *args, **kwargs):
         raise
 
 
+def latest_commit(timeline):
+    """The requested time of the latest completed commit, or None when there is none yet, for
+    which hudi-rs raises instead."""
+    try:
+        return timeline.get_latest_commit_timestamp()
+    except Exception as exc:  # noqa: BLE001
+        if not _is_hudi_error(exc):
+            raise
+        if "no completed commit" in str(exc).lower():
+            return None
+        raise hudi_error(exc, "finding the latest commit") from None
+
+
 # The options each open table was given, which hudi_options() echoes back with the stored ones.
 _PASSED_OPTIONS = {}
 

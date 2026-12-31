@@ -72,17 +72,23 @@ def find_by_path(catalog, path, databases, max_tables, warnings):
     return found
 
 
+def read_partitions(catalog, table, max_partitions, warnings, consequence):
+    """The partitions and whether there are more, or ``(None, False)`` with a warning when the
+    catalog could not list them, so that the other registrations are still read."""
+    try:
+        return catalog.partitions(table.database, table.name, max_partitions)
+    except lt.ToolError as exc:
+        if exc.code != "CATALOG_NOT_REACHABLE":
+            raise
+        warnings.append("%s; %s." % (exc.message, consequence % table.qualified_name))
+        return None, False
+
+
 def summary_row(catalog_name, table, path, max_partitions, catalog, warnings):
     count = None
     if table.partition_keys:
-        try:
-            parts, more = catalog.partitions(table.database, table.name, max_partitions)
-        except lt.ToolError as exc:
-            if exc.code != "CATALOG_NOT_REACHABLE":
-                raise
-            warnings.append("%s; partition_count of %s is left unknown."
-                            % (exc.message, table.qualified_name))
-            parts, more = None, False
+        parts, more = read_partitions(catalog, table, max_partitions, warnings,
+                                      "partition_count of %s is left unknown")
         if more:
             warnings.append("%s has more than %d partitions; partition_count is left unknown."
                             % (table.qualified_name, max_partitions))
@@ -134,13 +140,13 @@ def lookup(args):
                     rows += [[catalog_name, table.database, table.name, i, col, kind,
                               i >= len(table.columns)] for i, (col, kind) in enumerate(keys)]
                 else:
-                    parts, more = catalog.partitions(table.database, table.name,
-                                                     args.max_partitions)
+                    parts, more = read_partitions(catalog, table, args.max_partitions, warnings,
+                                                  "the partitions of %s are not listed")
                     if more:
                         warnings.append("%s: only the first %d partitions are listed."
                                         % (table.qualified_name, args.max_partitions))
                     rows += [[catalog_name, table.database, table.name, values, location]
-                             for values, location in parts]
+                             for values, location in parts or []]
         except lt.ToolError as exc:
             if exc.code == "CAPABILITY_NOT_AVAILABLE":
                 statuses.append(status_row(catalog_name, "client_missing",
