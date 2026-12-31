@@ -426,6 +426,42 @@ class TestDataSkippingQuery extends HoodieSparkSqlTestBase {
     }
   }
 
+  test("Partition statistics order strings by their UTF-8 bytes") {
+    // U+FF21 sorts before U+1F600 in UTF-8, but after it in UTF-16
+    val names = Seq("a", "\uFF21", "\uD83D\uDE00")
+    Seq("cow", "mor").foreach { tableType =>
+      withTempDir { tmp =>
+        val tableName = generateTableName
+        withSQLConf(
+          "hoodie.metadata.enable" -> "true",
+          "hoodie.metadata.index.column.stats.enable" -> "true",
+          "hoodie.metadata.index.partition.stats.enable" -> "true",
+          "hoodie.parquet.small.file.limit" -> "0",
+          "hoodie.enable.data.skipping" -> "false",
+          "hoodie.fileIndex.dataSkippingFailureMode" -> "strict"
+        ) {
+          spark.sql(
+            s"""
+               |create table $tableName (id int, name string, ts long, dt string) using hudi
+               | tblproperties (primaryKey = 'id', orderingFields = 'ts', type = '$tableType')
+               | partitioned by (dt)
+               | location '${tmp.getCanonicalPath}'
+               |""".stripMargin)
+          // One file per value
+          names.zipWithIndex.foreach { case (name, id) =>
+            spark.sql(s"insert into $tableName values ($id, '$name', 1, 'p1')")
+          }
+          checkWithAndWithoutDataSkipping(tableName) {
+            names.zipWithIndex.foreach { case (name, id) =>
+              checkAnswer(s"select id from $tableName where name = '$name'")(Seq(id))
+            }
+            checkAnswer(s"select id from $tableName where name > '${names(1)}'")(Seq(2))
+          }
+        }
+      }
+    }
+  }
+
   test("Partition statistics survive MOR delete-only inline log appends") {
     withTempDir { tmp =>
       val tableName = generateTableName

@@ -76,6 +76,22 @@ public class TestHoodieColumnRangeMetadata {
   }
 
   @Test
+  public void testMergeOrdersStringsByUtf8Bytes() {
+    // U+FF21 sorts before U+1F600 in UTF-8, but after it in UTF-16
+    String fullwidth = new String(Character.toChars(0xFF21));
+    String emoji = new String(Character.toChars(0x1F600));
+    HoodieColumnRangeMetadata<String> left =
+        HoodieColumnRangeMetadata.create("f1.parquet", COL, fullwidth, fullwidth, 0L, 1L, 1L, 2L, ValueMetadata.V1EmptyMetadata.get());
+    HoodieColumnRangeMetadata<String> right =
+        HoodieColumnRangeMetadata.create("f2.parquet", COL, emoji, emoji, 0L, 1L, 1L, 2L, ValueMetadata.V1EmptyMetadata.get());
+    for (HoodieColumnRangeMetadata<String> merged : Arrays.asList(
+        HoodieColumnRangeMetadata.merge(left, right), HoodieColumnRangeMetadata.merge(right, left))) {
+      assertEquals(fullwidth, merged.getMinValue());
+      assertEquals(emoji, merged.getMaxValue());
+    }
+  }
+
+  @Test
   public void testColumnStatsRecordWithoutStats() {
     HoodieColumnRangeMetadata<Comparable> range = HoodieColumnRangeMetadata.createWithoutStats("f.parquet", COL, 5L, 1L, 2L, ValueMetadata.V1EmptyMetadata.get());
     HoodieMetadataColumnStats stats = HoodieMetadataPayload.createColumnStatsRecords("p", Collections.singletonList(range), false)

@@ -22,6 +22,7 @@ package org.apache.hudi.metadata.stats;
 import org.apache.hudi.avro.model.HoodieMetadataColumnStats;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.table.HoodieTableVersion;
+import org.apache.hudi.common.util.StringUtils;
 import org.apache.hudi.common.util.ValidationUtils;
 import org.apache.hudi.metadata.HoodieIndexVersion;
 
@@ -221,6 +222,18 @@ public class HoodieColumnRangeMetadata<T extends Comparable> implements Serializ
     return new HoodieColumnRangeMetadata<>(filePath, columnName, min, max, nullCount, valueCount, totalSize, totalUncompressedSize, left.getValueMetadata());
   }
 
+  /**
+   * Compares two non-null min / max values in the order the query engines and the file formats use. Strings are ordered
+   * by their UTF-8 bytes, which differs from {@link String#compareTo(String)} for supplementary characters.
+   */
+  @SuppressWarnings("unchecked")
+  public static int compareValues(Comparable val1, Comparable val2) {
+    if (val1 instanceof String && val2 instanceof String) {
+      return StringUtils.compareUtf8Bytes((String) val1, (String) val2);
+    }
+    return val1.compareTo(val2);
+  }
+
   private static <T extends Comparable<T>> T minVal(T val1, T val2) {
     if (val1 == null) {
       return val2;
@@ -228,7 +241,7 @@ public class HoodieColumnRangeMetadata<T extends Comparable> implements Serializ
     if (val2 == null) {
       return val1;
     }
-    return val1.compareTo(val2) < 0 ? val1 : val2;
+    return compareValues(val1, val2) < 0 ? val1 : val2;
   }
 
   private static <T extends Comparable<T>> T maxVal(T val1, T val2) {
@@ -238,6 +251,6 @@ public class HoodieColumnRangeMetadata<T extends Comparable> implements Serializ
     if (val2 == null) {
       return val1;
     }
-    return val1.compareTo(val2) > 0 ? val1 : val2;
+    return compareValues(val1, val2) > 0 ? val1 : val2;
   }
 }

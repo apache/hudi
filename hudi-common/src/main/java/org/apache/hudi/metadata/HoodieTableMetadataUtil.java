@@ -2357,14 +2357,14 @@ public class HoodieTableMetadataUtil {
         (Comparable) Stream.of((Comparable) prevValueMetadata.unwrapValue(prevColumnStats.getMinValue()),
             (Comparable) newValueMetadata.unwrapValue(newColumnStats.getMinValue()))
             .filter(Objects::nonNull)
-            .min(Comparator.naturalOrder())
+            .min(HoodieColumnRangeMetadata::compareValues)
             .orElse(null));
 
     Comparable maxValue = !hasStats ? null : newValueMetadata.standardizeJavaTypeAndPromote(
         (Comparable) Stream.of(prevValueMetadata.unwrapValue(prevColumnStats.getMaxValue()),
                 (Comparable) newValueMetadata.unwrapValue(newColumnStats.getMaxValue()))
             .filter(Objects::nonNull)
-            .max(Comparator.naturalOrder())
+            .max(HoodieColumnRangeMetadata::compareValues)
             .orElse(null));
 
     HoodieMetadataColumnStats.Builder columnStatsBuilder = HoodieMetadataColumnStats.newBuilder(HoodieMetadataPayload.METADATA_COLUMN_STATS_BUILDER_STUB.get())

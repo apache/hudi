@@ -903,6 +903,20 @@ class TestHoodieTableMetadataUtil {
     assertEquals(bounded.getMaxValue(), merged.getMaxValue());
   }
 
+  @Test
+  void testMergeColumnStatsRecordsOrdersStringsByUtf8Bytes() {
+    // U+FF21 sorts before U+1F600 in UTF-8, but after it in UTF-16
+    Map<String, HoodieSchema> columns = Collections.singletonMap("name", HoodieSchema.create(HoodieSchemaType.STRING));
+    HoodieMetadataColumnStats fullwidth = partitionStatsRecord(partitionStatsRange("p1", "name", new String(Character.toChars(0xFF21)), 0, columns));
+    HoodieMetadataColumnStats emoji = partitionStatsRecord(partitionStatsRange("p1", "name", new String(Character.toChars(0x1F600)), 0, columns));
+    for (HoodieMetadataColumnStats merged : Arrays.asList(
+        HoodieTableMetadataUtil.mergeColumnStatsRecords(fullwidth, emoji),
+        HoodieTableMetadataUtil.mergeColumnStatsRecords(emoji, fullwidth))) {
+      assertEquals(fullwidth.getMinValue(), merged.getMinValue());
+      assertEquals(emoji.getMaxValue(), merged.getMaxValue());
+    }
+  }
+
   private static HoodieMetadataColumnStats boundedNameStats() {
     Map<String, HoodieSchema> columns = Collections.singletonMap("name", HoodieSchema.create(HoodieSchemaType.STRING));
     return partitionStatsRecord(partitionStatsRange("p1", "name", "bob", 0, columns));
