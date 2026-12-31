@@ -48,7 +48,7 @@ import org.apache.spark.sql.sources.Filter
 import org.apache.spark.sql.types.{ArrayType, ByteType, DoubleType, FloatType, LongType, MetadataBuilder, StructField, StructType}
 import org.apache.spark.sql.vectorized.{ColumnVector, ColumnarBatch}
 
-import java.util.function.{Function => JFunction}
+import java.util.function.{Function => JFunction, UnaryOperator}
 
 import scala.collection.JavaConverters._
 
@@ -139,31 +139,59 @@ class SparkFileFormatInternalRowReaderContext(baseFileReader: SparkColumnarFileR
     merger != null && merger.isPresent && merger.get.getMergingStrategy == PAYLOAD_BASED_MERGE_STRATEGY_UUID
   }
 
-  // True only when there is a Spark 4.1 PushVariantIntoScan projection to apply AND the table is
-  // not using a custom (payload-based) merger. Payload-based tables round-trip records through
-  // PayloadUpdateProcessor.convertToAvroRecord against a schema that still types variant fields as
-  // VariantType, so a row already rewritten into the projected struct shape would be mis-decoded.
-  // Single source of truth for both reader paths (parquet native projection + avro rewrite).
-  private def shouldProjectVariants(): Boolean = hasVariantProjection && !isPayloadBasedMerge
+  private def hasLogFilesToMerge: Boolean = java.lang.Boolean.TRUE.equals(getHasLogFiles)
+
+  // True when a Spark 4.1+ PushVariantIntoScan projection must be deferred past the merge:
+  // payload-based MOR merges round-trip base and log records through Avro against HoodieSchema
+  // (where variant columns stay VariantType), so both sides stay native VariantVal during the
+  // merge and the projection runs once on the reader output via getOutputRecordProjection.
+  private def shouldDeferVariantProjection: Boolean =
+    hasVariantProjection && isPayloadBasedMerge && hasLogFilesToMerge
+
+  // True when the scan and merge itself carry the PushVariantIntoScan projected struct shape
+  // (base-file overlay and record-context rowShape). Base-only slices on a payload-based table
+  // perform no merge, so they keep native Parquet projection.
+  private def shouldProjectVariantsInScan: Boolean =
+    hasVariantProjection && !shouldDeferVariantProjection
+
+  // True when log readers (parquet native projection + avro rewrite) should project variants.
+  private def shouldProjectLogVariants: Boolean =
+    hasVariantProjection && !isPayloadBasedMerge
 
   // HoodieFileGroupReader installs the schema handler after initRecordMerger and before it asks for
   // the output converter, so this is where the record context learns what shape its rows carry.
-  // Base-file rows are ALWAYS read in the projected shape (getFileRecordIterator overlays it
-  // unconditionally); log rows only when shouldProjectVariants rewrites them, so the payload-based
-  // exclusion applies only when there are log files to merge. Every row writer and field accessor
-  // the record context builds from an engine schema needs the shape: the output converter, which
-  // projects the reader's required schema down to the requested one
-  // (FileGroupReaderSchemaHandler.getOutputConverter), the bootstrap skeleton/data join
+  // When shouldProjectVariantsInScan holds, base rows (and any log rows) are read in the projected
+  // shape; on a payload-based slice with log files, both sides stay native VariantVal for the Avro
+  // merge and getOutputRecordProjection applies the PushVariantIntoScan projection once on output.
+  // Every row writer and field accessor the record context builds from an engine schema needs the
+  // shape: the output converter, which projects the reader's required schema down to the requested
+  // one (FileGroupReaderSchemaHandler.getOutputConverter), the bootstrap skeleton/data join
   // (getBootstrapProjection), and the partial-update merges that rebuild a row field by field
   // (SparkRecordMergingUtils.mergePartialRecords, mergeWithEngineRecord). Without it they read the
   // projection struct through UnsafeRow.getVariant - byte-identical only while the struct's null
   // bitset stays small, and a NegativeArraySizeException once enough pushed fields are null.
   override def setSchemaHandler(schemaHandler: FileGroupReaderSchemaHandler[InternalRow]): Unit = {
     super.setSchemaHandler(schemaHandler)
-    if (hasVariantProjection && (!isPayloadBasedMerge || !getHasLogFiles)) {
+    if (shouldProjectVariantsInScan) {
       val requiredStruct = sparkRequiredSchema.get
       recordContext.asInstanceOf[BaseSparkInternalRecordContext].setRowShape(
         overlayVariantProjections(_, requiredStruct))
+    }
+  }
+
+  override def getOutputRecordProjection(requestedSchema: HoodieSchema): HOption[UnaryOperator[InternalRow]] = {
+    if (!shouldDeferVariantProjection) {
+      HOption.empty()
+    } else {
+      val requestedStruct = HoodieInternalRowUtils.getCachedSchema(requestedSchema)
+      val targetStruct = overlayVariantProjections(requestedStruct, sparkRequiredSchema.get)
+      sparkAdapter.buildVariantProjector(requestedStruct, targetStruct) match {
+        case Some(projector) =>
+          HOption.of(new UnaryOperator[InternalRow] {
+            override def apply(row: InternalRow): InternalRow = projector(row)
+          })
+        case None => HOption.empty()
+      }
     }
   }
 
@@ -175,7 +203,7 @@ class SparkFileFormatInternalRowReaderContext(baseFileReader: SparkColumnarFileR
   override def projectLogBlockRecords(
       recordIterator: ClosableIterator[InternalRow],
       dataBlockSchema: HoodieSchema): ClosableIterator[InternalRow] = {
-    if (!shouldProjectVariants()) {
+    if (!shouldProjectLogVariants) {
       return recordIterator
     }
     val requiredStruct = sparkRequiredSchema.get
@@ -204,12 +232,18 @@ class SparkFileFormatInternalRowReaderContext(baseFileReader: SparkColumnarFileR
       assert(getRecordContext.supportsParquetRowIndex())
     }
     // Use the engine's augmented requiredSchema (includes merger metadata cols the merger
-    // reads from base rows), but overlay the projected variant shape from sparkRequiredSchema
-    // so parquet-mr's PushVariantIntoScan kicks in (HoodieSchema collapses the projected
-    // struct back to VariantType, dropping the VariantMetadata parquet-mr looks for).
-    val structType = sparkRequiredSchema match {
-      case Some(sparkReq) => overlayVariantProjections(HoodieInternalRowUtils.getCachedSchema(requiredSchema), sparkReq)
-      case None => HoodieInternalRowUtils.getCachedSchema(requiredSchema)
+    // reads from base rows), overlaying the projected variant shape from sparkRequiredSchema
+    // when the scan itself should project variants (HoodieSchema collapses the projected
+    // struct back to VariantType, dropping the VariantMetadata parquet-mr looks for). On a
+    // payload-based MOR merge both base and log files stay native VariantType and
+    // getOutputRecordProjection projects once on reader output.
+    val isLogFile = FSUtils.isLogFile(filePath)
+    val shouldOverlayVariantProjection =
+      if (isLogFile) shouldProjectLogVariants else shouldProjectVariantsInScan
+    val structType = if (shouldOverlayVariantProjection) {
+      overlayVariantProjections(HoodieInternalRowUtils.getCachedSchema(requiredSchema), sparkRequiredSchema.get)
+    } else {
+      HoodieInternalRowUtils.getCachedSchema(requiredSchema)
     }
 
     // Parquet stores VECTOR as FIXED_LEN_BYTE_ARRAY, so the reader needs BinaryType
@@ -250,7 +284,7 @@ class SparkFileFormatInternalRowReaderContext(baseFileReader: SparkColumnarFileR
     // overlaid above. Spark < 4.1 cannot reconstruct shredded values on read (SPARK-54410)
     // and the adapter returns None; Spark 4.0 does write shredded files, so its pre-existing
     // read-side gap stays as is.
-    val isParquetBaseFile = !isInlineLog && !FSUtils.isLogFile(filePath) &&
+    val isParquetBaseFile = !isInlineLog && !isLogFile &&
       HoodieFileFormat.fromFileExtension(filePath.getFileExtension) == HoodieFileFormat.PARQUET
     val (readStructTypeForScan, variantOrdinals) =
       if (sparkRequiredSchema.isEmpty && isParquetBaseFile) {
@@ -261,7 +295,7 @@ class SparkFileFormatInternalRowReaderContext(baseFileReader: SparkColumnarFileR
       }
 
     val (readSchema, readFilters) = getSchemaAndFiltersForRead(readStructTypeForScan, hasRowIndexField)
-    if (FSUtils.isLogFile(filePath)) {
+    if (isLogFile) {
       // NOTE: now only primary key based filtering is supported for log files
       // Position-based merging pairs log records with the RECORD_POSITIONS bitmap by index (see
       // PositionBasedFileGroupRecordBuffer), which requires the record stream to contain every
@@ -279,7 +313,7 @@ class SparkFileFormatInternalRowReaderContext(baseFileReader: SparkColumnarFileR
         case HoodieFileFormat.PARQUET =>
           val reader = new HoodieSparkFileReaderFactory(storage).newParquetFileReader(filePath)
             .asInstanceOf[HoodieSparkParquetReader]
-          val rawIterator = if (shouldProjectVariants()) {
+          val rawIterator = if (shouldOverlayVariantProjection) {
             // Thread the variant-overlaid struct (carrying VariantMetadata that HoodieSchema can't
             // represent) so parquet-mr decodes variants into the projected struct shape natively,
             // mirroring the base-file branch below. Gated so payload-based tables keep full variants.

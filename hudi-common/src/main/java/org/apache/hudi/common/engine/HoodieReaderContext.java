@@ -63,6 +63,7 @@ import java.io.IOException;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.function.UnaryOperator;
 
 import static org.apache.hudi.common.config.HoodieReaderConfig.RECORD_MERGE_IMPL_CLASSES_DEPRECATED_WRITE_CONFIG_KEY;
 import static org.apache.hudi.common.config.HoodieReaderConfig.RECORD_MERGE_IMPL_CLASSES_WRITE_CONFIG_KEY;
@@ -364,6 +365,18 @@ public abstract class HoodieReaderContext<T> {
    */
   public ClosableIterator<T> projectLogBlockRecords(ClosableIterator<T> recordIterator, HoodieSchema dataBlockSchema) {
     return recordIterator;
+  }
+
+  /**
+   * Returns an optional engine-specific projection applied to each record emitted by the file group
+   * reader after merging and schema projection to {@code requestedSchema} (for example, a Spark 4.1+
+   * PushVariantIntoScan projection deferred past a payload-based merge whose Avro round trip
+   * requires native variant values). Default is empty.
+   *
+   * @param requestedSchema the schema of the records emitted by the reader before this projection
+   */
+  public Option<UnaryOperator<T>> getOutputRecordProjection(HoodieSchema requestedSchema) {
+    return Option.empty();
   }
 
   public Option<Pair<String, String>> getPayloadClasses(TypedProperties props) {
