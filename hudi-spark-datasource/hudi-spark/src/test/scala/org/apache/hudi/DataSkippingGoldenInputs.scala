@@ -149,6 +149,15 @@ object DataSkippingGoldenInputs {
     new org.apache.spark.sql.catalyst.expressions.Left(s, Subtract(Length(s), Literal(1))))
 
   /**
+   * Prefix-substring boundary terms added after the golden file was first generated, kept out of
+   * [[terms]] for the same reason as [[dateTimeTerms]]. Neither has a range: position 2 drops the
+   * leading character, and a column-referencing length can reverse the ordering.
+   */
+  private val prefixBoundaryTerms: Seq[Expression] = Seq(
+    Substring(s, Literal(2), Literal(2)),
+    Substring(s, Literal(1), Subtract(Length(s), Literal(1))))
+
+  /**
    * Sets a time zone wherever the analyzer would, so that resolution does not depend on the Spark
    * version (for ex, `cast(s as date)` needs a time zone on Spark 3.5 but not on Spark 4). Inputs
    * meant to be unresolved are unresolved for another reason.
@@ -179,8 +188,8 @@ object DataSkippingGoldenInputs {
 
   /**
    * Every input, in golden file order: the leaves, a seeded sample of AND / OR / NOT trees, the
-   * struct and array leaves, the leaves of [[dateTimeTerms]], of [[overflowTerms]], then of
-   * [[nonConstantOperandTerms]].
+   * struct and array leaves, the leaves of [[dateTimeTerms]], of [[overflowTerms]], of
+   * [[nonConstantOperandTerms]], then of [[prefixBoundaryTerms]].
    */
   def inputs: Seq[Expression] = {
     val allLeaves = terms.map(withTimeZone).flatMap(leaves).map(withTimeZone)
@@ -200,7 +209,8 @@ object DataSkippingGoldenInputs {
     allLeaves ++ (1 to 60).map(_ => tree(3)) ++ nestedLeaves ++
       dateTimeTerms.map(withTimeZone).flatMap(leaves).map(withTimeZone) ++
       overflowTerms.map(withTimeZone).flatMap(leaves).map(withTimeZone) ++
-      nonConstantOperandTerms.map(withTimeZone).flatMap(leaves).map(withTimeZone)
+      nonConstantOperandTerms.map(withTimeZone).flatMap(leaves).map(withTimeZone) ++
+      prefixBoundaryTerms.map(withTimeZone).flatMap(leaves).map(withTimeZone)
   }
 
   /**

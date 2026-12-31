@@ -17,7 +17,7 @@
 
 package org.apache.hudi
 
-import org.apache.spark.sql.catalyst.expressions.{Add, AttributeReference, BitwiseOr, Cast, DateAdd, DateDiff, DateFormatClass, DateSub, DayOfMonth, Divide, Exp, Expression, FromUnixTime, FromUTCTimestamp, GetTimestamp, Length, Literal, Log, Lower, Multiply, ParseToDate, ParseToTimestamp, Rand, ShiftLeft, ShiftRight, Sqrt, Subtract, ToUnixTimestamp, ToUTCTimestamp, TruncDate, UnaryMinus, UnixTimestamp, Upper}
+import org.apache.spark.sql.catalyst.expressions.{Add, AttributeReference, BitwiseOr, Cast, DateAdd, DateDiff, DateFormatClass, DateSub, DayOfMonth, Divide, Exp, Expression, FromUnixTime, FromUTCTimestamp, GetTimestamp, Length, Literal, Log, Lower, Multiply, ParseToDate, ParseToTimestamp, Rand, ShiftLeft, ShiftRight, Sqrt, Substring, Subtract, ToUnixTimestamp, ToUTCTimestamp, TruncDate, UnaryMinus, UnixTimestamp, Upper}
 import org.apache.spark.sql.hudi.dataskipping.{ColumnStatsSource, TermRange}
 import org.apache.spark.sql.types.{BinaryType, BooleanType, ByteType, DataType, DateType, Decimal, DecimalType, DoubleType, FloatType, IntegerType, LongType, ShortType, StringType, TimestampType}
 import org.junit.jupiter.api.Assertions.{assertEquals, assertTrue}
@@ -200,16 +200,47 @@ class TestHoodieCatalystExpressionUtils extends SparkAdapterSupport {
   }
 
   @Test
-  def testLeftRequiresConstantLength(): Unit = {
-    def left(str: Expression, len: Expression): Expression = new org.apache.spark.sql.catalyst.expressions.Left(str, len)
-    // left(s, length(s) - 1) maps 'ab' to 'a', but the larger 'b' to '', so a length referencing the
-    // column must not match.
-    assertEquals(None, matched(left(strAttr, Subtract(Length(strAttr), Literal(1)))))
-    // Data skipping re-evaluates the length against the min/max bounds, so it must be a constant.
-    assertEquals(None, matched(left(strAttr, Cast(Rand(Literal(0L)), IntegerType))))
-    // A foldable length is accepted, as the optimizer would fold it into a literal.
-    assertEquals(Some(strAttr), matched(left(strAttr, Literal(2))))
-    assertEquals(Some(strAttr), matched(left(strAttr, Add(Literal(1), Literal(1)))))
+  def testPrefixSubstringTransformationsPreserveOrdering(): Unit = {
+    // Left is RuntimeReplaceable: the optimizer replaces left(s, n) with Substring(s, 1, n), so the
+    // pre-optimizer Left shape is not matched while its replacement is.
+    val leftExpr = new org.apache.spark.sql.catalyst.expressions.Left(strAttr, Literal(2))
+    assertEquals(None, matched(leftExpr))
+    assertTrue(leftExpr.replacement.isInstanceOf[Substring])
+    assertEquals(Some(strAttr), matched(leftExpr.replacement))
+
+    // Direct 3-arg and 2-arg (len = Int.MaxValue) prefix Substring are total and unguarded.
+    assertEquals(Some(false), guarded(Substring(strAttr, Literal(1), Literal(2)), strAttr))
+    assertEquals(Some(strAttr), matched(new Substring(strAttr, Literal(1))))
+    // Foldable position 1 and foldable constant lengths (including <= 0) are accepted.
+    assertEquals(Some(strAttr), matched(Substring(strAttr, Add(Literal(0), Literal(1)), Add(Literal(1), Literal(1)))))
+    assertEquals(Some(strAttr), matched(Substring(strAttr, Literal(1), Literal(0))))
+    assertEquals(Some(strAttr), matched(Substring(strAttr, Literal(1), Literal(-1))))
+    // Binary columns compare by bytes as default strings do.
+    assertEquals(Some(binAttr), matched(Substring(binAttr, Literal(1), Literal(2))))
+
+    // Positions > 1, negative, or non-constant drop leading characters or vary per row and break ordering.
+    assertEquals(None, matched(Substring(strAttr, Literal(2), Literal(2))))
+    assertEquals(None, matched(Substring(strAttr, Literal(-2), Literal(2))))
+    assertEquals(None, matched(Substring(strAttr, Length(strAttr), Literal(2))))
+    assertEquals(None, matched(Substring(strAttr, Cast(Rand(Literal(0L)), IntegerType), Literal(2))))
+    // Spark SQL treats position 0 like 1, and a null position yields null; both are conservatively rejected.
+    assertEquals(None, matched(Substring(strAttr, Literal(0), Literal(2))))
+    assertEquals(None, matched(Substring(strAttr, Literal(null, IntegerType), Literal(2))))
+
+    // substring(s, 1, length(s) - 1) maps 'ab' to 'a', but the larger 'b' to '', so a length
+    // referencing the column or non-deterministic must not match; null length is also rejected.
+    assertEquals(None, matched(Substring(strAttr, Literal(1), Subtract(Length(strAttr), Literal(1)))))
+    assertEquals(None, matched(Substring(strAttr, Literal(1), Cast(Rand(Literal(0L)), IntegerType))))
+    assertEquals(None, matched(Substring(strAttr, Literal(1), Literal(null, IntegerType))))
+
+    // Non-string/non-binary input is rejected.
+    assertEquals(None, matched(Substring(intAttr, Literal(1), Literal(2))))
+    if (HoodieSparkUtils.gteqSpark4_0) {
+      // Collated strings do not preserve collation order under prefix truncation.
+      val unicode = StringType.getClass.getMethod("apply", classOf[String])
+        .invoke(StringType, "UNICODE").asInstanceOf[DataType]
+      assertEquals(None, matched(Substring(AttributeReference("cs", unicode)(), Literal(1), Literal(1))))
+    }
   }
 
   @Test

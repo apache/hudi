@@ -781,18 +781,21 @@ class TestDataSkippingOracle extends HoodieSparkClientTestBase {
     println(s"[oracle:${path.id}] ${hand.size} hand-written templates; function probe: ${discovery.functions} functions, " +
       s"${discovery.resolved} calls resolved, ${discovery.ranged} derive a range, ${discovery.templates.size} templates added " +
       f"(${discovery.seconds}%.1fs): ${discovery.templates.map(rt => s"${rt.template.id} on ${rt.template.column}").mkString(", ")}")
-    // NOTE: A rule family can be out of reach of every query, which is why this is printed and not failed
-    //       on: the optimizer rewrites `left` into `substring` before data skipping sees it (PrefixRule)
     println(s"[oracle:${path.id}] templates per rule arm reached: " +
       discovery.arms.toSeq.sortBy(_._1).map { case (arm, count) => s"$arm=$count" }.mkString(", ") +
       s"; rule families no template reaches: ${if (discovery.unreached.isEmpty) "none" else discovery.unreached.mkString(", ")}")
     val probeProblems =
-      if (discovery.resolved < MIN_PROBE_RESOLVED || discovery.ranged < MIN_PROBE_RANGED) {
+      (if (discovery.resolved < MIN_PROBE_RESOLVED || discovery.ranged < MIN_PROBE_RANGED) {
         Seq(s"the function probe resolved ${discovery.resolved} calls, of which ${discovery.ranged} derive a range, " +
           s"expected at least $MIN_PROBE_RESOLVED and $MIN_PROBE_RANGED")
       } else {
         Seq.empty
-      }
+      }) ++
+      (if (discovery.unreached.nonEmpty) {
+        Seq(s"rule families no template reaches: ${discovery.unreached.mkString(", ")}")
+      } else {
+        Seq.empty
+      })
 
     DIMS.zipWithIndex.foreach { case (dim, dimIdx) =>
       withDim(dim) {

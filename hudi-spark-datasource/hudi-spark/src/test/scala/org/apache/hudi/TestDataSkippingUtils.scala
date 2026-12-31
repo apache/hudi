@@ -454,7 +454,7 @@ class TestDataSkippingUtils extends HoodieSparkClientTestBase with SparkAdapterS
 
 
   @ParameterizedTest
-  @MethodSource(Array("testDateTimeFilterExpressionsSource", "testIntegralOverflowSource"))
+  @MethodSource(Array("testDateTimeFilterExpressionsSource", "testIntegralOverflowSource", "testPrefixFilterExpressionsSource"))
   def testLookupThroughFullOptimizer(sourceFilterExprStr: String,
                                      input: Seq[IndexRow],
                                      expectedOutput: Seq[String]): Unit = {
@@ -500,7 +500,7 @@ class TestDataSkippingUtils extends HoodieSparkClientTestBase with SparkAdapterS
   /**
    * Runs `filter` through the full session optimizer before translating it, as on the read path: the
    * optimizer's ReplaceExpressions rewrites RuntimeReplaceable nodes (for ex, to_date and
-   * to_timestamp into GetTimestamp) before any filter reaches Hudi's file pruning.
+   * to_timestamp into GetTimestamp, and left into Substring) before any filter reaches Hudi's file pruning.
    */
   private def lookupThroughFullOptimizer(filter: String, input: Seq[IndexRow]): Seq[String] = {
     val optimizedFilterExpr = fullyOptimize(resolveExpr(spark, filter, sourceTableSchema))
@@ -508,8 +508,9 @@ class TestDataSkippingUtils extends HoodieSparkClientTestBase with SparkAdapterS
       optimizedFilterExpr.collectFirst {
         case p: ParseToDate => p
         case p: ParseToTimestamp => p
+        case l: org.apache.spark.sql.catalyst.expressions.Left => l
       }.isEmpty,
-      s"Expected ReplaceExpressions to rewrite RuntimeReplaceable date parsing nodes, got: $optimizedFilterExpr")
+      s"Expected ReplaceExpressions to rewrite RuntimeReplaceable nodes, got: $optimizedFilterExpr")
     applyFilterExpr(optimizedFilterExpr, input)
   }
 
@@ -1558,22 +1559,53 @@ object TestDataSkippingUtils {
             C_maxValue = new Timestamp(1709380800000L), // 2024-03-02 12:00Z
             C_nullCount = 0)
         ),
-        Seq("file_1")),
-      // left(B, length(B) - 1) maps 'ab' to 'a', but the larger 'b' to ''. Re-applying it over min/max
-      // stats would wrongly prune file_1 even though its 'ab' row matches; must fall back to always-true,
-      // keeping the file. Only OptimizeIn runs here, so left is not rewritten into substring (#19479)
+        Seq("file_1"))
+    )
+  }
+
+  def testPrefixFilterExpressionsSource(): java.util.stream.Stream[Arguments] = {
+    val inputYearStrings = Seq(
+      IndexRow("file_1", valueCount = 2, B_minValue = "2020-01-01", B_maxValue = "2021-12-31", B_nullCount = 0),
+      IndexRow("file_2", valueCount = 2, B_minValue = "2022-01-01", B_maxValue = "2022-06-01", B_nullCount = 0))
+    val inputShortStrings = Seq(
+      IndexRow("file_1", valueCount = 2, B_minValue = "ab", B_maxValue = "b", B_nullCount = 0),
+      IndexRow("file_2", valueCount = 2, B_minValue = "ca", B_maxValue = "cb", B_nullCount = 0))
+    val inputTimestamps = Seq(
+      IndexRow("file_1", valueCount = 2,
+        C_minValue = new Timestamp(1640995200000L), // 2022-01-01 00:00:00Z
+        C_maxValue = new Timestamp(1672531199000L), // 2022-12-31 23:59:59Z
+        C_nullCount = 0),
+      IndexRow("file_2", valueCount = 2,
+        C_minValue = new Timestamp(1672531200000L), // 2023-01-01 00:00:00Z
+        C_maxValue = new Timestamp(1704067199000L), // 2023-12-31 23:59:59Z
+        C_nullCount = 0))
+    java.util.stream.Stream.of(
+      // ReplaceExpressions rewrites left(B, n) into Substring(B, 1, n), which prunes when n is constant
+      arguments("left(B, 4) > '2021'", inputYearStrings, Seq("file_2")),
+      arguments("left(B, 1) = 'c'", inputShortStrings, Seq("file_2")),
+      // Direct 2-arg prefix substring (len = Int.MaxValue) prunes the same way
+      arguments("substring(B, 1) > '2021-12-31'", inputYearStrings, Seq("file_2")),
+      // Composition with another order-preserving rule
+      arguments("left(date_format(C, 'yyyy-MM-dd'), 4) > '2022'", inputTimestamps, Seq("file_2")),
+      // Non-positive constant length maps every non-null string to '' without throwing in ANSI mode
+      arguments("left(B, 0) = 'a'", inputShortStrings, Seq.empty[String]),
+      arguments("left(B, 0) = ''", inputShortStrings, Seq("file_1", "file_2")),
+      // Non-constant length: left(B, length(B) - 1) maps 'ab' to 'a', but the larger 'b' to ''.
+      // Re-applying it over min/max stats would wrongly prune file_1; must keep the file
       arguments(
         "left(B, length(B) - 1) = 'a'",
         Seq(IndexRow("file_1", valueCount = 2, B_minValue = "ab", B_maxValue = "b", B_nullCount = 0)),
         Seq("file_1")),
-      // With a constant length, it still translates and prunes
+      // Positions > 1 or < 0 break ordering: substring('ab', 2, 1) = 'b' > substring('ba', 2, 1) = 'a',
+      // and substring('ab', -2, 2) = 'ab' > substring('baa', -2, 2) = 'aa'; must keep the file
       arguments(
-        "left(B, 1) = 'c'",
-        Seq(
-          IndexRow("file_1", valueCount = 2, B_minValue = "ab", B_maxValue = "b", B_nullCount = 0),
-          IndexRow("file_2", valueCount = 2, B_minValue = "ca", B_maxValue = "cb", B_nullCount = 0)
-        ),
-        Seq("file_2"))
+        "substring(B, 2, 1) = 'b'",
+        Seq(IndexRow("file_1", valueCount = 2, B_minValue = "ab", B_maxValue = "ba", B_nullCount = 0)),
+        Seq("file_1")),
+      arguments(
+        "substring(B, -2, 2) = 'ab'",
+        Seq(IndexRow("file_1", valueCount = 2, B_minValue = "ab", B_maxValue = "baa", B_nullCount = 0)),
+        Seq("file_1"))
     )
   }
 
