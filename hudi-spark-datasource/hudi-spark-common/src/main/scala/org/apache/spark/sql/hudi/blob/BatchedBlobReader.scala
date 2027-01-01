@@ -24,13 +24,17 @@ import org.apache.hudi.common.schema.{HoodieSchema, HoodieSchemaType}
 import org.apache.hudi.common.util.HoodieStorageUtils
 import org.apache.hudi.io.SeekableDataInputStream
 import org.apache.hudi.storage.{HoodieStorage, StorageConfiguration, StoragePath}
+import org.apache.hudi.storage.hadoop.HadoopStorageConfiguration
 
+import org.apache.hadoop.conf.Configuration
+import org.apache.spark.SparkContext
 import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.{Dataset, Row}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{GenericRowWithSchema, SpecificInternalRow}
 import org.apache.spark.sql.types.{BinaryType, BlobType, DataType, StructField, StructType}
+import org.apache.spark.util.SerializableConfiguration
 import org.slf4j.LoggerFactory
 
 import java.io.InputStream
@@ -93,11 +97,16 @@ import scala.collection.mutable.ArrayBuffer
  *                       known once its row arrives, so this is called per read rather than once.
  * @param maxGapBytes    Maximum gap between ranges to consider for batching (default: 4KB)
  * @param lookaheadRows  Number of rows to buffer for batch detection (default: 50)
+ * @param tableBasePath  Base path of the Hudi table the blob column was read from, if known
  */
 class BatchedBlobReader(
                          resolveStorage: StoragePath => HoodieStorage,
                          maxGapBytes: Int = 4096,
-                         lookaheadRows: Int = 50) {
+                         lookaheadRows: Int = 50,
+                         tableBasePath: Option[String] = None) {
+
+  def this(resolveStorage: StoragePath => HoodieStorage, maxGapBytes: Int, lookaheadRows: Int) =
+    this(resolveStorage, maxGapBytes, lookaheadRows, None)
 
   private val logger = LoggerFactory.getLogger(classOf[BatchedBlobReader])
 
@@ -239,8 +248,9 @@ class BatchedBlobReader(
               // Case 2 or 3: Out-of-line — get reference struct (field 2)
               require(!accessor.isNullAt(blobStruct, 2), s"Out-of-line blob at row $rowIndex must set reference")
               val referenceStruct = accessor.getStruct(blobStruct, 2, HoodieSchema.Blob.getReferenceFieldCount)
-              val filePath = accessor.getString(referenceStruct, 0)
-              require(filePath != null && filePath.nonEmpty, s"Blob reference must have non-empty external_path at row $rowIndex")
+              val externalPath = accessor.getString(referenceStruct, 0)
+              require(externalPath != null && externalPath.nonEmpty, s"Blob reference must have non-empty external_path at row $rowIndex")
+              val filePath = BatchedBlobReader.resolveReferencePath(externalPath, tableBasePath)
               val offsetIsNull = accessor.isNullAt(referenceStruct, 1)
               val lengthIsNull = accessor.isNullAt(referenceStruct, 2)
               if (offsetIsNull && lengthIsNull) {
@@ -674,6 +684,40 @@ object BatchedBlobReader {
   val DATA_COL = "__temp__data"
 
   /**
+   * A broadcast [[HadoopStorageConfiguration]] reaches executors with a null configuration under Kryo
+   * without Hudi's registrator, since its configuration is transient.
+   */
+  def broadcastStorageConf(sc: SparkContext,
+                           storageConf: StorageConfiguration[_]): Broadcast[SerializableConfiguration] =
+    sc.broadcast(new SerializableConfiguration(storageConf.unwrapAs(classOf[Configuration])))
+
+  def storageConfFrom(broadcastConf: Broadcast[SerializableConfiguration]): StorageConfiguration[_] =
+    new HadoopStorageConfiguration(broadcastConf.value.value)
+
+  /**
+   * Resolves a reference's external_path: a path with a URI scheme or a leading slash is opened as given, and
+   * any other path is relative to the table base path.
+   *
+   * @throws IllegalArgumentException for a relative path when the base path is unknown or the path escapes it
+   */
+  def resolveReferencePath(externalPath: String, tableBasePath: Option[String]): String = {
+    if (externalPath.startsWith(StoragePath.SEPARATOR) || new StoragePath(externalPath).toUri.getScheme != null) {
+      externalPath
+    } else {
+      val base = tableBasePath.getOrElse(throw new IllegalArgumentException(
+        s"Blob reference '$externalPath' is relative to its table's base path, which is unknown here; read the blob column "
+          + "directly from the Hudi table, or pass tableBasePath to BatchedBlobReader.readBatched"))
+      val basePath = new StoragePath(base)
+      val resolved = new StoragePath(basePath, externalPath).toString
+      val baseString = basePath.toString
+      val basePrefix = if (baseString.endsWith(StoragePath.SEPARATOR)) baseString else baseString + StoragePath.SEPARATOR
+      require(resolved.startsWith(basePrefix),
+        s"Blob reference '$externalPath' resolves to '$resolved', outside the table base path '$base'")
+      resolved
+    }
+  }
+
+  /**
    * Read byte ranges from a DataFrame with a Blob column.
    *
    * The struct column must contain the HoodieSchema.Blob structure:
@@ -685,12 +729,16 @@ object BatchedBlobReader {
    * For best performance, sort the input DataFrame by the struct fields (file_path, offset)
    * before calling this method.
    *
+   * Without `tableBasePath`, a batch `df` takes the base path of the Hudi table its blob column is read from, as SQL
+   * `read_blob()` does; a streaming `df` needs `tableBasePath` for relative references.
+   *
    * @param df             Input DataFrame with struct column
    * @param storageConf    Storage configuration for file access
    * @param maxGapBytes    Max gap to consider consecutive (default: 4096)
    * @param lookaheadSize  Rows to buffer for batching (default: 50)
    * @param columnName     Optional column name to resolve. If not provided, searches for column with hudi_blob=true metadata
    * @param keepTempColumn If true, keeps __temp__data column; if false (default), renames it to original column name
+   * @param tableBasePath  Base path relative references resolve against (see [[resolveReferencePath]])
    * @return DataFrame with struct column + data column
    * @throws IllegalArgumentException if struct column is missing or has wrong schema
    */
@@ -700,7 +748,8 @@ object BatchedBlobReader {
       maxGapBytes: Int = DEFAULT_MAX_GAP_BYTES,
       lookaheadSize: Int = DEFAULT_LOOKAHEAD_SIZE,
       columnName: Option[String] = None,
-      keepTempColumn: Boolean = false): Dataset[Row] = {
+      keepTempColumn: Boolean = false,
+      tableBasePath: Option[String] = None): Dataset[Row] = {
 
     require(maxGapBytes >= 0, "maxGapBytes must be non-negative")
     require(lookaheadSize > 0, "lookaheadSize must be positive")
@@ -722,17 +771,25 @@ object BatchedBlobReader {
     require(isCompatibleBlobType(structField.dataType),
       s"Blob column '$structColName' must be compatible with BlobType (type, data, reference struct), found: ${structField.dataType}")
 
+    // Optimizing a streaming plan outside a running query fails.
+    val resolvedBasePath = if (tableBasePath.isDefined || df.isStreaming) {
+      tableBasePath
+    } else {
+      val plan = df.queryExecution.optimizedPlan
+      BlobTableBasePath.resolve(plan, plan.output(structColIdx))
+    }
+
     // Create output schema (input + data column)
     val outputSchema = df.schema.add(StructField(DATA_COL, BinaryType, nullable = true))
 
-    // Broadcast storage configuration
-    val broadcastConf = spark.sparkContext.broadcast(storageConf)
+    val broadcastConf = broadcastStorageConf(spark.sparkContext, storageConf)
 
     // Apply mapPartitions
     val result = df.mapPartitions { partition =>
       // Create reader for this partition
+      val partitionConf = storageConfFrom(broadcastConf)
       val reader = new BatchedBlobReader(
-        HoodieStorageUtils.getStorage(_, broadcastConf.value), maxGapBytes, lookaheadSize)
+        HoodieStorageUtils.getStorage(_, partitionConf), maxGapBytes, lookaheadSize, resolvedBasePath)
 
       // Import implicit instances for Row
       import RowAccessor.rowAccessor
@@ -751,6 +808,15 @@ object BatchedBlobReader {
       result.drop(structColName).withColumnRenamed(DATA_COL, structColName)
     }
   }
+
+  def readBatched(
+      df: Dataset[Row],
+      storageConf: StorageConfiguration[_],
+      maxGapBytes: Int,
+      lookaheadSize: Int,
+      columnName: Option[String],
+      keepTempColumn: Boolean): Dataset[Row] =
+    readBatched(df, storageConf, maxGapBytes, lookaheadSize, columnName, keepTempColumn, None)
 
   /**
    * Process RDD[InternalRow] directly without DataFrame conversion.
@@ -773,24 +839,50 @@ object BatchedBlobReader {
       broadcastConf: Broadcast[StorageConfiguration[_]],
       maxGapBytes: Int = DEFAULT_MAX_GAP_BYTES,
       lookaheadSize: Int = DEFAULT_LOOKAHEAD_SIZE,
-      columnName: String): RDD[InternalRow] = {
+      columnName: String): RDD[InternalRow] =
+    processAtOrdinal(rdd, schema, () => broadcastConf.value, maxGapBytes, lookaheadSize, schema.fieldIndex(columnName), None)
+
+  /**
+   * [[processRDD]] for the blob column at `structColIdx`, which stays unambiguous when several columns share a name.
+   *
+   * @param tableBasePath Base path relative references resolve against (see [[resolveReferencePath]])
+   */
+  def processRDDAtOrdinal(
+      rdd: RDD[InternalRow],
+      schema: StructType,
+      broadcastConf: Broadcast[SerializableConfiguration],
+      maxGapBytes: Int = DEFAULT_MAX_GAP_BYTES,
+      lookaheadSize: Int = DEFAULT_LOOKAHEAD_SIZE,
+      structColIdx: Int,
+      tableBasePath: Option[String] = None): RDD[InternalRow] =
+    processAtOrdinal(rdd, schema, () => storageConfFrom(broadcastConf), maxGapBytes, lookaheadSize, structColIdx, tableBasePath)
+
+  private def processAtOrdinal(
+      rdd: RDD[InternalRow],
+      schema: StructType,
+      storageConf: () => StorageConfiguration[_],
+      maxGapBytes: Int,
+      lookaheadSize: Int,
+      structColIdx: Int,
+      tableBasePath: Option[String]): RDD[InternalRow] = {
 
     require(maxGapBytes >= 0, "maxGapBytes must be non-negative")
     require(lookaheadSize > 0, "lookaheadSize must be positive")
+    require(structColIdx >= 0 && structColIdx < schema.length,
+      s"Blob column ordinal $structColIdx is out of range for schema with ${schema.length} fields")
 
-    // Get struct column index
-    val structColIdx = schema.fieldIndex(columnName)
     val structField = schema(structColIdx)
     require(isCompatibleBlobType(structField.dataType),
-      s"Blob column '$columnName' must be compatible with BlobType (type, data, reference struct), found: ${structField.dataType}")
+      s"Blob column '${structField.name}' must be compatible with BlobType (type, data, reference struct), found: ${structField.dataType}")
 
     // Create output schema (input + __temp__data column)
     val outputSchema = schema.add(StructField(DATA_COL, BinaryType, nullable = true))
 
     // Process partitions using InternalRow type classes
     rdd.mapPartitions { partition =>
+      val partitionConf = storageConf()
       val reader = new BatchedBlobReader(
-        HoodieStorageUtils.getStorage(_, broadcastConf.value), maxGapBytes, lookaheadSize)
+        HoodieStorageUtils.getStorage(_, partitionConf), maxGapBytes, lookaheadSize, tableBasePath)
 
       // Import implicit instances for InternalRow
       import RowAccessor.internalRowAccessor

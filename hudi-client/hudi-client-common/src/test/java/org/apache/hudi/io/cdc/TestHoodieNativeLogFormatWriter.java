@@ -20,6 +20,7 @@ package org.apache.hudi.io.cdc;
 
 import org.apache.hudi.common.avro.AvroRecordContext;
 import org.apache.hudi.common.config.TypedProperties;
+import org.apache.hudi.common.engine.LocalTaskContextSupplier;
 import org.apache.hudi.common.engine.RecordContext;
 import org.apache.hudi.common.engine.TaskContextSupplier;
 import org.apache.hudi.common.model.HoodieAvroIndexedRecord;
@@ -30,16 +31,19 @@ import org.apache.hudi.common.model.HoodieRecordMerger;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.schema.HoodieSchemaUtils;
 import org.apache.hudi.common.table.HoodieTableVersion;
+import org.apache.hudi.common.table.log.AppendResult;
 import org.apache.hudi.common.table.log.LogFileCreationCallback;
 import org.apache.hudi.common.table.log.LogReaderUtils;
 import org.apache.hudi.common.table.log.NativeLogFooterMetadata;
 import org.apache.hudi.common.table.log.block.HoodieLogBlock.HeaderMetadataType;
+import org.apache.hudi.common.testutils.HoodieTestUtils;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.OrderingValues;
 import org.apache.hudi.common.util.collection.ArrayComparable;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.core.io.storage.HoodieFileWriter;
 import org.apache.hudi.core.io.storage.HoodieFileWriterFactory;
+import org.apache.hudi.exception.HoodieAppendException;
 import org.apache.hudi.exception.HoodieIOException;
 import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StoragePath;
@@ -49,14 +53,17 @@ import org.apache.avro.generic.GenericData;
 import org.apache.avro.generic.GenericRecord;
 import org.apache.avro.generic.IndexedRecord;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 
 import java.io.IOException;
 import java.lang.reflect.Field;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -78,6 +85,7 @@ import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -104,8 +112,8 @@ public class TestHoodieNativeLogFormatWriter {
     }
     HoodieRecord record = new HoodieAvroIndexedRecord(new HoodieKey(recordKey, "partition"), data);
     HoodieStorage storage = mock(HoodieStorage.class);
-    HoodieFileWriter dataFileWriter = mock(HoodieFileWriter.class);
-    HoodieFileWriter deleteFileWriter = mock(HoodieFileWriter.class);
+    HoodieFileWriter dataFileWriter = mockFileWriter();
+    HoodieFileWriter deleteFileWriter = mockFileWriter();
     TaskContextSupplier taskContextSupplier = mock(TaskContextSupplier.class);
 
     try (MockedStatic<HoodieFileWriterFactory> writerFactory = mockStatic(HoodieFileWriterFactory.class)) {
@@ -128,6 +136,45 @@ public class TestHoodieNativeLogFormatWriter {
     ArgumentCaptor<IndexedRecord> deleteRecordCaptor = ArgumentCaptor.forClass(IndexedRecord.class);
     verify(deleteFileWriter).writeRow(eq(recordKey), deleteRecordCaptor.capture());
     assertEquals(recordKey, deleteRecordCaptor.getValue().get(0).toString());
+  }
+
+  @ParameterizedTest
+  @EnumSource(value = HoodieFileFormat.class, names = {"PARQUET", "HFILE"})
+  void testAppendResultSizesComeFromWriters(HoodieFileFormat nativeFileFormat, @TempDir Path tempDir) throws Exception {
+    String schemaString = "{\"type\":\"record\",\"name\":\"test\",\"fields\":["
+        + "{\"name\":\"id\",\"type\":\"string\"},{\"name\":\"name\",\"type\":\"string\"}]}";
+    String basePath = tempDir.toUri().toString();
+    HoodieWriteConfig config = HoodieWriteConfig.newBuilder()
+        .withPath(basePath)
+        .withSchema(schemaString)
+        .withPopulateMetaFields(false)
+        .build();
+    HoodieSchema schema = HoodieSchema.parse(schemaString);
+    GenericRecord data = new GenericData.Record(schema.toAvroSchema());
+    data.put("id", "1");
+    data.put("name", "alice");
+    HoodieRecord record = new HoodieAvroIndexedRecord(new HoodieKey("1", "partition"), data);
+    HoodieStorage storage = spy(HoodieTestUtils.getStorage(basePath));
+
+    List<AppendResult> appendResults;
+    try (HoodieNativeLogFormatWriter writer = new HoodieNativeLogFormatWriter(
+        4096, storage, new StoragePath(basePath, "partition"), "file-1", "100", 1, "1-0-1", 1024L,
+        new LogFileCreationCallback() {
+        }, HoodieTableVersion.current(), config, nativeFileFormat, schema,
+        new LocalTaskContextSupplier(), new AvroRecordContext(), new ArrayList<>(), Option.empty())) {
+      writer.appendRecord(record, schema);
+      writer.appendDeleteRecord(record, schema);
+      writer.flushAppend(new HashMap<>());
+      appendResults = writer.getLastAppendResults();
+    }
+
+    verify(storage, never()).getPathInfo(any(StoragePath.class));
+    assertEquals(2, appendResults.size());
+    for (AppendResult appendResult : appendResults) {
+      long fileLength = HoodieTestUtils.getStorage(basePath).getPathInfo(appendResult.logFile().getPath()).getLength();
+      assertEquals(fileLength, appendResult.size());
+      assertEquals(fileLength, appendResult.logFile().getFileSize());
+    }
   }
 
   @Test
@@ -210,6 +257,67 @@ public class TestHoodieNativeLogFormatWriter {
   }
 
   @Test
+  public void testNestedOrderingFieldFailsBeforeCreatingDeleteFile() throws Exception {
+    HoodieSchema schema = HoodieSchema.parse("{\"type\":\"record\",\"name\":\"test\",\"fields\":["
+        + "{\"name\":\"attributes\",\"type\":{\"type\":\"record\",\"name\":\"attrs\","
+        + "\"fields\":[{\"name\":\"ts\",\"type\":\"long\"}]}}]}");
+    LogFileCreationCallback callback = mock(LogFileCreationCallback.class);
+    try (HoodieNativeLogFormatWriter writer = newNativeWriter(schema, Collections.singletonList("attributes.ts"), callback)) {
+      HoodieAppendException failure = assertThrows(HoodieAppendException.class,
+          () -> writer.appendDeleteRecord(mock(HoodieRecord.class), schema));
+      assertTrue(failure.getCause().getMessage().contains("attributes.ts"));
+      verify(callback, never()).preFileCreation(any());
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  public void testFileWriterCreationFailureAbortsAppend(boolean delete) throws Exception {
+    HoodieSchema schema = HoodieSchema.parse("{\"type\":\"record\",\"name\":\"test\",\"fields\":[]}");
+    IOException failure = new IOException("cannot open log file");
+    try (MockedStatic<HoodieFileWriterFactory> factory = mockStatic(HoodieFileWriterFactory.class);
+         HoodieNativeLogFormatWriter writer = newNativeWriter(schema, Collections.emptyList(), mock(LogFileCreationCallback.class))) {
+      factory.when(() -> HoodieFileWriterFactory.getFileWriter(
+          eq("100"), any(), any(), any(), any(), any(), any())).thenThrow(failure);
+      assertAppendSetupFailure(writer, schema, delete, failure);
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  public void testMarkerCreationFailureAbortsAppend(boolean delete) throws Exception {
+    HoodieSchema schema = HoodieSchema.parse("{\"type\":\"record\",\"name\":\"test\",\"fields\":[]}");
+    LogFileCreationCallback callback = mock(LogFileCreationCallback.class);
+    RuntimeException failure = new IllegalStateException("cannot create marker");
+    when(callback.preFileCreation(any())).thenThrow(failure);
+    try (HoodieNativeLogFormatWriter writer = newNativeWriter(schema, Collections.emptyList(), callback)) {
+      assertAppendSetupFailure(writer, schema, delete, failure);
+    }
+  }
+
+  private static void assertAppendSetupFailure(HoodieNativeLogFormatWriter writer, HoodieSchema schema,
+                                               boolean delete, Exception failure) {
+    HoodieRecord record = mock(HoodieRecord.class);
+    HoodieAppendException exception = assertThrows(HoodieAppendException.class, () -> {
+      if (delete) {
+        writer.appendDeleteRecord(record, schema);
+      } else {
+        writer.appendRecord(record, schema);
+      }
+    });
+    assertSame(failure, exception.getCause());
+    assertFalse(writer.hasPendingWrites());
+  }
+
+  private static HoodieNativeLogFormatWriter newNativeWriter(HoodieSchema schema, List<String> orderingFields,
+                                                              LogFileCreationCallback callback) throws IOException {
+    return new HoodieNativeLogFormatWriter(4096, mock(HoodieStorage.class), new StoragePath("/tmp/partition"),
+        "file-1", "100", 1, "1-0-1", 1024L, callback, HoodieTableVersion.TEN,
+        HoodieWriteConfig.newBuilder().withPath("/tmp").build(), HoodieFileFormat.PARQUET, schema,
+        mock(TaskContextSupplier.class), new AvroRecordContext(), orderingFields, Option.empty());
+  }
+
+  @Test
   public void testConvertsEachOrderingValueForDeleteLog() throws Exception {
     // The default ordering value stands for a null ordering field and is written as NULL.
     assertArrayEquals(new Object[] {"stored-key-1", "stored-110", null, "stored-2"},
@@ -259,10 +367,10 @@ public class TestHoodieNativeLogFormatWriter {
     HoodieWriteConfig config = mock(HoodieWriteConfig.class);
     HoodieRecordMerger merger = mock(HoodieRecordMerger.class);
     HoodieStorage storage = mock(HoodieStorage.class);
-    HoodieFileWriter dataWriter = mock(HoodieFileWriter.class);
-    HoodieFileWriter deleteWriter = mock(HoodieFileWriter.class);
-    HoodieFileWriter nextDataWriter = mock(HoodieFileWriter.class);
-    HoodieFileWriter nextDeleteWriter = mock(HoodieFileWriter.class);
+    HoodieFileWriter dataWriter = mockFileWriter();
+    HoodieFileWriter deleteWriter = mockFileWriter();
+    HoodieFileWriter nextDataWriter = mockFileWriter();
+    HoodieFileWriter nextDeleteWriter = mockFileWriter();
     when(config.getProps()).thenReturn(new TypedProperties());
     when(config.getRecordMerger()).thenReturn(merger);
     when(config.isMetadataColumnStatsIndexEnabled()).thenReturn(true);
@@ -349,7 +457,7 @@ public class TestHoodieNativeLogFormatWriter {
     HoodieWriteConfig config = mock(HoodieWriteConfig.class);
     HoodieSchema schema = mock(HoodieSchema.class);
     HoodieRecordMerger merger = mock(HoodieRecordMerger.class);
-    HoodieFileWriter fileWriter = mock(HoodieFileWriter.class);
+    HoodieFileWriter fileWriter = mockFileWriter();
     StoragePath parentPath = new StoragePath("/tmp/partition");
 
     when(config.getProps()).thenReturn(new TypedProperties());
@@ -410,7 +518,7 @@ public class TestHoodieNativeLogFormatWriter {
     HoodieWriteConfig config = mock(HoodieWriteConfig.class);
     HoodieSchema schema = mock(HoodieSchema.class);
     HoodieRecordMerger merger = mock(HoodieRecordMerger.class);
-    HoodieFileWriter fileWriter = mock(HoodieFileWriter.class);
+    HoodieFileWriter fileWriter = mockFileWriter();
     StoragePath parentPath = new StoragePath("/tmp/partition");
 
     when(config.getProps()).thenReturn(new TypedProperties());
@@ -482,7 +590,7 @@ public class TestHoodieNativeLogFormatWriter {
     HoodieStorage storage = mock(HoodieStorage.class);
     HoodieWriteConfig config = mock(HoodieWriteConfig.class);
     HoodieRecordMerger merger = mock(HoodieRecordMerger.class);
-    HoodieFileWriter fileWriter = mock(HoodieFileWriter.class);
+    HoodieFileWriter fileWriter = mockFileWriter();
     RecordContext recordContext = mock(RecordContext.class);
     StoragePath parentPath = new StoragePath("/tmp/partition");
 
@@ -575,6 +683,12 @@ public class TestHoodieNativeLogFormatWriter {
     ArgumentCaptor<Object[]> fieldValuesCaptor = ArgumentCaptor.forClass(Object[].class);
     verify(recordContext).constructEngineRecord(any(HoodieSchema.class), fieldValuesCaptor.capture());
     return fieldValuesCaptor.getValue();
+  }
+
+  private static HoodieFileWriter mockFileWriter() {
+    HoodieFileWriter fileWriter = mock(HoodieFileWriter.class);
+    when(fileWriter.getWrittenFileSize()).thenReturn(Option.empty());
+    return fileWriter;
   }
 
   private static void assertNoBufferedRecordPositions(HoodieNativeLogFormatWriter writer, String fieldName) throws Exception {

@@ -37,10 +37,6 @@ public class BufferUtils {
   // minimum pages for either sort buffer
   private static final int MIN_REQUIRED_BUFFERS = 3;
 
-  public static StableSortBuffer createStableSortBuffer(RowType rowType, MemorySegmentPool memorySegmentPool) {
-    return createStableSortBuffer(rowType, memorySegmentPool,  new NaturalOrderKeyComputer(), new NaturalOrderRecordComparator());
-  }
-
   public static StableSortBuffer createStableSortBuffer(RowType rowType, MemorySegmentPool memorySegmentPool, NormalizedKeyComputer keyComputer, RecordComparator recordComparator) {
     if (memorySegmentPool.freePages() < MIN_REQUIRED_BUFFERS) {
       // there is no enough free pages to create a binary buffer, may need flush first.

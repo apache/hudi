@@ -14,7 +14,6 @@
 package io.trino.plugin.hudi.testing;
 
 import com.google.common.collect.ImmutableList;
-import io.trino.metastore.Column;
 import org.apache.avro.Schema;
 import org.apache.avro.generic.GenericData;
 import org.apache.avro.generic.GenericRecord;
@@ -33,12 +32,9 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
 import java.util.Optional;
 import java.util.Properties;
 
-import static io.trino.metastore.HiveType.HIVE_LONG;
-import static io.trino.metastore.HiveType.HIVE_STRING;
 import static java.nio.charset.StandardCharsets.UTF_8;
 
 /**
@@ -70,17 +66,6 @@ public class PayloadOnlyMergerHudiTablesInitializer
     }
 
     @Override
-    protected List<Column> dataColumns()
-    {
-        return ImmutableList.of(
-                new Column(RECORD_KEY_FIELD, HIVE_STRING, Optional.empty(), Map.of()),
-                new Column("name", HIVE_STRING, Optional.empty(), Map.of()),
-                new Column("value", HIVE_LONG, Optional.empty(), Map.of()),
-                new Column(RANK_FIELD, HIVE_LONG, Optional.empty(), Map.of()),
-                new Column(ORDERING_FIELD, HIVE_LONG, Optional.empty(), Map.of()));
-    }
-
-    @Override
     protected Schema avroSchema()
     {
         List<Schema.Field> fields = ImmutableList.of(
@@ -97,19 +82,19 @@ public class PayloadOnlyMergerHudiTablesInitializer
     {
         // Only the payload class: the merge mode and the merge strategy id must stay out of hoodie.properties
         // so the reader has to infer them, which is what makes this a pre-1.0 payload-only table.
-        tableBuilder
-                .setTableVersion(TABLE_VERSION)
-                .setPayloadClassName(RankBasedTestPayload.class.getName());
+        tableBuilder.setPayloadClassName(RankBasedTestPayload.class.getName());
     }
 
     @Override
     protected void configureWriteConfig(HoodieWriteConfig.Builder writeConfigBuilder)
     {
-        writeConfigBuilder
-                .withWriteTableVersion(TABLE_VERSION.versionCode())
-                // Without this the write client silently upgrades the table to the current version on the first commit.
-                .withAutoUpgradeVersion(false)
-                .withWritePayLoad(RankBasedTestPayload.class.getName());
+        writeConfigBuilder.withWritePayLoad(RankBasedTestPayload.class.getName());
+    }
+
+    @Override
+    protected Optional<HoodieTableVersion> tableVersion()
+    {
+        return Optional.of(TABLE_VERSION);
     }
 
     @Override

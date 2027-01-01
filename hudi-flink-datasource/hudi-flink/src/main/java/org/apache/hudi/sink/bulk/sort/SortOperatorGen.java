@@ -316,6 +316,33 @@ public class SortOperatorGen {
         .append("      target.put(offset + i, (byte) 0);\n")
         .append("    }\n")
         .append("  }\n")
+        .append("  private static void putStringNormalizedKey(org.apache.flink.table.data.StringData value, ")
+        .append("org.apache.flink.core.memory.MemorySegment target, int offset, int numBytes) {\n")
+        .append("    if (!(value instanceof org.apache.flink.table.data.binary.BinaryStringData)) {\n")
+        .append("      putBytesNormalizedKey(value.toBytes(), target, offset, numBytes);\n")
+        .append("      return;\n")
+        .append("    }\n")
+        .append("    org.apache.flink.table.data.binary.BinaryStringData binary = ")
+        .append("(org.apache.flink.table.data.binary.BinaryStringData) value;\n")
+        // SortUtil uses byteAt, which assumes fixed-size Flink pages. A caller can also supply
+        // uneven segments via fromAddress. Check only the segments up to the end of the prefix.
+        .append("    org.apache.flink.core.memory.MemorySegment[] segments = binary.getSegments();\n")
+        .append("    if (segments.length > 1) {\n")
+        .append("      int length = java.lang.Math.min(binary.getSizeInBytes(), numBytes);\n")
+        .append("      int end = binary.getOffset() + length;\n")
+        .append("      int pageSize = segments[0].size();\n")
+        .append("      for (int i = 1; i < segments.length && (long) i * pageSize < end; i++) {\n")
+        .append("        if (segments[i].size() != pageSize) {\n")
+        .append("          byte[] prefix = org.apache.flink.table.data.binary.BinarySegmentUtils")
+        .append(".copyToBytes(segments, binary.getOffset(), length);\n")
+        .append("          putBytesNormalizedKey(prefix, target, offset, numBytes);\n")
+        .append("          return;\n")
+        .append("        }\n")
+        .append("      }\n")
+        .append("    }\n")
+        .append("    org.apache.flink.table.runtime.operators.sort.SortUtil")
+        .append(".putStringNormalizedKey(value, target, offset, numBytes);\n")
+        .append("  }\n")
         .append("  private static void putBytesNormalizedKey(byte[] bytes, ")
         .append("org.apache.flink.core.memory.MemorySegment target, int offset, int numBytes) {\n")
         .append("    int len = java.lang.Math.min(bytes.length, numBytes);\n")
@@ -459,7 +486,7 @@ public class SortOperatorGen {
             + valueBytes + ");";
       case CHAR:
       case VARCHAR:
-        return "putBytesNormalizedKey(rowData.getString(" + sortIndex + ").toBytes(), target, " + offset + ", "
+        return "putStringNormalizedKey(rowData.getString(" + sortIndex + "), target, " + offset + ", "
             + valueBytes + ");";
       case BINARY:
       case VARBINARY:

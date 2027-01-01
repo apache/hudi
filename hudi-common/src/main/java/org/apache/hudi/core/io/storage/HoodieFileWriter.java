@@ -22,6 +22,7 @@ import org.apache.hudi.common.model.HoodieKey;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.util.CollectionUtils;
+import org.apache.hudi.common.util.Option;
 
 import java.io.IOException;
 import java.util.Map;
@@ -56,5 +57,13 @@ public interface HoodieFileWriter<T> extends AutoCloseable {
    */
   default Object getFileFormatMetadata() {
     throw new UnsupportedOperationException("HoodieFileWriter#getFormatMetadata is unsupported by default.");
+  }
+
+  /**
+   * Returns the length in bytes of the file this writer produced, once {@link #close()} has returned.
+   * Empty when the writer does not track it; callers then read the length from storage.
+   */
+  default Option<Long> getWrittenFileSize() {
+    return Option.empty();
   }
 }

@@ -28,7 +28,9 @@ import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.ReflectionUtils;
 import org.apache.hudi.exception.HoodieEarlyConflictDetectionException;
 import org.apache.hudi.exception.HoodieException;
+import org.apache.hudi.exception.HoodieIOException;
 import org.apache.hudi.storage.StorageConfiguration;
+import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.timeline.service.TimelineService;
 import org.apache.hudi.timeline.service.handlers.marker.MarkerCreationDispatchingRunnable;
 import org.apache.hudi.timeline.service.handlers.marker.MarkerCreationFuture;
@@ -38,6 +40,7 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import io.javalin.http.Context;
 import lombok.extern.slf4j.Slf4j;
 
+import java.io.IOException;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Map;
@@ -82,7 +85,7 @@ public class MarkerHandler extends Handler {
   private final ScheduledExecutorService dispatchingExecutorService;
   // an executor service to schedule the worker threads of batch processing marker creation requests
   private final ExecutorService batchingExecutorService;
-  // Parallelism for reading and deleting marker files
+  // Parallelism for reading marker files
   private final int parallelism;
   // Marker directory states, {markerDirPath -> MarkerDirState instance}
   // Use ConcurrentHashMap to ensure thread safety in dispatchingExecutorService
@@ -171,8 +174,11 @@ public class MarkerHandler extends Handler {
    * @return {@code true} if the marker directory exists; {@code false} otherwise.
    */
   public boolean doesMarkerDirExist(String markerDir) {
-    MarkerDirState markerDirState = getMarkerDirState(markerDir);
-    return markerDirState.exists();
+    try {
+      return getStorage(markerDir).exists(new StoragePath(markerDir));
+    } catch (IOException e) {
+      throw new HoodieIOException("Failed to check marker directory " + markerDir, e);
+    }
   }
 
   /**
@@ -283,7 +289,10 @@ public class MarkerHandler extends Handler {
    * @return {@code true} if successful; {@code false} otherwise.
    */
   public boolean deleteMarkers(String markerDir) {
-    boolean result = getMarkerDirState(markerDir).deleteAllMarkers();
+    MarkerDirState markerDirState = markerDirStateMap.get(markerDir);
+    boolean result = markerDirState != null
+        ? markerDirState.deleteAllMarkers()
+        : MarkerDirState.deleteMarkerDir(getStorage(markerDir), new StoragePath(markerDir));
     markerDirStateMap.remove(markerDir);
     return result;
   }

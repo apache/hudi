@@ -80,6 +80,42 @@ public class ValueMetadata implements Serializable {
     this.getValueType().validate(maxVal);
   }
 
+  /**
+   * Whether min / max values of this type still bound the values of a column that has since been changed to the given
+   * type. Only widening keeps the order of the values: a number to a wider one, a decimal to a larger scale and a
+   * timestamp to a higher precision. Changing a column to a string does not, for ex 9 < 50 < 100 but
+   * "100" < "50" < "9". Other values may have no conversion to the new type at all, for ex a string column dropped
+   * and added again as an int.
+   */
+  public boolean canBound(ValueMetadata columnMetadata) {
+    ValueType columnType = columnMetadata.getValueType();
+    if (getValueType() == ValueType.V1 || getValueType() == ValueType.NULL) {
+      return true;
+    }
+    if (getValueType() == columnType) {
+      return columnType != ValueType.DECIMAL
+          || ((DecimalValueMetadata) this).getScale() <= ((DecimalValueMetadata) columnMetadata).getScale();
+    }
+    switch (columnType) {
+      case LONG:
+        return getValueType() == ValueType.INT;
+      case FLOAT:
+      case DOUBLE:
+        return getValueType() == ValueType.INT || getValueType() == ValueType.LONG
+            || (columnType == ValueType.DOUBLE && getValueType() == ValueType.FLOAT);
+      case TIMESTAMP_MICROS:
+        return getValueType() == ValueType.TIMESTAMP_MILLIS;
+      case TIMESTAMP_NANOS:
+        return getValueType() == ValueType.TIMESTAMP_MILLIS || getValueType() == ValueType.TIMESTAMP_MICROS;
+      case LOCAL_TIMESTAMP_MICROS:
+        return getValueType() == ValueType.LOCAL_TIMESTAMP_MILLIS;
+      case LOCAL_TIMESTAMP_NANOS:
+        return getValueType() == ValueType.LOCAL_TIMESTAMP_MILLIS || getValueType() == ValueType.LOCAL_TIMESTAMP_MICROS;
+      default:
+        return false;
+    }
+  }
+
   public boolean isV1() {
     return this.getValueType() == ValueType.V1;
   }

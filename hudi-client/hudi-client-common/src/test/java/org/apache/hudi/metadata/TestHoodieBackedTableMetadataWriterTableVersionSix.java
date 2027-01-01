@@ -44,6 +44,7 @@ import java.util.List;
 import java.util.Properties;
 import java.util.Set;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -250,6 +251,26 @@ class TestHoodieBackedTableMetadataWriterTableVersionSix {
     HoodieBackedTableMetadataWriterTableVersionSix<?, ?> writer = createMockWriter(dataMetaClient);
 
     assertTrue(indexingInstant.equals(writer.generateUniqueInstantTime(indexingInstant)));
+  }
+
+  @Test
+  void testGenerateUniqueInstantTimeDoesNotReuseCompletedIndexingInstant() throws Exception {
+    // The metadata table already has a commit at the instant of a completed indexing, which must not be rolled back.
+    String indexingInstant = "20250101120000000";
+    HoodieTableMetaClient dataMetaClient = mock(HoodieTableMetaClient.class);
+    HoodieActiveTimeline dataTimeline = createMockTimeline(Collections.singletonList(
+        INSTANT_GENERATOR.createNewInstant(
+            HoodieInstant.State.COMPLETED, HoodieTimeline.INDEXING_ACTION, indexingInstant, "20250101120100000")));
+    when(dataMetaClient.getActiveTimeline()).thenReturn(dataTimeline);
+    HoodieBackedTableMetadataWriterTableVersionSix<?, ?> writer = createMockWriter(dataMetaClient);
+    HoodieTableMetaClient metadataMetaClient = mock(HoodieTableMetaClient.class);
+    HoodieActiveTimeline metadataTimeline = createMockTimeline(Collections.singletonList(
+        INSTANT_GENERATOR.createNewInstant(
+            HoodieInstant.State.COMPLETED, HoodieTimeline.DELTA_COMMIT_ACTION, indexingInstant, "20250101120030000")));
+    when(metadataMetaClient.getCommitsTimeline()).thenReturn(metadataTimeline);
+    writer.metadataMetaClient = metadataMetaClient;
+
+    assertEquals(indexingInstant + "010", writer.generateUniqueInstantTime(indexingInstant));
   }
 
   @Test

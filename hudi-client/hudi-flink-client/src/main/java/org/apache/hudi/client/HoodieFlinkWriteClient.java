@@ -407,7 +407,7 @@ public class HoodieFlinkWriteClient<T>
     // Validate once on the coordinator using its refreshed timeline, before writers receive the instant.
     validateAgainstTableProperties(metaClient, config, operationType);
     if (!metaClient.isMetadataTable() && (WriteOperationType.isChangingRecords(operationType) || WriteOperationType.isInsert(operationType))) {
-      createTable(config, metaClient).validateSchema();
+      createTable(config, metaClient).validateSchema(operationType);
     }
     if (txnManager.isLockRequired() && config.needResolveWriteConflict(operationType, metaClient.isMetadataTable(), config, metaClient.getTableConfig())) {
       this.lastCompletedTxnAndMetadata = TransactionUtils.getLastCompletedTxnInstantAndMetadata(metaClient);

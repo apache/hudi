@@ -21,10 +21,15 @@ package org.apache.hudi.source;
 import org.apache.hudi.common.config.HoodieMetadataConfig;
 import org.apache.hudi.common.fs.FSUtils;
 import org.apache.hudi.common.model.FileSlice;
+import org.apache.hudi.common.model.HoodieBaseFile;
+import org.apache.hudi.common.model.HoodieFileGroupId;
+import org.apache.hudi.common.model.HoodieLogFile;
 import org.apache.hudi.common.model.HoodieTableType;
+import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
 import org.apache.hudi.common.table.view.HoodieTableFileSystemView;
+import org.apache.hudi.common.util.Option;
 import org.apache.hudi.configuration.FlinkOptions;
 import org.apache.hudi.keygen.NonpartitionedAvroKeyGenerator;
 import org.apache.hudi.source.prune.ColumnStatsProbe;
@@ -53,11 +58,13 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
+import org.mockito.Mockito;
 
 import java.io.File;
 import java.math.BigDecimal;
@@ -69,9 +76,11 @@ import java.time.ZoneId;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -176,13 +185,155 @@ public class TestFileIndex {
     verify(fileSlice, never()).getAllFileNames();
   }
 
+  @ParameterizedTest
+  @CsvSource({"'', NONE", "'', BUCKET", "'', RECORD_INDEX", "files, NONE", "files, BUCKET", "files, RECORD_INDEX"})
+  void testFilterFileSlicesWithoutColumnStatsIndex(String metadataPartitions, String priorPruning) throws Exception {
+    Configuration conf = dataSkippingConf();
+    HoodieTableMetaClient metaClient = StreamerUtil.initTableIfNotExists(conf);
+    metaClient.getTableConfig().setValue(HoodieTableConfig.TABLE_METADATA_PARTITIONS, metadataPartitions);
+    List<FileSlice> slices = baseOnlyLogOnlyAndMixedSlices().stream().map(Mockito::spy).collect(Collectors.toList());
+    List<FileSlice> expected = priorPruning.equals("NONE") ? slices : slices.subList(1, 3);
+
+    BaseRecordLevelIndex recordIndex = mock(BaseRecordLevelIndex.class);
+    when(recordIndex.computeCandidateFileSlices(slices)).thenReturn(expected);
+    try (MockedStatic<BaseRecordLevelIndex> recordIndexes = mockStatic(BaseRecordLevelIndex.class)) {
+      recordIndexes.when(() -> BaseRecordLevelIndex.create(any(), any(), any(), any(), any()))
+          .thenReturn(priorPruning.equals("RECORD_INDEX") ? Option.of(recordIndex) : Option.empty());
+      try (FileIndex fileIndex = FileIndex.builder().path(new StoragePath(tempFile.getAbsolutePath())).conf(conf)
+          .rowType(TestConfigurations.ROW_TYPE).metaClient(metaClient).columnStatsProbe(mock(ColumnStatsProbe.class))
+          .partitionBucketIdFunc(priorPruning.equals("BUCKET") ? partition -> 1 : null).build()) {
+        assertEquals(expected, fileIndex.filterFileSlices(slices));
+      }
+    }
+    for (FileSlice slice : slices) {
+      verify(slice, never()).getAllFileNames();
+      verify(slice, times(priorPruning.equals("BUCKET") ? 1 : 0)).getPartitionPath();
+    }
+  }
+
   @Test
-  void testFileListingWithDataSkipping() throws Exception {
+  void testFilterFileSlicesWithColumnStatsIndex() throws Exception {
+    Configuration conf = dataSkippingConf();
+    HoodieTableMetaClient metaClient = StreamerUtil.initTableIfNotExists(conf);
+    List<FileSlice> slices = baseOnlyLogOnlyAndMixedSlices();
+    List<String> allFiles = slices.stream().flatMap(slice -> slice.getAllFileNames().stream()).collect(Collectors.toList());
+    String logOfLogOnlySlice = slices.get(1).getLatestLogFile().get().getFileName();
+    String logOfMixedSlice = slices.get(2).getLatestLogFile().get().getFileName();
+
+    try (MockedConstruction<FileStatsIndex> ignored = mockConstruction(FileStatsIndex.class, (index, context) -> {
+      when(index.isIndexAvailable()).thenReturn(true);
+      when(index.computeCandidateFiles(any(), eq(allFiles), anyList())).thenReturn(new HashSet<>(Arrays.asList(logOfMixedSlice, logOfLogOnlySlice)));
+    }); FileIndex fileIndex = FileIndex.builder().path(new StoragePath(tempFile.getAbsolutePath())).conf(conf)
+        .rowType(TestConfigurations.ROW_TYPE).metaClient(metaClient).columnStatsProbe(mock(ColumnStatsProbe.class)).build()) {
+      // One candidate file is enough to keep a slice.
+      assertEquals(slices.subList(1, 3), fileIndex.filterFileSlices(slices));
+    }
+  }
+
+  @Test
+  void testFilterFileSlicesWithColumnStatsLookupError() throws Exception {
+    Configuration conf = dataSkippingConf();
+    HoodieTableMetaClient metaClient = StreamerUtil.initTableIfNotExists(conf);
+    metaClient.getTableConfig().setValue(HoodieTableConfig.TABLE_METADATA_PARTITIONS, "files,column_stats");
+    ColumnStatsProbe probe = mock(ColumnStatsProbe.class);
+    when(probe.getReferencedCols()).thenThrow(new IllegalStateException("expected lookup failure"));
+    List<FileSlice> slices = baseOnlyLogOnlyAndMixedSlices();
+
+    try (FileIndex fileIndex = FileIndex.builder().path(new StoragePath(tempFile.getAbsolutePath())).conf(conf)
+        .rowType(TestConfigurations.ROW_TYPE).metaClient(metaClient).columnStatsProbe(probe).build()) {
+      assertEquals(slices, fileIndex.filterFileSlices(slices));
+      verify(probe).getReferencedCols();
+    }
+  }
+
+  private Configuration dataSkippingConf() {
+    Configuration conf = TestConfigurations.getDefaultConf(tempFile.getAbsolutePath());
+    conf.set(METADATA_ENABLED, true);
+    conf.set(READ_DATA_SKIPPING_ENABLED, true);
+    return conf;
+  }
+
+  /**
+   * Returns a base-only slice of bucket 0, then a log-only and a mixed slice of bucket 1.
+   */
+  private static List<FileSlice> baseOnlyLogOnlyAndMixedSlices() {
+    return Arrays.asList(
+        new FileSlice(new HoodieFileGroupId("par1", "00000000-a"), "001",
+            new HoodieBaseFile("/par1/00000000-a_1-0-1_001.parquet"), Collections.emptyList()),
+        new FileSlice(new HoodieFileGroupId("par2", "00000001-b"), "001",
+            null, Collections.singletonList(new HoodieLogFile("/par2/.00000001-b_001.log.1_1-0-1"))),
+        new FileSlice(new HoodieFileGroupId("par1", "00000001-c"), "001",
+            new HoodieBaseFile("/par1/00000001-c_1-0-1_001.parquet"),
+            Collections.singletonList(new HoodieLogFile("/par1/.00000001-c_001.log.1_1-0-1"))));
+  }
+
+  @Test
+  void testBucketPruningResolvesOncePerPartitionPerInvocation() {
+    Configuration conf = TestConfigurations.getDefaultConf(tempFile.getAbsolutePath());
+    Map<String, Integer> resolutions = new HashMap<>();
+    AtomicInteger hash = new AtomicInteger(7);
+    try (FileIndex fileIndex = FileIndex.builder().path(new StoragePath(tempFile.getAbsolutePath())).conf(conf)
+        .rowType(TestConfigurations.ROW_TYPE)
+        .partitionBucketIdFunc(partition -> {
+          resolutions.merge(partition, 1, Integer::sum);
+          int bucketCount = partition.equals("par1") ? 4 : 3;
+          return hash.get() % bucketCount;
+        }).build()) {
+      FileSlice p1Bucket3 = new FileSlice("par1", "001", "prefix-00000003-a");
+      FileSlice p1Bucket2 = new FileSlice("par1", "001", "00000002-a");
+      FileSlice p2Bucket1 = new FileSlice("par2", "001", "00000001-a");
+      FileSlice p2Bucket0 = new FileSlice("par2", "001", "00000000-a");
+      FileSlice p1Bucket3Second = new FileSlice("par1", "001", "00000003-b");
+      List<FileSlice> slices = Arrays.asList(p1Bucket3, p2Bucket1, p1Bucket2, p2Bucket0, p1Bucket3Second);
+
+      List<FileSlice> firstResult = fileIndex.filterFileSlices(slices);
+      Map<String, Integer> firstResolutions = new HashMap<>(resolutions);
+      hash.set(6);
+      List<FileSlice> secondResult = fileIndex.filterFileSlices(slices);
+
+      assertEquals(Arrays.asList(p1Bucket3, p2Bucket1, p1Bucket3Second), firstResult);
+      assertEquals(Arrays.asList(p1Bucket2, p2Bucket0), secondResult);
+      assertEquals(Map.of("par1", 1, "par2", 1), firstResolutions);
+      assertEquals(Map.of("par1", 2, "par2", 2), resolutions);
+    }
+  }
+
+  @Test
+  void testBucketPruningUnpartitionedAndEmptyInput() {
+    Configuration conf = TestConfigurations.getDefaultConf(tempFile.getAbsolutePath());
+    AtomicInteger resolutions = new AtomicInteger();
+    try (FileIndex fileIndex = FileIndex.builder().path(new StoragePath(tempFile.getAbsolutePath())).conf(conf)
+        .rowType(TestConfigurations.ROW_TYPE)
+        .partitionBucketIdFunc(partition -> {
+          assertEquals("", partition);
+          resolutions.incrementAndGet();
+          return 0;
+        }).build()) {
+      FileSlice bucket0 = new FileSlice("", "001", "00000000-a");
+      FileSlice bucket1 = new FileSlice("", "001", "00000001-a");
+      assertEquals(Collections.emptyList(), fileIndex.filterFileSlices(Collections.emptyList()));
+      assertEquals(0, resolutions.get());
+      assertEquals(Collections.emptyList(), fileIndex.filterFileSlices(Collections.singletonList(bucket1)));
+      assertEquals(1, resolutions.get());
+      assertEquals(Collections.singletonList(bucket0), fileIndex.filterFileSlices(Arrays.asList(bucket0, bucket1)));
+      assertEquals(2, resolutions.get());
+    }
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+      "true, uuid, 2",
+      // the filter column has no stats
+      "true, age, 4",
+      // the column stats index does not exist
+      "false, uuid, 4"})
+  void testFileListingWithDataSkipping(boolean columnStatsEnabled, String indexedColumn, int expectedSlices) throws Exception {
     Configuration conf = TestConfigurations.getDefaultConf(tempFile.getAbsolutePath(), TestConfigurations.ROW_DATA_TYPE_BIGINT);
     conf.set(FlinkOptions.TABLE_TYPE, FlinkOptions.TABLE_TYPE_COPY_ON_WRITE);
     conf.set(FlinkOptions.METADATA_ENABLED, true);
     conf.set(FlinkOptions.READ_DATA_SKIPPING_ENABLED, true);
-    conf.setString(HoodieMetadataConfig.ENABLE_METADATA_INDEX_COLUMN_STATS.key(), "true");
+    conf.setString(HoodieMetadataConfig.ENABLE_METADATA_INDEX_COLUMN_STATS.key(), String.valueOf(columnStatsEnabled));
+    conf.setString(HoodieMetadataConfig.COLUMN_STATS_INDEX_FOR_COLUMNS.key(), indexedColumn);
 
     writeBigintDataset(conf);
 
@@ -205,7 +356,7 @@ public class TestFileIndex {
             .build();
 
     List<FileSlice> fileSlices = getFilteredFileSlices(metaClient, fileIndex);
-    assertThat(fileSlices.size(), is(2));
+    assertThat(fileSlices.size(), is(expectedSlices));
   }
 
   @ParameterizedTest
@@ -219,8 +370,10 @@ public class TestFileIndex {
     ColumnStatsProbe probe = mock(ColumnStatsProbe.class);
 
     try (MockedStatic<FSUtils> fsUtils = mockStatic(FSUtils.class);
-         MockedConstruction<FileStatsIndex> statsIndexes = mockConstruction(FileStatsIndex.class, (index, context) ->
-             when(index.computeCandidateFiles(any(), anyList(), anyList())).thenReturn(null))) {
+         MockedConstruction<FileStatsIndex> statsIndexes = mockConstruction(FileStatsIndex.class, (index, context) -> {
+           when(index.isIndexAvailable()).thenReturn(true);
+           when(index.computeCandidateFiles(any(), anyList(), anyList())).thenReturn(null);
+         })) {
       fsUtils.when(() -> FSUtils.getAllPartitionPaths(any(), eq(metaClient), any(HoodieMetadataConfig.class))).thenReturn(allPartitions);
       try (FileIndex fileIndex = FileIndex.builder().path(new StoragePath(tempFile.getAbsolutePath())).conf(conf)
           .rowType(TestConfigurations.ROW_TYPE).metaClient(metaClient).columnStatsProbe(probe)
@@ -258,8 +411,10 @@ public class TestFileIndex {
     ColumnStatsProbe probe = mock(ColumnStatsProbe.class);
 
     try (MockedStatic<FSUtils> fsUtils = mockStatic(FSUtils.class);
-         MockedConstruction<FileStatsIndex> statsIndexes = mockConstruction(FileStatsIndex.class, (index, context) ->
-             when(index.computeCandidateFiles(any(), anyList(), anyList())).thenReturn(null))) {
+         MockedConstruction<FileStatsIndex> statsIndexes = mockConstruction(FileStatsIndex.class, (index, context) -> {
+           when(index.isIndexAvailable()).thenReturn(true);
+           when(index.computeCandidateFiles(any(), anyList(), anyList())).thenReturn(null);
+         })) {
       fsUtils.when(() -> FSUtils.getAllPartitionPaths(any(), eq(metaClient), any(HoodieMetadataConfig.class)))
           .thenReturn(Arrays.asList("par1", "par2"));
       try (FileIndex fileIndex = FileIndex.builder().path(new StoragePath(tempFile.getAbsolutePath())).conf(conf)
@@ -287,8 +442,10 @@ public class TestFileIndex {
     List<FileSlice> slices = Collections.singletonList(new FileSlice("par1", "001", "file1"));
 
     try (MockedStatic<FSUtils> fsUtils = mockStatic(FSUtils.class);
-         MockedConstruction<FileStatsIndex> statsIndexes = mockConstruction(FileStatsIndex.class, (index, context) ->
-             when(index.computeCandidateFiles(any(), anyList(), anyList())).thenReturn(null))) {
+         MockedConstruction<FileStatsIndex> statsIndexes = mockConstruction(FileStatsIndex.class, (index, context) -> {
+           when(index.isIndexAvailable()).thenReturn(true);
+           when(index.computeCandidateFiles(any(), anyList(), anyList())).thenReturn(null);
+         })) {
       fsUtils.when(() -> FSUtils.getAllPartitionPaths(any(), eq(metaClient), any(HoodieMetadataConfig.class)))
           .thenReturn(onePartition, Arrays.asList("par1", "par2"));
       try (FileIndex fileIndex = FileIndex.builder().path(new StoragePath(tempFile.getAbsolutePath())).conf(conf)

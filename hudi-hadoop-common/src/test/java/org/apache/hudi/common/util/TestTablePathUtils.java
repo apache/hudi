@@ -37,6 +37,7 @@ import java.nio.file.Paths;
 import java.time.Instant;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -175,5 +176,15 @@ public final class TestTablePathUtils {
     Option<StoragePath> inferredTablePath =
         TablePathUtils.getTablePath(storage, new StoragePath(nonHudiURI));
     assertTrue(!inferredTablePath.isPresent());
+  }
+
+  @Test
+  void isRelativePathUnderMetaFolder() {
+    for (String path : new String[] {".hoodie/.blob/file", ".hoodie/metadata/file.parquet"}) {
+      assertTrue(TablePathUtils.isRelativePathUnderMetaFolder(path), path);
+    }
+    for (String path : new String[] {"partition/.hoodie/file", ".hoodie_backup/file", ".hoodie"}) {
+      assertFalse(TablePathUtils.isRelativePathUnderMetaFolder(path), path);
+    }
   }
 }

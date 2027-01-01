@@ -42,6 +42,7 @@ import org.apache.hudi.common.model.HoodieCleaningPolicy;
 import org.apache.hudi.common.model.HoodieCommitMetadata;
 import org.apache.hudi.common.model.HoodieFailedWritesCleaningPolicy;
 import org.apache.hudi.common.model.HoodieFileFormat;
+import org.apache.hudi.common.model.HoodieIndexDefinition;
 import org.apache.hudi.common.model.HoodieLogFile;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.model.HoodieRecordMerger;
@@ -107,6 +108,7 @@ import static org.apache.hudi.common.model.LogExtensions.DATA_LOG_EXTENSION;
 import static org.apache.hudi.common.util.StringUtils.nonEmpty;
 import static org.apache.hudi.common.util.ValidationUtils.checkState;
 import static org.apache.hudi.metadata.HoodieTableMetadata.METADATA_TABLE_NAME_SUFFIX;
+import static org.apache.hudi.metadata.HoodieTableMetadataUtil.PARTITION_NAME_COLUMN_STATS;
 
 /**
  * Metadata table write utils.
@@ -534,17 +536,27 @@ public class HoodieMetadataWriteUtils {
     if (config.isMetadataTableEnabled()                            // this is a data table
         && config.getMetadataConfig().isColumnStatsIndexEnabled()  // the col_stats is enabled
         && ActionType.isCommitActionType(commitActionType)) {      // with interested actions
-      dataTable.getMetaClient().reloadTableConfig();
+      HoodieTableMetaClient metaClient = dataTable.getMetaClient();
       try {
+        Option<HoodieIndexDefinition> indexDefinition = metaClient.getIndexForMetadataPartition(PARTITION_NAME_COLUMN_STATS);
+        if (indexDefinition.isPresent()
+            && indexDefinition.get().getSourceFields().equals(getColumnsToIndex(commitMetadata, metaClient, config))) {
+          return;
+        }
+        // Registering the definition can write the in-memory table config back to hoodie.properties, which the
+        // metadata writer may have updated through its own meta client, so reload it first.
+        metaClient.reloadTableConfig();
         // update data table's table config for list of columns indexed.
-        List<String> columnsToIndex = new ArrayList<>(HoodieTableMetadataUtil.getColumnsToIndex(commitMetadata, dataTable.getMetaClient(), config.getMetadataConfig(),
-            Option.of(config.getRecordMerger().getRecordType())).keySet());
-        // if col stats is getting updated, lets also update list of columns indexed if changed.
-        updateColStatsFunc.apply(dataTable.getMetaClient(), columnsToIndex);
+        updateColStatsFunc.apply(metaClient, getColumnsToIndex(commitMetadata, metaClient, config));
       } catch (Exception e) {
         throw new HoodieException("Updating data table config to latest set of columns indexed with col stats failed ", e);
       }
     }
+  }
+
+  private static List<String> getColumnsToIndex(HoodieCommitMetadata commitMetadata, HoodieTableMetaClient metaClient, HoodieWriteConfig config) {
+    return new ArrayList<>(HoodieTableMetadataUtil.getColumnsToIndex(commitMetadata, metaClient, config.getMetadataConfig(),
+        Option.of(config.getRecordMerger().getRecordType())).keySet());
   }
 
   /**

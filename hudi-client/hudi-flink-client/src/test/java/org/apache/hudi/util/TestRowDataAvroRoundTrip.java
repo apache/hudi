@@ -21,6 +21,7 @@ package org.apache.hudi.util;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.schema.HoodieSchemaType;
 
+import org.apache.avro.generic.GenericData;
 import org.apache.avro.generic.GenericRecord;
 import org.apache.flink.table.api.DataTypes;
 import org.apache.flink.table.data.ArrayData;
@@ -47,6 +48,7 @@ import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -167,11 +169,19 @@ public class TestRowDataAvroRoundTrip {
     assertEquals(ByteBuffer.wrap(new byte[] {4, 5}), RowDataToAvroConverters.createConverter(
         DataTypes.BYTES().getLogicalType()).convert(
         HoodieSchemaConverter.convertToSchema(DataTypes.BYTES().getLogicalType()), new byte[] {4, 5}));
-    HoodieSchema.Vector vectorSchema = HoodieSchema.createVector(2);
-    Object vector = RowDataToAvroConverters.createConverter(
-        DataTypes.ARRAY(DataTypes.FLOAT()).getLogicalType()).convert(
-        vectorSchema, new GenericArrayData(new float[] {1.0f, 2.0f}));
-    assertTrue(vector instanceof org.apache.avro.generic.GenericData.Fixed);
+  }
+
+  @Test
+  public void testAvroVectorsRetainIndependentBytes() {
+    HoodieSchema.Vector schema = HoodieSchema.createVector(2);
+    RowDataToAvroConverters.RowDataToAvroConverter converter = RowDataToAvroConverters.createConverter(
+        DataTypes.ARRAY(DataTypes.FLOAT()).getLogicalType());
+    GenericData.Fixed first = (GenericData.Fixed) converter.convert(schema, new GenericArrayData(new float[] {1.0f, 2.0f}));
+    byte[] original = first.bytes().clone();
+    GenericData.Fixed second = (GenericData.Fixed) converter.convert(schema, new GenericArrayData(new float[] {3.0f, 4.0f}));
+
+    assertNotSame(first.bytes(), second.bytes());
+    assertArrayEquals(original, first.bytes());
   }
 
   @Test

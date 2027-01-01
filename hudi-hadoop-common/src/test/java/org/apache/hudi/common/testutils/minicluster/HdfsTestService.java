@@ -25,6 +25,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.hdfs.DFSConfigKeys;
 import org.apache.hadoop.hdfs.MiniDFSCluster;
+import org.apache.hadoop.hdfs.client.HdfsClientConfigKeys;
 
 import java.io.IOException;
 import java.net.BindException;
@@ -131,6 +132,10 @@ public class HdfsTestService {
     config.set("hadoop.proxyuser." + user + ".hosts", "*");
     config.setBoolean("dfs.permissions", false);
     config.set("dfs.blocksize","16777216");
+    // Closing a file polls the namenode until the datanode has reported the last block, doubling the delay from
+    // 400 ms by default. Start at 20 ms for the local datanode; 10 retries still wait up to ~20 s in total.
+    config.setInt(HdfsClientConfigKeys.BlockWrite.LOCATEFOLLOWINGBLOCK_INITIAL_DELAY_MS_KEY, 20);
+    config.setInt(HdfsClientConfigKeys.BlockWrite.LOCATEFOLLOWINGBLOCK_RETRIES_KEY, 10);
     return config;
   }
 

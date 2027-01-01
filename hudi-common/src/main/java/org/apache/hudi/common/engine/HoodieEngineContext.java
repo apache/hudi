@@ -31,6 +31,7 @@ import org.apache.hudi.common.function.SerializablePairFunction;
 import org.apache.hudi.common.metrics.LocalRegistry;
 import org.apache.hudi.common.metrics.Registry;
 import org.apache.hudi.common.model.HoodieRecord;
+import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.util.ConfigUtils;
 import org.apache.hudi.common.util.Functions;
@@ -81,6 +82,27 @@ public abstract class HoodieEngineContext {
   }
 
   public abstract <T> HoodieData<T> parallelize(List<T> data, int parallelism);
+
+  /**
+   * Unions all the given {@link HoodieData} into a single {@link HoodieData}.
+   *
+   * <p>The default implementation folds the inputs with {@link HoodieData#union(HoodieData)}, which
+   * does not nest when {@link #emptyHoodieData()} is eager, since every step materializes its result.
+   * Engines whose union nests per call should override this with a single flat union: on Spark, a
+   * chain of a few hundred {@code UnionRDD} levels is enough to overflow the stack during task
+   * serialization.
+   *
+   * @param dataList the {@link HoodieData} to union
+   * @param <T>      type of object
+   * @return the union of all the inputs, or {@link #emptyHoodieData()} if there is none
+   */
+  public <T> HoodieData<T> union(List<HoodieData<T>> dataList) {
+    HoodieData<T> result = emptyHoodieData();
+    for (HoodieData<T> data : dataList) {
+      result = result.union(data);
+    }
+    return result;
+  }
 
   public abstract <I, O> List<O> map(List<I> data, SerializableFunction<I, O> func, int parallelism);
 
@@ -167,6 +189,19 @@ public abstract class HoodieEngineContext {
   public abstract <I, O> O aggregate(HoodieData<I> data, O zeroValue, Functions.Function2<O, I, O> seqOp, Functions.Function2<O, O, O> combOp);
 
   public abstract <T> ReaderContextFactory<T> getReaderContextFactory(HoodieTableMetaClient metaClient);
+
+  /**
+   * Returns the reader context factory of the table, for reading the files of a table that may have no schema yet,
+   * e.g. the files of the first commit of the table before it completes. An engine whose readers need the schema of
+   * the table to read its files overrides it to use the given schema when the table has none, as Spark does for ORC
+   * files. The default implementation ignores the schema and returns {@link #getReaderContextFactory(HoodieTableMetaClient)}.
+   *
+   * @param metaClient     Table meta client
+   * @param schemaIfAbsent Schema of the table to use when the table has no schema yet
+   */
+  public <T> ReaderContextFactory<T> getReaderContextFactory(HoodieTableMetaClient metaClient, HoodieSchema schemaIfAbsent) {
+    return getReaderContextFactory(metaClient);
+  }
 
   /**
    * Returns reader context factory for write operations in the table.

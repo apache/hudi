@@ -21,6 +21,8 @@
 package org.apache.hudi.util;
 
 import org.apache.hudi.avro.model.HoodieClusteringPlan;
+import org.apache.hudi.common.config.HoodieConfig;
+import org.apache.hudi.common.config.TypedProperties;
 import org.apache.hudi.common.model.HoodieCommitMetadata;
 import org.apache.hudi.common.model.HoodieFileFormat;
 import org.apache.hudi.common.model.HoodieFileGroupId;
@@ -139,6 +141,19 @@ public class CommonClientUtils {
    */
   public static boolean shouldWriteNativeLogs(HoodieWriteConfig writeConfig) {
     return writeConfig.getWriteVersion().greaterThanOrEquals(HoodieTableVersion.TEN);
+  }
+
+  /**
+   * Returns the config of the file writers of a write: the write config, naming the table format of the table when
+   * the write config does not, as a file writer derives defaults of a non-native table format from it.
+   */
+  public static HoodieConfig getFileWriterConfig(HoodieWriteConfig writeConfig, HoodieTableConfig tableConfig) {
+    if (writeConfig.contains(HoodieTableConfig.TABLE_FORMAT) || !tableConfig.contains(HoodieTableConfig.TABLE_FORMAT)) {
+      return writeConfig;
+    }
+    HoodieConfig fileWriterConfig = new HoodieConfig(TypedProperties.copy(writeConfig.getProps()));
+    fileWriterConfig.setValue(HoodieTableConfig.TABLE_FORMAT, tableConfig.getString(HoodieTableConfig.TABLE_FORMAT));
+    return fileWriterConfig;
   }
 
   public static <O> HoodieWriteMetadata stitchCompactionHoodieWriteStats(HoodieWriteMetadata<O> writeMetadata, List<HoodieWriteStat> writeStats) {

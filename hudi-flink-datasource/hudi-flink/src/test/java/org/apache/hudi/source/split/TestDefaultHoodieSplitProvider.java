@@ -156,6 +156,8 @@ public class TestDefaultHoodieSplitProvider {
 
     provider.getNext(0, null);
     assertEquals(1, provider.pendingSplitCount(), "Should have 1 pending split");
+    assertFalse(provider.getNext(0, null).isPresent());
+    assertEquals(1, provider.pendingSplitCount(), "Polling a drained queue must preserve the count");
 
     provider.getNext(1, null);
     assertEquals(0, provider.pendingSplitCount(), "Should have 0 pending splits");

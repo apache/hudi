@@ -1,0 +1,92 @@
+# Licensed to the Apache Software Foundation (ASF) under one or more
+# contributor license agreements.  See the NOTICE file distributed with
+# this work for additional information regarding copyright ownership.
+# The ASF licenses this file to You under the Apache License, Version 2.0
+# (the "License"); you may not use this file except in compliance with
+# the License.  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+diff --git a/native/proto/src/proto/operator.proto b/native/proto/src/proto/operator.proto
+index 5bc1ac12a..bd6d6a3a8 100644
+--- a/native/proto/src/proto/operator.proto
++++ b/native/proto/src/proto/operator.proto
+@@ -291,6 +291,72 @@ message CsvOptions {
+   bool truncated_rows = 8;
+ }
+ 
++// A Hudi file slice: one base file plus the log files whose records amend it.
++// base_file_path and log_file_paths are relative to the table's base URI, as
++// the hudi-rs reader takes them.
++message HudiFileSlice {
++  string base_file_path = 1;
++  repeated string log_file_paths = 2;
++  // Set for a slice the JVM scan reads as a plain Parquet file (no log files
++  // and no bootstrap base file), when the scan carries parquet_scan: the base
++  // file's URI as Comet's native Parquet scan takes it. Such a slice is read
++  // through Comet's Parquet scan.
++  string base_file_uri = 3;
++  // Base file size in bytes from the driver's listing, for every slice with a
++  // base file, so neither reader looks the size up. 0 when unknown.
++  int64 base_file_size = 4;
++}
++
++// Data shared by every partition of one Hudi scan. The native reader (hudi-rs)
++// loads the table's own configuration (merge mode, ordering field, payload
++// class, table version) from hoodie.properties under table_base_uri, so only
++// reader/storage options and the projected schema travel in the plan.
++message HudiScanCommon {
++  string table_base_uri = 1;
++  // hoodie.* options for the hudi-rs reader.
++  map<string, string> options = 2;
++  // Columns the scan must produce, in output order. Drives the reader's
++  // column projection.
++  repeated SparkStructField required_schema = 3;
++  // The scan as Comet's native Parquet scan would read the table's base
++  // files: the output columns as the required and data schema, no partition
++  // schema (partition columns are read from the files), and the scan's data
++  // filters. Unset when no slice may be read as plain Parquet.
++  NativeScanCommon parquet_scan = 8;
++  reserved 4;
++  // Disambiguates two scans of the same table in one query (a self-join can
++  // read the same base URI with different projections), so per-partition data
++  // is injected into the right scan node. Derived from the canonicalized Spark
++  // plan node.
++  int32 scan_hash_code = 5;
++  // Hadoop object store settings, as Comet's native Parquet scan receives
++  // them. An S3 or ABFS table is read through the store Comet builds from
++  // them.
++  map<string, string> object_store_options = 6;
++  // Identifies the timeline the driver planned against. It changes whenever an
++  // instant is added, completes, or is archived, so an executor reuses a table
++  // it opened for the same value without reading a timeline older than the
++  // plan's.
++  string timeline_snapshot = 7;
++  // Data columns of the table, without its partition columns. A base file read
++  // through the Parquet scan may lack only these, which it reads as null; a
++  // file lacking any other required column goes to the hudi-rs reader.
++  repeated string table_data_columns = 9;
++  // Effective datetime and INT96 rebase read modes for the Parquet scan, as
++  // Spark's ParquetOptions resolves them for the relation.
++  string datetime_rebase_mode_in_read = 10;
++  string int96_rebase_mode_in_read = 11;
++}
++
++// The Hudi contrib's scan, carried in `ContribScan` with the type name
++// `comet.contrib.hudi.HudiScan`.
++message HudiScan {
++  // Common data shared across partitions
++  HudiScanCommon common = 1;
++  // Single partition's file slices (injected at execution time)
++  repeated HudiFileSlice file_slices = 2;
++}
++
+ // A typed Iceberg primitive value, shared by partition values and predicate literals. The oneof
+ // case is the type tag (iceberg-rust's Datum is self-typed and Predicate::bind does not coerce, so
+ // the type must be known at construction). Grows by adding a case as Iceberg adds primitives

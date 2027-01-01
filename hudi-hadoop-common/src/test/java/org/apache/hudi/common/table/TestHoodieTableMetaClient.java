@@ -23,6 +23,7 @@ import org.apache.hudi.common.model.HoodieIndexDefinition;
 import org.apache.hudi.common.model.HoodieIndexMetadata;
 import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.model.MetaFieldsMode;
+import org.apache.hudi.common.model.debezium.MySqlDebeziumAvroPayload;
 import org.apache.hudi.common.table.timeline.HoodieActiveTimeline;
 import org.apache.hudi.common.table.timeline.HoodieArchivedTimeline;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
@@ -31,20 +32,26 @@ import org.apache.hudi.common.testutils.HoodieCommonTestHarness;
 import org.apache.hudi.common.testutils.HoodieTestUtils;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.exception.HoodieIOException;
+import org.apache.hudi.hadoop.fs.RecordingLocalFileSystem;
+import org.apache.hudi.hadoop.fs.RecordingLocalFileSystem.Call;
 import org.apache.hudi.io.util.FileIOUtils;
 import org.apache.hudi.keygen.constant.ComplexKeyGenEncoding;
 import org.apache.hudi.keygen.constant.KeyGeneratorType;
 import org.apache.hudi.metadata.HoodieIndexVersion;
 import org.apache.hudi.metadata.MetadataPartitionType;
 import org.apache.hudi.storage.HoodieInstantWriter;
+import org.apache.hudi.storage.StorageConfiguration;
 import org.apache.hudi.storage.StoragePath;
 
+import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.Path;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 
 import java.io.ByteArrayInputStream;
@@ -58,9 +65,11 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
+import java.util.function.Predicate;
 import java.util.stream.Stream;
 
 import static org.apache.hudi.common.testutils.HoodieTestUtils.INSTANT_GENERATOR;
@@ -69,6 +78,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -86,6 +96,41 @@ class TestHoodieTableMetaClient extends HoodieCommonTestHarness {
   @AfterEach
   public void tearDown() throws Exception {
     cleanMetaClient();
+  }
+
+  @Test
+  void testInitTableCreatesLayoutWithoutExistenceProbes() throws IOException {
+    StoragePath tableBasePath = new StoragePath(tempDir.toUri().toString(), "layout_table");
+    StorageConfiguration<?> storageConf = HoodieTestUtils.getDefaultStorageConf();
+    RecordingLocalFileSystem.register(storageConf.unwrapAs(Configuration.class));
+    Properties props = HoodieTableMetaClient.newTableBuilder()
+        .setTableType(HoodieTableType.COPY_ON_WRITE)
+        .setTableName("layout_table")
+        .build();
+    List<String> layoutDirs = Arrays.asList(".hoodie", ".hoodie/.schema", ".hoodie/timeline", ".hoodie/timeline/history",
+        ".hoodie/.temp", ".hoodie/.aux", ".hoodie/.aux/.bootstrap/.partitions", ".hoodie/.aux/.bootstrap/.fileids");
+    Predicate<Call> onLayout = call -> call.getPath().endsWith("/layout_table")
+        || layoutDirs.stream().anyMatch(dir -> call.getPath().endsWith("/layout_table/" + dir));
+    Predicate<Call> layoutProbe = Call.operation("exists", "getFileStatus").and(onLayout);
+    Predicate<Call> layoutMkdirs = Call.operation("mkdirs").and(onLayout);
+
+    RecordingLocalFileSystem.reset();
+    HoodieTableMetaClient.createTableLayoutOnStorage(storageConf, tableBasePath, props, null, true);
+    assertEquals(layoutDirs.size() + 1, RecordingLocalFileSystem.count(layoutMkdirs), () -> RecordingLocalFileSystem.describe(layoutMkdirs));
+    // Only the table config creation checks .hoodie
+    assertEquals(1, RecordingLocalFileSystem.count(layoutProbe), () -> RecordingLocalFileSystem.describe(layoutProbe));
+    for (String dir : layoutDirs) {
+      assertTrue(metaClient.getStorage().getPathInfo(new StoragePath(tableBasePath, dir)).isDirectory(), dir);
+    }
+    assertTrue(metaClient.getStorage().exists(new StoragePath(tableBasePath, ".hoodie/" + HoodieTableConfig.HOODIE_PROPERTIES_FILE)));
+
+    // The layout is created again over an existing table without probes or failures.
+    RecordingLocalFileSystem.reset();
+    HoodieTableMetaClient.createTableLayoutOnStorage(storageConf, tableBasePath, props, null, false);
+    assertEquals(layoutDirs.size() + 1, RecordingLocalFileSystem.count(layoutMkdirs), () -> RecordingLocalFileSystem.describe(layoutMkdirs));
+    assertEquals(0, RecordingLocalFileSystem.count(layoutProbe), () -> RecordingLocalFileSystem.describe(layoutProbe));
+    assertEquals("layout_table", HoodieTableMetaClient.builder().setConf(HoodieTestUtils.getDefaultStorageConf())
+        .setBasePath(tableBasePath).build().getTableConfig().getTableName());
   }
 
   @Test
@@ -336,6 +381,8 @@ class TestHoodieTableMetaClient extends HoodieCommonTestHarness {
     configs.put("hoodie.table.version", String.valueOf(version.versionCode()));
     configs.put("hoodie.table.recordkey.fields", "key");
     configs.put("hoodie.table.partition.fields", "partition");
+    configs.put("hoodie.datasource.write.partitionpath.timestamp.fractional.seconds",
+        String.valueOf(version.greaterThanOrEquals(HoodieTableVersion.TEN)));
     configs.put("hoodie.table.ordering.fields", "ts");
     configs.put("hoodie.table.keygenerator.type", "SIMPLE");
     configs.put("hoodie.meta.fields.mode", "ALL");
@@ -352,6 +399,7 @@ class TestHoodieTableMetaClient extends HoodieCommonTestHarness {
       configs.put("hoodie.record.merge.mode", "EVENT_TIME_ORDERING");
     }
     if (version.lesserThan(HoodieTableVersion.NINE)) {
+      configs.put("hoodie.table.precombine.field", "ts");
       configs.put("hoodie.compaction.payload.class", "org.apache.hudi.common.model.DefaultHoodieRecordPayload");
       configs.put("hoodie.record.merge.strategy.id", "eeb8d96f-b1e4-49fd-bbf8-28ac514178e5");
     }
@@ -428,6 +476,8 @@ class TestHoodieTableMetaClient extends HoodieCommonTestHarness {
     props.setProperty(HoodieTableConfig.ORDERING_FIELDS.key(), "timestamp");
     props.setProperty(HoodieTableConfig.TABLE_STORAGE_LAYOUT.key(),
         HoodieTableConfig.TableStorageLayout.LSM_TREE.configValue());
+    String formatConfigKey = HoodieTableConfig.TABLE_FORMAT.key() + ".example.catalog";
+    props.setProperty(formatConfigKey, "value1");
 
     HoodieTableMetaClient metaClient1 = HoodieTableMetaClient.newTableBuilder()
         .fromProperties(props)
@@ -443,6 +493,7 @@ class TestHoodieTableMetaClient extends HoodieCommonTestHarness {
     assertEquals(metaClient1.getTableConfig().getTableType(), metaClient2.getTableConfig().getTableType());
     assertEquals(metaClient1.getTableConfig().getOrderingFields(), metaClient2.getTableConfig().getOrderingFields());
     assertEquals(HoodieTableConfig.TableStorageLayout.LSM_TREE, metaClient2.getTableConfig().getTableStorageLayout());
+    assertEquals("value1", metaClient2.getTableConfig().getProps().getProperty(formatConfigKey));
     // default table version should be current version
     assertEquals(HoodieTableVersion.current(), metaClient2.getTableConfig().getTableVersion());
   }
@@ -562,6 +613,91 @@ class TestHoodieTableMetaClient extends HoodieCommonTestHarness {
         .setComplexKeyGenEncoding(encoding);
   }
 
+  /**
+   * Readers of a table below version 9 know only the deprecated {@code hoodie.table.precombine.field}: 0.x for
+   * version 6 and 1.0.x for version 8. Such a table records its ordering field under that key too, the key the
+   * 9 to 8 downgrade writes, while a table at version 9 or above records it only under
+   * {@code hoodie.table.ordering.fields}.
+   */
+  @ParameterizedTest
+  @EnumSource(value = HoodieTableVersion.class, names = {"SIX", "EIGHT", "NINE", "TEN"})
+  void testOrderingFieldsKeysFollowTableVersion(HoodieTableVersion version) throws IOException {
+    HoodieTableMetaClient created = orderingFieldsTableBuilder(version)
+        .setOrderingFields("ts")
+        .initTable(this.metaClient.getStorageConf(), tempDir.toAbsolutePath() + Path.SEPARATOR + "ordering-v" + version.versionCode());
+    assertOrderingFieldsKeys(version, created.getTableConfig());
+  }
+
+  /**
+   * Readers of a table below version 9 take the deprecated precombine key as one field name, so a table ordered on
+   * several fields records them only under {@code hoodie.table.ordering.fields}.
+   */
+  @ParameterizedTest
+  @EnumSource(value = HoodieTableVersion.class, names = {"SIX", "EIGHT"})
+  void testMultipleOrderingFieldsStayOffLegacyKey(HoodieTableVersion version) throws IOException {
+    Properties props = orderingFieldsTableBuilder(version)
+        .setOrderingFields("ts,seq")
+        .initTable(this.metaClient.getStorageConf(), tempDir.toAbsolutePath() + Path.SEPARATOR + "multi-ordering-v" + version.versionCode())
+        .getTableConfig().getProps();
+    assertEquals("ts,seq", props.getProperty(HoodieTableConfig.ORDERING_FIELDS.key()));
+    assertFalse(props.containsKey(HoodieTableConfig.PRECOMBINE_FIELD.key()), "precombine key at version " + version.versionCode());
+  }
+
+  /**
+   * The deprecated precombine key repeats a single declared ordering field whatever the payload: 0.x and 1.0.x Spark
+   * writers dedup a {@link MySqlDebeziumAvroPayload} batch on the field it names, the same field 1.x uses.
+   */
+  @ParameterizedTest
+  @CsvSource(delimiter = '|', nullValues = "null", value = {
+      "SIX|_event_seq|_event_seq", "EIGHT|_event_seq|_event_seq", "SIX|ts|ts", "EIGHT|ts|ts",
+      "SIX|_event_bin_file,_event_pos|null", "EIGHT|_event_bin_file,_event_pos|null", "SIX|null|null", "EIGHT|null|null"})
+  void testMySqlDebeziumPayloadLegacyKeyFollowsDeclaredOrderingField(HoodieTableVersion version, String orderingFields, String legacyOrderingField) throws IOException {
+    Properties props = orderingFieldsTableBuilder(version)
+        .setPayloadClass(MySqlDebeziumAvroPayload.class)
+        .setOrderingFields(orderingFields)
+        .initTable(this.metaClient.getStorageConf(), tempDir.toAbsolutePath() + Path.SEPARATOR + "mysql-debezium-v" + version.versionCode())
+        .getTableConfig().getProps();
+    assertEquals(orderingFields, props.getProperty(HoodieTableConfig.ORDERING_FIELDS.key()));
+    assertEquals(legacyOrderingField, props.getProperty(HoodieTableConfig.PRECOMBINE_FIELD.key()), "precombine key at version " + version.versionCode());
+  }
+
+  /**
+   * ALTER TABLE RENAME re-creates the table from its own properties. A table below version 9 that records its
+   * ordering fields only under the deprecated precombine key, as 0.x, 1.0.x and the 9 to 8 downgrade write them,
+   * must keep that key.
+   */
+  @ParameterizedTest
+  @EnumSource(value = HoodieTableVersion.class, names = {"SIX", "EIGHT"})
+  void testReInitFromPropertiesKeepsLegacyOrderingFieldsKey(HoodieTableVersion version) throws IOException {
+    String path = tempDir.toAbsolutePath() + Path.SEPARATOR + "legacy-ordering-v" + version.versionCode();
+    HoodieTableMetaClient created = orderingFieldsTableBuilder(version).initTable(this.metaClient.getStorageConf(), path);
+    Properties legacyOrderingFields = new Properties();
+    legacyOrderingFields.setProperty(HoodieTableConfig.PRECOMBINE_FIELD.key(), "ts");
+    HoodieTableConfig.update(created.getStorage(), created.getMetaPath(), legacyOrderingFields);
+    created.reloadTableConfig();
+    assertFalse(created.getTableConfig().getProps().containsKey(HoodieTableConfig.ORDERING_FIELDS.key()));
+
+    HoodieTableMetaClient reInitialised = HoodieTableMetaClient.newTableBuilder()
+        .fromProperties(created.getTableConfig().getProps())
+        .initTable(this.metaClient.getStorageConf(), path);
+    assertOrderingFieldsKeys(version, reInitialised.getTableConfig());
+  }
+
+  private static HoodieTableMetaClient.TableBuilder orderingFieldsTableBuilder(HoodieTableVersion version) {
+    return HoodieTableMetaClient.newTableBuilder()
+        .setTableType(HoodieTableType.MERGE_ON_READ.name())
+        .setTableName("table")
+        .setTableVersion(version)
+        .setRecordKeyFields("id");
+  }
+
+  private static void assertOrderingFieldsKeys(HoodieTableVersion version, HoodieTableConfig tableConfig) {
+    assertEquals("ts", tableConfig.getProps().getProperty(HoodieTableConfig.ORDERING_FIELDS.key()));
+    assertEquals(version.lesserThan(HoodieTableVersion.NINE) ? "ts" : null,
+        tableConfig.getProps().getProperty(HoodieTableConfig.PRECOMBINE_FIELD.key()),
+        "precombine key at version " + version.versionCode());
+  }
+
   @Test
   void testDeleteDefinition() throws IOException {
     final String basePath = tempDir.toAbsolutePath() + Path.SEPARATOR + "t7";
@@ -612,6 +748,7 @@ class TestHoodieTableMetaClient extends HoodieCommonTestHarness {
         .withSourceFields(Collections.singletonList("c1"))
         .build());
     // the second meta client did not load the secondary index definition, and must not drop it
+    assertFalse(secondMetaClient.getIndexForMetadataPartition(secondaryIndexName).isPresent());
     secondMetaClient.buildIndexDefinition(HoodieIndexDefinition.newBuilder()
         .withIndexName(columnStatsIndexName)
         .withIndexType(columnStatsIndexName)
@@ -619,6 +756,10 @@ class TestHoodieTableMetaClient extends HoodieCommonTestHarness {
         .withVersion(HoodieIndexVersion.getCurrentVersion(HoodieTableVersion.current(), columnStatsIndexName))
         .withSourceFields(Arrays.asList("c1", "c2"))
         .build());
+    // the first meta client sees the definition the second one wrote once it reloads the index definitions
+    assertFalse(firstMetaClient.getIndexForMetadataPartition(columnStatsIndexName).isPresent());
+    firstMetaClient.reloadIndexMetadata();
+    assertTrue(firstMetaClient.getIndexForMetadataPartition(columnStatsIndexName).isPresent());
     HoodieTableMetaClient reloadedMetaClient = HoodieTableMetaClient.reload(firstMetaClient);
     assertTrue(reloadedMetaClient.getIndexForMetadataPartition(secondaryIndexName).isPresent());
     assertTrue(reloadedMetaClient.getIndexForMetadataPartition(columnStatsIndexName).isPresent());
@@ -719,5 +860,51 @@ class TestHoodieTableMetaClient extends HoodieCommonTestHarness {
         throw new RuntimeException(e);
       }
     }, "Should throw HoodieIOException for invalid JSON");
+  }
+
+  /** Additional properties reach the new table's config; a defined table config is refused, since the builder sets those itself. */
+  @Test
+  void tableBuilderCarriesAdditionalPropertiesAndRefusesDefinedTableConfigs() {
+    Properties additional = new Properties();
+    additional.setProperty("hoodie.test.additional.key", "carried");
+    Properties built = HoodieTableMetaClient.newTableBuilder()
+        .setAdditionalProperties(additional)
+        .setTableType(HoodieTableType.COPY_ON_WRITE)
+        .setTableName("explicit_name")
+        .build();
+    assertEquals("carried", built.getProperty("hoodie.test.additional.key"));
+    assertEquals("explicit_name", built.getProperty(HoodieTableConfig.NAME.key()));
+
+    for (String definedKey : new String[] {HoodieTableConfig.NAME.key(), HoodieTableConfig.VERSION.key(),
+        HoodieTableConfig.BASE_FILE_FORMAT.getAlternatives().get(0)}) {
+      Properties defined = new Properties();
+      defined.setProperty(definedKey, "from_additional");
+      IllegalArgumentException refused = assertThrows(IllegalArgumentException.class,
+          () -> HoodieTableMetaClient.newTableBuilder().setAdditionalProperties(defined), definedKey);
+      assertTrue(refused.getMessage().contains(definedKey), refused.getMessage());
+    }
+  }
+
+  @Test
+  void tableRebuiltFromItsConfigKeepsAdditionalProperties() throws IOException {
+    Properties additional = new Properties();
+    additional.setProperty("hoodie.test.additional.key", "carried");
+    String path = tempDir.toAbsolutePath() + Path.SEPARATOR + "rebuilt";
+    HoodieTableMetaClient created = HoodieTableMetaClient.newTableBuilder()
+        .setAdditionalProperties(additional)
+        .setTableType(HoodieTableType.COPY_ON_WRITE)
+        .setTableName("before")
+        .initTable(this.metaClient.getStorageConf(), path);
+
+    HoodieTableConfig renamed = HoodieTableMetaClient.newTableBuilder()
+        .fromTableConfig(created.getTableConfig())
+        .setTableName("after")
+        .initTable(this.metaClient.getStorageConf(), path).getTableConfig();
+    assertEquals("after", renamed.getTableName());
+    assertEquals("carried", renamed.getProps().getProperty("hoodie.test.additional.key"));
+    assertEquals(HoodieTableType.COPY_ON_WRITE, renamed.getTableType());
+
+    Properties fromProperties = HoodieTableMetaClient.newTableBuilder().fromProperties(created.getTableConfig().getProps()).build();
+    assertNull(fromProperties.getProperty("hoodie.test.additional.key"), "a builder set from any properties keeps defined configs only");
   }
 }

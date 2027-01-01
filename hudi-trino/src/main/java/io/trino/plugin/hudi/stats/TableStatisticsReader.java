@@ -80,7 +80,7 @@ public class TableStatisticsReader
             return TableStatistics.empty();
         }
         long rowCount = columnStatsMap.values().stream()
-                .map(e -> e.getNullCount() + e.getValueCount())
+                .map(e -> Math.max(e.getNullCount(), 0L) + e.getValueCount())
                 .max(Long::compare)
                 .get();
         ImmutableMap.Builder<ColumnHandle, ColumnStatistics> columnHandleBuilder = ImmutableMap.builder();
@@ -92,9 +92,12 @@ public class TableStatisticsReader
                 continue;
             }
             ColumnStatistics.Builder columnStatisticsBuilder = new ColumnStatistics.Builder();
-            long totalCount = columnStats.getNullCount() + columnStats.getValueCount();
-            columnStatisticsBuilder.setNullsFraction(Estimate.of(
-                    columnStats.getNullCount() / (double) totalCount));
+            long nullCount = columnStats.getNullCount();
+            long totalCount = Math.max(nullCount, 0L) + columnStats.getValueCount();
+            // A file without statistics for the column leaves its null count unknown
+            columnStatisticsBuilder.setNullsFraction(nullCount < 0
+                    ? Estimate.unknown()
+                    : Estimate.of(nullCount / (double) totalCount));
             columnStatisticsBuilder.setDataSize(Estimate.of(columnStats.getTotalUncompressedSize() / (double) totalCount));
             columnHandleBuilder.put(columnHandle, columnStatisticsBuilder.build());
         }
