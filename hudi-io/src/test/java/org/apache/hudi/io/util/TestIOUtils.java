@@ -24,7 +24,9 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 
+import java.io.DataInputStream;
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
@@ -118,6 +120,26 @@ public class TestIOUtils {
     assertEquals(4, IOUtils.indexOf(array, new byte[] {0x2e, (byte) 0xf3}));
     assertEquals(-1, IOUtils.indexOf(array, new byte[] {0x2e, (byte) 0xf3, 0x31}));
     assertEquals(-1, IOUtils.indexOf(array, new byte[] {0x31}));
+  }
+
+  private static Stream<ByteBuffer> dataInputBuffers() {
+    ByteBuffer slice = ByteBuffer.wrap(BYTE_ARRAY, 2, 6).slice();
+    ByteBuffer direct = ByteBuffer.allocateDirect(slice.capacity());
+    direct.put(slice.duplicate()).flip();
+    return Stream.of(slice, slice.asReadOnlyBuffer(), direct);
+  }
+
+  @ParameterizedTest
+  @MethodSource("dataInputBuffers")
+  public void testGetDataInputStream(ByteBuffer buffer) throws IOException {
+    buffer.limit(4).position(1).mark().position(2);
+    try (DataInputStream input = IOUtils.getDataInputStream(buffer)) {
+      assertEquals(IOUtils.readInt(BYTE_ARRAY, 2), input.readInt());
+      assertEquals(-1, input.read());
+    }
+    assertEquals(4, buffer.limit());
+    assertEquals(2, buffer.position());
+    assertEquals(1, buffer.reset().position());
   }
 
   @Test
