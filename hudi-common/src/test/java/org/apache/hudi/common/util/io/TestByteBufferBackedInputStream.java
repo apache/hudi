@@ -76,6 +76,28 @@ public class TestByteBufferBackedInputStream {
   }
 
   @Test
+  public void testInvalidSeekPreservesPosition() {
+    ByteBufferBackedInputStream stream = new ByteBufferBackedInputStream(new byte[] {9, 1, 2, 3}, 1, 3);
+    stream.seek(1);
+    assertThrows(IllegalArgumentException.class, () -> stream.seek(4));
+    assertEquals(1, stream.getPosition());
+    assertEquals(2, stream.read());
+    assertThrows(IllegalArgumentException.class, () -> stream.seek(-1));
+    assertEquals(3, stream.read());
+  }
+
+  @Test
+  public void testSeekChecksLongPositionBeforeNarrowing() {
+    ByteBufferBackedInputStream stream = new ByteBufferBackedInputStream(new byte[] {9, 1, 2, 3}, 1, 3);
+    stream.seek(3);
+    assertThrows(IllegalArgumentException.class, () -> stream.seek(1L << 32));
+    assertThrows(IllegalArgumentException.class, () -> stream.seek(Long.MIN_VALUE));
+    assertEquals(3, stream.getPosition());
+    stream.seek(0);
+    assertEquals(1, stream.read());
+  }
+
+  @Test
   public void testSeek() {
     byte[] sourceBytes = { 0xD, 0xE, 0xA, 0xD, 0xD, 0xA, 0xE, 0xD };
 
