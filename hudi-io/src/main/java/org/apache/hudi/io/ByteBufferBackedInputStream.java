@@ -41,9 +41,6 @@ public class ByteBufferBackedInputStream extends InputStream {
 
   public ByteBufferBackedInputStream(ByteBuffer buf) {
     this.buffer = buf.duplicate();
-    // We're marking current buffer position, so that we will be able
-    // to reset it later on appropriately (to support seek operations)
-    this.buffer.mark();
     this.bufferOffset = buffer.position();
   }
 
@@ -94,17 +91,14 @@ public class ByteBufferBackedInputStream extends InputStream {
    * @param pos target position to seek to w/in the holding buffer
    */
   public void seek(long pos) {
-    buffer.reset(); // to mark
-    int offset = buffer.position();
-    // NOTE: That the new pos is still relative to buffer's offset
-    int newPos = offset + (int) pos;
-    if (newPos > buffer.limit() || newPos < offset) {
+    int length = buffer.limit() - bufferOffset;
+    if (pos < 0 || pos > length) {
       throw new IllegalArgumentException(
-          String.format("Can't seek past the backing buffer (limit %d, offset %d, new %d)", buffer.limit(), offset, newPos)
+          String.format("Can't seek to position %d in a stream of length %d", pos, length)
       );
     }
 
-    buffer.position(newPos);
+    buffer.position(bufferOffset + (int) pos);
   }
 
   /**
