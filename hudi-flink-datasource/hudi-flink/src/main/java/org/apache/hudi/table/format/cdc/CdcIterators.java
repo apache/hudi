@@ -39,6 +39,7 @@ import org.apache.hudi.common.table.log.HoodieCDCInlineLogRecordIterator;
 import org.apache.hudi.common.table.log.HoodieCDCLogRecord;
 import org.apache.hudi.common.table.log.HoodieCDCLogRecordIterator;
 import org.apache.hudi.common.table.log.HoodieCDCNativeLogRecordIterator;
+import org.apache.hudi.common.table.log.InstantRange;
 import org.apache.hudi.common.table.read.BufferedRecord;
 import org.apache.hudi.common.table.read.BufferedRecordMerger;
 import org.apache.hudi.common.table.read.BufferedRecordMergerFactory;
@@ -164,7 +165,7 @@ public final class CdcIterators {
 
   /**
    * Wraps a base-file parquet iterator and marks every record as {@link RowKind#INSERT}.
-   * Used for the {@code BASE_FILE_INSERT} CDC inference case.
+   * Used for the {@code BASE_FILE_INSERT} and {@code BASE_FILE_CONCAT} CDC inference cases.
    */
   public static class AddBaseFileIterator implements ClosableIterator<RowData> {
     private ClosableIterator<RowData> nested;
@@ -820,5 +821,21 @@ public final class CdcIterators {
             logFile.getDeltaCommitTime(), tablePath, maxCompactionMemoryInBytes,
             FlinkOptions.REALTIME_PAYLOAD_COMBINE, null, logFile.getFileId(),
             FSUtils.getRelativePartitionPath(new StoragePath(tablePath), logPath.getParent()));
+  }
+
+  /**
+   * Creates a split that reads only the records written at the given instant from a base file.
+   */
+  public static MergeOnReadInputSplit concatBaseFile2Split(
+          String tablePath, String filePath, String instant, long maxCompactionMemoryInBytes) {
+    StoragePath baseFilePath = new StoragePath(filePath);
+    InstantRange instantRange = InstantRange.builder()
+            .rangeType(InstantRange.RangeType.EXACT_MATCH)
+            .explicitInstants(Collections.singleton(instant))
+            .build();
+    return new MergeOnReadInputSplit(0, filePath, Option.empty(), instant,
+            tablePath, maxCompactionMemoryInBytes, FlinkOptions.REALTIME_PAYLOAD_COMBINE, instantRange,
+            FSUtils.getFileId(baseFilePath.getName()),
+            FSUtils.getRelativePartitionPath(new StoragePath(tablePath), baseFilePath.getParent()));
   }
 }

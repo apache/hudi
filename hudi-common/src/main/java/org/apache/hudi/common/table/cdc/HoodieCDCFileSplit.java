@@ -36,7 +36,8 @@ import java.util.stream.Collectors;
  * at a single commit.
  * <p>
  * For `cdcInferCase` = {@link HoodieCDCInferenceCase#BASE_FILE_INSERT}, `cdcFile` is a current version of
- * the base file in the group, and `beforeFileSlice` is None.
+ * the base file in the group, and `beforeFileSlice` is None. The same goes for
+ * {@link HoodieCDCInferenceCase#BASE_FILE_CONCAT}.
  * For `cdcInferCase` = {@link HoodieCDCInferenceCase#BASE_FILE_DELETE}, `cdcFile` is null,
  * `beforeFileSlice` is the previous version of the base file in the group.
  * For `cdcInferCase` = {@link HoodieCDCInferenceCase#AS_IS}, `cdcFile` is a log file with cdc blocks.
