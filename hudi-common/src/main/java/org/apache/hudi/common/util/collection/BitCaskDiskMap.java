@@ -21,8 +21,10 @@ package org.apache.hudi.common.util.collection;
 import org.apache.hudi.common.fs.SizeAwareDataOutputStream;
 import org.apache.hudi.common.serialization.CustomSerializer;
 import org.apache.hudi.common.util.BufferedRandomAccessFile;
+import org.apache.hudi.common.util.ReusableByteArrayOutputStream;
 import org.apache.hudi.common.util.SerializationUtils;
 import org.apache.hudi.common.util.SpillableMapUtils;
+import org.apache.hudi.common.util.VisibleForTesting;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieIOException;
 import org.apache.hudi.exception.HoodieNotSupportedException;
@@ -33,7 +35,6 @@ import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
 
 import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
@@ -401,13 +402,18 @@ public final class BitCaskDiskMap<T extends Serializable, R> extends DiskMap<T, 
     }
   }
 
+  @VisibleForTesting
+  static int cachedBufferCapacity() {
+    CompressionHandler handler = DISK_COMPRESSION_REF.get();
+    return Math.max(handler.compressBaos.capacity(), handler.decompressBaos.capacity());
+  }
+
   private static class CompressionHandler implements Serializable {
-    private static final int DISK_COMPRESSION_INITIAL_BUFFER_SIZE = 1048576;
     private static final int DECOMPRESS_INTERMEDIATE_BUFFER_SIZE = 8192;
 
     // Caching ByteArrayOutputStreams to avoid recreating it for every operation
-    private final ByteArrayOutputStream compressBaos;
-    private final ByteArrayOutputStream decompressBaos;
+    private final ReusableByteArrayOutputStream compressBaos;
+    private final ReusableByteArrayOutputStream decompressBaos;
     private final byte[] decompressIntermediateBuffer;
     // Each CompressionHandler is held in a ThreadLocal,
     // so a single Deflater/Inflater pair per worker thread is sufficient and
@@ -416,8 +422,8 @@ public final class BitCaskDiskMap<T extends Serializable, R> extends DiskMap<T, 
     private transient Inflater inflater;
 
     CompressionHandler() {
-      compressBaos = new ByteArrayOutputStream(DISK_COMPRESSION_INITIAL_BUFFER_SIZE);
-      decompressBaos = new ByteArrayOutputStream(DISK_COMPRESSION_INITIAL_BUFFER_SIZE);
+      compressBaos = new ReusableByteArrayOutputStream();
+      decompressBaos = new ReusableByteArrayOutputStream();
       decompressIntermediateBuffer = new byte[DECOMPRESS_INTERMEDIATE_BUFFER_SIZE];
     }
 
@@ -436,17 +442,18 @@ public final class BitCaskDiskMap<T extends Serializable, R> extends DiskMap<T, 
     }
 
     private byte[] compressBytes(final byte[] value) throws IOException {
-      compressBaos.reset();
       Deflater deflater = getDeflater();
       deflater.reset();
       try (DeflaterOutputStream dos = new DeflaterOutputStream(compressBaos, deflater)) {
         dos.write(value);
+        dos.finish();
+        return compressBaos.toByteArray();
+      } finally {
+        compressBaos.reset();
       }
-      return compressBaos.toByteArray();
     }
 
     private byte[] decompressBytes(final byte[] bytes) throws IOException {
-      decompressBaos.reset();
       Inflater inflater = getInflater();
       inflater.reset();
       try (InputStream in = new InflaterInputStream(new ByteArrayInputStream(bytes), inflater)) {
@@ -457,6 +464,8 @@ public final class BitCaskDiskMap<T extends Serializable, R> extends DiskMap<T, 
         return decompressBaos.toByteArray();
       } catch (IOException e) {
         throw new HoodieIOException("IOException while decompressing bytes", e);
+      } finally {
+        decompressBaos.reset();
       }
     }
   }
