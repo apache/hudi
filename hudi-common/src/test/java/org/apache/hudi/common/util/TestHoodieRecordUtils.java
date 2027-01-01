@@ -27,10 +27,12 @@ import org.apache.hudi.common.model.HoodieKey;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.model.HoodieRecordMerger;
 import org.apache.hudi.common.model.HoodieRecordPayload;
+import org.apache.hudi.common.model.OverwriteWithLatestAvroPayload;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.exception.HoodieException;
 
+import org.apache.avro.generic.GenericRecord;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
@@ -111,5 +113,21 @@ class TestHoodieRecordUtils {
 
   private HoodieRecord<DefaultHoodieRecordPayload> record(String recordKey) {
     return new HoodieAvroRecord<>(new HoodieKey(recordKey, "partition"), new DefaultHoodieRecordPayload(Option.empty()));
+  }
+
+  @Test
+  void loadPayloadRethrowsErrorFromConstructor() {
+    assertThrows(OutOfMemoryError.class,
+        () -> HoodieRecordUtils.loadPayload(OutOfMemoryPayload.class.getName(), null, 0));
+  }
+
+  /**
+   * Runs out of memory while being constructed, as a payload serializing a very large record can.
+   */
+  public static class OutOfMemoryPayload extends OverwriteWithLatestAvroPayload {
+    public OutOfMemoryPayload(GenericRecord record, Comparable orderingVal) {
+      super(record, orderingVal);
+      throw new OutOfMemoryError("simulated");
+    }
   }
 }

@@ -21,6 +21,7 @@ package org.apache.hudi.parquet.io;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.model.MetaFieldsMode;
 import org.apache.hudi.common.util.CloseableUtils;
+import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.VisibleForTesting;
 import org.apache.hudi.exception.HoodieException;
 
@@ -108,6 +109,8 @@ public abstract class HoodieParquetBinaryCopyBase implements Closeable {
   // Writer to rewrite the input files
   private ParquetFileWriter writer;
 
+  private SizeTrackingOutputFile outputFile;
+
   // Number of blocks written which is used to keep track of the actual row group ordinal
   private int numBlocksRewritten = 0;
 
@@ -155,7 +158,8 @@ public abstract class HoodieParquetBinaryCopyBase implements Closeable {
       this.requiredSchema = schema;
       this.newCodecName = newCodecName;
       ParquetFileWriter.Mode writerMode = ParquetFileWriter.Mode.CREATE;
-      writer = new ParquetFileWriter(HadoopOutputFile.fromPath(outPutFile, conf), schema, writerMode, DEFAULT_BLOCK_SIZE, MAX_PADDING_SIZE_DEFAULT, DEFAULT_COLUMN_INDEX_TRUNCATE_LENGTH,
+      outputFile = new SizeTrackingOutputFile(HadoopOutputFile.fromPath(outPutFile, conf));
+      writer = new ParquetFileWriter(outputFile, schema, writerMode, DEFAULT_BLOCK_SIZE, MAX_PADDING_SIZE_DEFAULT, DEFAULT_COLUMN_INDEX_TRUNCATE_LENGTH,
           DEFAULT_STATISTICS_TRUNCATE_LENGTH, ParquetProperties.DEFAULT_PAGE_WRITE_CHECKSUM_ENABLED);
       writer.start();
       log.info("init writer ");
@@ -185,6 +189,10 @@ public abstract class HoodieParquetBinaryCopyBase implements Closeable {
       // Release the buffer
       reusableBlockBuffer = null;
     }
+  }
+
+  public Option<Long> getWrittenFileSize() {
+    return outputFile == null ? Option.empty() : outputFile.getClosedLength();
   }
 
   protected abstract Map<String, String> finalizeMetadata();

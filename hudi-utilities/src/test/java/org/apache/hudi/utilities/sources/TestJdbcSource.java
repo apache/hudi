@@ -26,6 +26,7 @@ import org.apache.hudi.common.table.checkpoint.StreamerCheckpointV2;
 import org.apache.hudi.common.testutils.HoodieTestDataGenerator;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.exception.HoodieException;
+import org.apache.hudi.utilities.exception.HoodieReadFromSourceException;
 import org.apache.hudi.utilities.testutils.UtilitiesTestBase;
 
 import org.apache.hadoop.conf.Configuration;
@@ -42,6 +43,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.sql.Connection;
@@ -82,6 +85,7 @@ public class TestJdbcSource extends UtilitiesTestBase {
   @BeforeEach
   public void setup() throws Exception {
     super.setup();
+    PROPS.clear();
     PROPS.setProperty("hoodie.streamer.jdbc.url", JDBC_URL);
     PROPS.setProperty("hoodie.streamer.jdbc.driver.class", JDBC_DRIVER);
     PROPS.setProperty("hoodie.streamer.jdbc.user", JDBC_USER);
@@ -206,6 +210,51 @@ public class TestJdbcSource extends UtilitiesTestBase {
     } catch (Exception e) {
       fail(e.getMessage());
     }
+  }
+
+  @Test
+  public void testResumeFromStringCheckpoint() throws SQLException {
+    PROPS.setProperty("hoodie.streamer.jdbc.incr.pull", "true");
+    PROPS.setProperty("hoodie.streamer.jdbc.table.incr.column.name", "commit_time");
+
+    String firstKey = "O'Brien\\01";
+    String nextKey = "O'Brien\\02";
+    clearAndInsert(firstKey, 1, connection, DATA_GENERATOR, PROPS);
+    Checkpoint checkpoint = runSource(Option.empty(), 1).getCheckpointForNextBatch();
+    assertEquals(firstKey, checkpoint.getCheckpointKey());
+
+    insert(nextKey, 1, connection, DATA_GENERATOR, PROPS);
+    insert("Smith", 1, connection, DATA_GENERATOR, PROPS);
+    InputBatch<Dataset<Row>> batch = runSource(Option.of(checkpoint), 1);
+    assertEquals(nextKey, batch.getCheckpointForNextBatch().getCheckpointKey());
+    assertEquals(nextKey, batch.getBatch().get().select("commit_time").first().getString(0));
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"h2", "oracle", "sqlserver", "db2", "derby", "sqlite"})
+  public void testCheckpointPreservesLiteralBackslashes(String scheme) {
+    assertEquals("'O''Brien\\01'", JdbcSource.checkpointLiteral("O'Brien\\01", scheme));
+  }
+
+  @Test
+  public void testCheckpointLiterals() {
+    assertEquals("'O''Brien'", JdbcSource.checkpointLiteral("O'Brien", "mysql"));
+    String key = "a\\b'c";
+    assertEquals("_utf8mb4 X'615c622763'", JdbcSource.checkpointLiteral(key, "mysql"));
+    assertEquals("_utf8mb4 X'615c622763'", JdbcSource.checkpointLiteral(key, "mariadb"));
+    assertEquals("E'a\\\\b''c'", JdbcSource.checkpointLiteral(key, "postgresql"));
+    assertThrows(HoodieReadFromSourceException.class, () -> JdbcSource.checkpointLiteral(key, "unknown"));
+  }
+
+  @Test
+  public void testInvalidCheckpointDoesNotFallBackToFullFetch() throws SQLException {
+    PROPS.setProperty("hoodie.streamer.jdbc.incr.pull", "true");
+    PROPS.setProperty("hoodie.streamer.jdbc.table.incr.column.name", "commit_time");
+    PROPS.setProperty("hoodie.streamer.jdbc.incr.fallback.to.full.fetch", "true");
+    clearAndInsert("001", 1, connection, DATA_GENERATOR, PROPS);
+
+    assertThrows(HoodieReadFromSourceException.class,
+        () -> runSource(Option.of(new StreamerCheckpointV1("00\0")), 1));
   }
 
   @Test

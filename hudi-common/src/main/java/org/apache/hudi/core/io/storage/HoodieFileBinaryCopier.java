@@ -19,6 +19,7 @@
 package org.apache.hudi.core.io.storage;
 
 import org.apache.hudi.common.model.MetaFieldsMode;
+import org.apache.hudi.common.util.Option;
 import org.apache.hudi.storage.StoragePath;
 
 import org.apache.parquet.schema.MessageType;
@@ -49,4 +50,12 @@ public interface HoodieFileBinaryCopier {
   }
 
   void close() throws IOException;
+
+  /**
+   * Returns the length in bytes of the file this copier produced, once {@link #close()} has returned.
+   * Empty when the copier does not track it; callers then read the length from storage.
+   */
+  default Option<Long> getWrittenFileSize() {
+    return Option.empty();
+  }
 }

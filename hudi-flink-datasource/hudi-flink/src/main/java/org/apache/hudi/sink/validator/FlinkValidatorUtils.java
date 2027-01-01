@@ -48,8 +48,7 @@ import java.util.stream.Collectors;
  * {@link BasePreCommitValidator} and have a constructor that accepts
  * {@link TypedProperties}.</p>
  *
- * <p>Called from {@code StreamWriteOperatorCoordinator.doCommit()} before
- * the commit is finalized.</p>
+ * <p>The coordinator runs these validators before finalizing the commit.</p>
  */
 @Slf4j
 public class FlinkValidatorUtils {

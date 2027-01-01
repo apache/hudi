@@ -390,6 +390,11 @@ public class HoodieSparkLanceWriter extends HoodieBaseLanceWriter<InternalRow, U
   }
 
   @Override
+  public Option<Long> getWrittenFileSize() {
+    return Option.empty();
+  }
+
+  @Override
   protected ArrowWriter<InternalRow> createArrowWriter(VectorSchemaRoot root) {
     return SparkArrowWriter.of(LanceArrowWriter.create(root, sparkSchema), blobFieldOrdinals, blobFieldNames);
   }

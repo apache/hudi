@@ -27,6 +27,7 @@ import org.apache.hudi.common.config.HoodieReaderConfig;
 import org.apache.hudi.common.engine.HoodieReaderContext;
 import org.apache.hudi.common.engine.ReaderContextFactory;
 import org.apache.hudi.common.model.HoodieFileFormat;
+import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.schema.internal.InternalSchema;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
@@ -35,6 +36,7 @@ import org.apache.hudi.common.table.timeline.HoodieTimeline;
 import org.apache.hudi.common.table.timeline.InstantFileNameGenerator;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.exception.HoodieException;
+import org.apache.hudi.exception.HoodieSchemaNotFoundException;
 import org.apache.hudi.storage.hadoop.HadoopStorageConfiguration;
 
 import org.apache.hadoop.conf.Configuration;
@@ -68,11 +70,25 @@ public class SparkReaderContextFactory implements ReaderContextFactory<InternalR
   private final Broadcast<HoodieTableConfig> tableConfigBroadcast;
 
   public SparkReaderContextFactory(HoodieSparkEngineContext hoodieSparkEngineContext, HoodieTableMetaClient metaClient) {
-    this(hoodieSparkEngineContext, metaClient, new TableSchemaResolver(metaClient), SparkAdapterSupport$.MODULE$.sparkAdapter());
+    this(hoodieSparkEngineContext, metaClient, Option.empty());
+  }
+
+  /**
+   * @param schemaIfAbsent schema the ORC reader reads the files with when the table has no schema yet, e.g. the files of
+   *                       the first commit of the table before it completes
+   */
+  public SparkReaderContextFactory(HoodieSparkEngineContext hoodieSparkEngineContext, HoodieTableMetaClient metaClient,
+                                   Option<HoodieSchema> schemaIfAbsent) {
+    this(hoodieSparkEngineContext, metaClient, new TableSchemaResolver(metaClient), SparkAdapterSupport$.MODULE$.sparkAdapter(), schemaIfAbsent);
   }
 
   public SparkReaderContextFactory(HoodieSparkEngineContext hoodieSparkEngineContext, HoodieTableMetaClient metaClient,
                             TableSchemaResolver resolver, SparkAdapter sparkAdapter) {
+    this(hoodieSparkEngineContext, metaClient, resolver, sparkAdapter, Option.empty());
+  }
+
+  private SparkReaderContextFactory(HoodieSparkEngineContext hoodieSparkEngineContext, HoodieTableMetaClient metaClient,
+                                    TableSchemaResolver resolver, SparkAdapter sparkAdapter, Option<HoodieSchema> schemaIfAbsent) {
     SQLConf sqlConf = hoodieSparkEngineContext.getSqlContext().sparkSession().sessionState().conf();
     JavaSparkContext jsc = hoodieSparkEngineContext.jsc();
 
@@ -100,12 +116,12 @@ public class SparkReaderContextFactory implements ReaderContextFactory<InternalR
     // Broadcast: BaseFilereader.
     if (metaClient.getTableConfig().isMultipleBaseFileFormatsEnabled()) {
       SparkColumnarFileReader parquetFileReader = sparkAdapter.createParquetFileReader(false, sqlConf, options, configs);
-      SparkColumnarFileReader orcFileReader = getOrcFileReader(resolver, sqlConf, options, configs, sparkAdapter);
+      SparkColumnarFileReader orcFileReader = getOrcFileReader(resolver, schemaIfAbsent, sqlConf, options, configs, sparkAdapter);
       SparkColumnarFileReader lanceFileReader = sparkAdapter.createLanceFileReader(false, sqlConf, options, configs).getOrElse(null);
       SparkColumnarFileReader vortexFileReader = sparkAdapter.createVortexFileReader(false, sqlConf, options, configs).getOrElse(null);
       baseFileReaderBroadcast = jsc.broadcast(new MultipleColumnarFileFormatReader(parquetFileReader, orcFileReader, lanceFileReader, vortexFileReader));
     } else if (metaClient.getTableConfig().getBaseFileFormat() == HoodieFileFormat.ORC) {
-      SparkColumnarFileReader orcFileReader = getOrcFileReader(resolver, sqlConf, options, configs, sparkAdapter);
+      SparkColumnarFileReader orcFileReader = getOrcFileReader(resolver, schemaIfAbsent, sqlConf, options, configs, sparkAdapter);
       baseFileReaderBroadcast = jsc.broadcast(orcFileReader);
     } else if (metaClient.getTableConfig().getBaseFileFormat() == HoodieFileFormat.LANCE) {
       baseFileReaderBroadcast = jsc.broadcast(
@@ -151,15 +167,27 @@ public class SparkReaderContextFactory implements ReaderContextFactory<InternalR
   }
 
   private static SparkColumnarFileReader getOrcFileReader(TableSchemaResolver resolver,
+                                                          Option<HoodieSchema> schemaIfAbsent,
                                                           SQLConf sqlConf,
                                                           scala.collection.immutable.Map<String, String> options,
                                                           Configuration configs,
                                                           SparkAdapter sparkAdapter) {
     try {
-      StructType dataSchema = HoodieSchemaConversionUtils.convertHoodieSchemaToStructType(resolver.getTableSchema());
+      StructType dataSchema = HoodieSchemaConversionUtils.convertHoodieSchemaToStructType(resolveTableSchema(resolver, schemaIfAbsent));
       return sparkAdapter.createOrcFileReader(false, sqlConf, options, configs, dataSchema);
     } catch (Exception e) {
       throw new HoodieException("Failed to broadcast ORC file reader", e);
+    }
+  }
+
+  private static HoodieSchema resolveTableSchema(TableSchemaResolver resolver, Option<HoodieSchema> schemaIfAbsent) throws Exception {
+    try {
+      return resolver.getTableSchema();
+    } catch (HoodieSchemaNotFoundException e) {
+      if (schemaIfAbsent.isPresent()) {
+        return schemaIfAbsent.get();
+      }
+      throw e;
     }
   }
 

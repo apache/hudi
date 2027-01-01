@@ -25,15 +25,18 @@ import org.apache.hudi.common.model.HoodieFileGroupId;
 import org.apache.hudi.common.model.HoodieLogFile;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.schema.HoodieSchemaCache;
-import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.read.HoodieRecordReader;
+import org.apache.hudi.common.table.read.TableState;
+import org.apache.hudi.common.util.HoodieStorageUtils;
 import org.apache.hudi.common.util.ValidationUtils;
 import org.apache.hudi.common.util.collection.ClosableIterator;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.configuration.FlinkOptions;
 import org.apache.hudi.configuration.HadoopConfigurations;
 import org.apache.hudi.configuration.OptionsResolver;
+import org.apache.hudi.hadoop.fs.HadoopFSUtils;
 import org.apache.hudi.source.ExpressionPredicates.Predicate;
+import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.table.format.FilePathUtils;
 import org.apache.hudi.table.format.FormatUtils;
 import org.apache.hudi.table.format.InternalSchemaManager;
@@ -51,6 +54,8 @@ import org.apache.flink.configuration.Configuration;
 import org.apache.flink.core.io.InputSplitAssigner;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.types.DataType;
+
+import javax.annotation.Nullable;
 
 import java.io.IOException;
 import java.util.Arrays;
@@ -71,6 +76,7 @@ public class MergeOnReadInputFormat
 
   private static final long serialVersionUID = 1L;
 
+  @Getter
   protected final Configuration conf;
 
   protected transient org.apache.hadoop.conf.Configuration hadoopConf;
@@ -127,18 +133,12 @@ public class MergeOnReadInputFormat
   @Getter
   private String tableName;
 
-  /**
-   * Flag saying whether the input format has been closed.
-   */
-  @Getter
-  private boolean closed = true;
-
   protected final InternalSchemaManager internalSchemaManager;
 
-  /**
-   * The table metadata client
-   */
-  protected transient HoodieTableMetaClient metaClient;
+  // Only the active split holds these references. The scan or batch owns its snapshot.
+  protected transient TableState readerTableState;
+  private transient InternalSchemaManager readerSchemaManager;
+  protected transient HoodieStorage storage;
 
   /**
    * The hoodie write configuration.
@@ -173,16 +173,39 @@ public class MergeOnReadInputFormat
     return new Builder();
   }
 
+  public boolean resolvesSchemaVersions() {
+    return !internalSchemaManager.getQuerySchema().isEmptySchema();
+  }
+
   @Override
   public void open(MergeOnReadInputSplit split) throws IOException {
-    this.currentReadCount = 0L;
-    this.closed = false;
-    this.hadoopConf = HadoopConfigurations.getHadoopConf(this.conf);
-    this.metaClient = StreamerUtil.metaClientForReader(this.conf, hadoopConf);
-    this.writeConfig = FlinkWriteClients.getHoodieClientConfig(this.conf);
-    this.iterator = initIterator(split);
-    this.tableName = metaClient.getTableConfig().getTableName();
+    open(split, tableState.getPlanningSnapshot());
+  }
+
+  /** Opens a split with the snapshot of its scan or streaming batch, if available. */
+  public void open(MergeOnReadInputSplit split, @Nullable TableState snapshot) throws IOException {
+    if (storage == null) {
+      hadoopConf = HadoopConfigurations.getHadoopConf(conf);
+      writeConfig = FlinkWriteClients.getHoodieClientConfig(conf);
+      storage = HoodieStorageUtils.getStorage(conf.get(FlinkOptions.PATH), HadoopFSUtils.getStorageConf(hadoopConf));
+    }
+
+    bindTableState(snapshot);
+    currentReadCount = 0L;
+    iterator = initIterator(split);
     mayShiftInputSplit(split);
+  }
+
+  private void bindTableState(@Nullable TableState snapshot) {
+    if (snapshot == null) {
+      // Lookup joins and standalone formats read the current metadata at split open.
+      readerTableState = TableState.fromMetaClient(StreamerUtil.metaClientForReader(conf, hadoopConf));
+      readerSchemaManager = internalSchemaManager;
+    } else {
+      readerTableState = snapshot;
+      readerSchemaManager = resolvesSchemaVersions() ? internalSchemaManager.copy(snapshot) : internalSchemaManager;
+    }
+    tableName = readerTableState.getTableConfig().getTableName();
   }
 
   protected ClosableIterator<RowData> initIterator(MergeOnReadInputSplit split) throws IOException {
@@ -248,13 +271,21 @@ public class MergeOnReadInputFormat
     return this.iterator.next();
   }
 
+  public boolean isClosed() {
+    return iterator == null;
+  }
+
   @Override
   public void close() throws IOException {
-    if (this.iterator != null) {
-      this.iterator.close();
+    try {
+      if (iterator != null) {
+        iterator.close();
+      }
+    } finally {
+      iterator = null;
+      readerTableState = null;
+      readerSchemaManager = null;
     }
-    this.iterator = null;
-    this.closed = true;
   }
 
   // -------------------------------------------------------------------------
@@ -362,7 +393,7 @@ public class MergeOnReadInputFormat
         "",
         split.getBasePath().map(HoodieBaseFile::new).orElse(null),
         split.getLogPaths().map(logFiles -> logFiles.stream().map(HoodieLogFile::new).collect(Collectors.toList())).orElse(Collections.emptyList()));
-    return FormatUtils.createRecordReader(metaClient, writeConfig, internalSchemaManager, fileSlice,
+    return FormatUtils.createRecordReader(readerTableState, storage, writeConfig, readerSchemaManager, fileSlice,
         tableSchema, requiredSchema, split.getLatestCommit(), mergeType, emitDelete, predicates, split.getInstantRange());
   }
 

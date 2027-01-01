@@ -23,6 +23,7 @@ import org.apache.hudi.aws.utils.DynamoTableUtils;
 import org.apache.hudi.common.config.LockConfiguration;
 import org.apache.hudi.common.lock.LockProvider;
 import org.apache.hudi.common.lock.LockState;
+import org.apache.hudi.common.util.CloseableUtils;
 import org.apache.hudi.common.util.StringUtils;
 import org.apache.hudi.config.DynamoDbBasedLockConfig;
 import org.apache.hudi.exception.HoodieLockException;
@@ -34,8 +35,7 @@ import com.amazonaws.services.dynamodbv2.AmazonDynamoDBLockClientOptions;
 import com.amazonaws.services.dynamodbv2.LockItem;
 import com.amazonaws.services.dynamodbv2.model.LockNotGrantedException;
 import lombok.Getter;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import lombok.extern.slf4j.Slf4j;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
 import software.amazon.awssdk.services.dynamodb.model.AttributeDefinition;
@@ -45,6 +45,7 @@ import software.amazon.awssdk.services.dynamodb.model.KeySchemaElement;
 import software.amazon.awssdk.services.dynamodb.model.KeyType;
 import software.amazon.awssdk.services.dynamodb.model.ProvisionedThroughput;
 import software.amazon.awssdk.services.dynamodb.model.ScalarAttributeType;
+import software.amazon.awssdk.utils.IoUtils;
 
 import javax.annotation.concurrent.NotThreadSafe;
 
@@ -65,10 +66,9 @@ import static org.apache.hudi.config.DynamoDbBasedLockConfig.DYNAMODB_LOCK_WRITE
  * A DynamoDB based lock. This {@link LockProvider} implementation allows to lock table operations
  * using DynamoDB. Users need to have access to AWS DynamoDB to be able to use this lock.
  */
+@Slf4j
 @NotThreadSafe
 public abstract class DynamoDBBasedLockProviderBase implements LockProvider<LockItem> {
-
-  protected static final Logger LOG = LoggerFactory.getLogger(DynamoDBBasedLockProviderBase.class);
 
   protected static final String DYNAMODB_ATTRIBUTE_NAME = "key";
 
@@ -78,6 +78,8 @@ public abstract class DynamoDBBasedLockProviderBase implements LockProvider<Lock
   protected final String dynamoDBPartitionKey;
   @Getter
   protected volatile LockItem lock;
+  // Only set when this provider built the client itself; an injected client is closed by its owner.
+  private final DynamoDbClient ownedDynamoDBClient;
 
   protected DynamoDBBasedLockProviderBase(final LockConfiguration lockConfiguration, final StorageConfiguration<?> conf, DynamoDbClient dynamoDB) {
     this.dynamoDbBasedLockConfig = DynamoDbBasedLockConfig.from(lockConfiguration.getConfig());
@@ -86,19 +88,31 @@ public abstract class DynamoDBBasedLockProviderBase implements LockProvider<Lock
     dynamoDBPartitionKey = getDynamoDBPartitionKey(lockConfiguration);
     if (dynamoDB == null) {
       dynamoDB = getDynamoDBClient(dynamoDbBasedLockConfig);
+      this.ownedDynamoDBClient = dynamoDB;
+    } else {
+      this.ownedDynamoDBClient = null;
     }
-    // build the dynamoDb lock client
-    this.client = new AmazonDynamoDBLockClient(
-        AmazonDynamoDBLockClientOptions.builder(dynamoDB, tableName)
-            .withTimeUnit(TimeUnit.MILLISECONDS)
-            .withLeaseDuration(leaseDuration)
-            .withHeartbeatPeriod(leaseDuration / 3)
-            .withCreateHeartbeatBackgroundThread(true)
-            .build());
+    AmazonDynamoDBLockClient lockClient = null;
+    try {
+      // build the dynamoDb lock client
+      lockClient = new AmazonDynamoDBLockClient(
+          AmazonDynamoDBLockClientOptions.builder(dynamoDB, tableName)
+              .withTimeUnit(TimeUnit.MILLISECONDS)
+              .withLeaseDuration(leaseDuration)
+              .withHeartbeatPeriod(leaseDuration / 3)
+              .withCreateHeartbeatBackgroundThread(true)
+              .build());
 
-    if (!this.client.lockTableExists()) {
-      createLockTableInDynamoDB(dynamoDB, tableName);
+      if (!lockClient.lockTableExists()) {
+        createLockTableInDynamoDB(dynamoDB, tableName);
+      }
+    } catch (Throwable e) {
+      // the lock client starts its heartbeat thread in its constructor
+      CloseableUtils.closeSuppressing(lockClient, e);
+      CloseableUtils.closeSuppressing(ownedDynamoDBClient, e);
+      throw e;
     }
+    this.client = lockClient;
   }
 
   public abstract String getDynamoDBPartitionKey(LockConfiguration lockConfiguration);
@@ -109,13 +123,13 @@ public abstract class DynamoDBBasedLockProviderBase implements LockProvider<Lock
 
   @Override
   public boolean tryLock(long time, TimeUnit unit) {
-    LOG.info(generateLogStatement(LockState.ACQUIRING, generateLogSuffixString()));
+    log.info(generateLogStatement(LockState.ACQUIRING, generateLogSuffixString()));
     try {
       lock = client.acquireLock(AcquireLockOptions.builder(dynamoDBPartitionKey)
           .withAdditionalTimeToWaitForLock(time)
           .withTimeUnit(TimeUnit.MILLISECONDS)
           .build());
-      LOG.info(generateLogStatement(LockState.ACQUIRED, generateLogSuffixString()));
+      log.info(generateLogStatement(LockState.ACQUIRED, generateLogSuffixString()));
     } catch (InterruptedException e) {
       throw new HoodieLockException(generateLogStatement(LockState.FAILED_TO_ACQUIRE, generateLogSuffixString()), e);
     } catch (LockNotGrantedException e) {
@@ -127,15 +141,15 @@ public abstract class DynamoDBBasedLockProviderBase implements LockProvider<Lock
   @Override
   public void unlock() {
     try {
-      LOG.info(generateLogStatement(LockState.RELEASING, generateLogSuffixString()));
+      log.info(generateLogStatement(LockState.RELEASING, generateLogSuffixString()));
       if (lock == null) {
         return;
       }
       if (!client.releaseLock(lock)) {
-        LOG.info("The lock has already been stolen");
+        log.info("The lock has already been stolen");
       }
       lock = null;
-      LOG.info(generateLogStatement(LockState.RELEASED, generateLogSuffixString()));
+      log.info(generateLogStatement(LockState.RELEASED, generateLogSuffixString()));
     } catch (Exception e) {
       throw new HoodieLockException(generateLogStatement(LockState.FAILED_TO_RELEASE, generateLogSuffixString()), e);
     }
@@ -146,17 +160,21 @@ public abstract class DynamoDBBasedLockProviderBase implements LockProvider<Lock
     try {
       if (lock != null) {
         if (!client.releaseLock(lock)) {
-          LOG.info("The lock has already been stolen");
+          log.info("The lock has already been stolen");
         }
         lock = null;
       }
     } catch (Exception e) {
-      LOG.error(generateLogStatement(LockState.FAILED_TO_RELEASE, generateLogSuffixString()));
+      log.error(generateLogStatement(LockState.FAILED_TO_RELEASE, generateLogSuffixString()));
     } finally {
       try {
         this.client.close();
       } catch (Exception ex) {
-        LOG.warn("Failed to close AmazonDynamoDBLockClient after failed lock release", ex);
+        log.warn("Failed to close AmazonDynamoDBLockClient after failed lock release", ex);
+      }
+      if (ownedDynamoDBClient != null) {
+        // AmazonDynamoDBLockClient.close() does not close the DynamoDbClient it was built with.
+        IoUtils.closeQuietly(ownedDynamoDBClient, log);
       }
     }
   }
@@ -203,7 +221,7 @@ public abstract class DynamoDBBasedLockProviderBase implements LockProvider<Lock
         .billingMode(billingMode);
     dynamoDB.createTable(createTableRequestBuilder.build());
 
-    LOG.info("Creating dynamoDB table {}, waiting for table to be active", tableName);
+    log.info("Creating dynamoDB table {}, waiting for table to be active", tableName);
     try {
 
       DynamoTableUtils.waitUntilActive(dynamoDB, tableName, dynamoDbBasedLockConfig.getInt(DYNAMODB_LOCK_TABLE_CREATION_TIMEOUT), 20 * 1000);
@@ -212,7 +230,7 @@ public abstract class DynamoDBBasedLockProviderBase implements LockProvider<Lock
     } catch (InterruptedException e) {
       throw new HoodieLockException("Thread interrupted while waiting for dynamoDB table to turn active", e);
     }
-    LOG.info("Created dynamoDB table {}", tableName);
+    log.info("Created dynamoDB table {}", tableName);
   }
 
   protected String generateLogSuffixString() {

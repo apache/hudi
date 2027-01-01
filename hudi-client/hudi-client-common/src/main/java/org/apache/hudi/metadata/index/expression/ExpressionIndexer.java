@@ -107,9 +107,9 @@ public class ExpressionIndexer extends BaseIndexer {
     List<FileSliceAndPartition> fileSlices = context.latestFileSlices().get();
     List<FileInfoAndPartition> filesToIndex = new ArrayList<>();
     fileSlices.forEach(fsp -> {
-      if (fsp.getFileSlice().getBaseFile().isPresent()) {
-        filesToIndex.add(FileInfoAndPartition.of(fsp.getPartitionPath(), fsp.getFileSlice().getBaseFile().get().getPath(), fsp.getFileSlice().getBaseFile().get().getFileSize()));
-      }
+      // Keep the bootstrap source file of a METADATA_ONLY bootstrap skeleton base file, which holds the data columns
+      fsp.getFileSlice().getBaseFile().ifPresent(baseFile -> filesToIndex.add(FileInfoAndPartition.of(
+          fsp.getPartitionPath(), baseFile.getPath(), baseFile.getFileSize(), baseFile.getBootstrapBaseFile())));
       fsp.getFileSlice().getLogFiles()
           .forEach(hoodieLogFile
               -> filesToIndex.add(FileInfoAndPartition.of(fsp.getPartitionPath(), hoodieLogFile.getPath().toString(), hoodieLogFile.getFileSize())));
@@ -136,13 +136,25 @@ public class ExpressionIndexer extends BaseIndexer {
 
   @Override
   public List<IndexPartitionAndRecords> buildUpdate(IndexUpdateContext context) {
+    Set<String> indexPartitions = dataTableMetaClient.getTableConfig().getMetadataPartitions()
+        .stream()
+        .filter(partition -> partition.startsWith(HoodieTableMetadataUtil.PARTITION_NAME_EXPRESSION_INDEX_PREFIX))
+        .collect(Collectors.toSet());
+    return buildUpdate(context, indexPartitions);
+  }
+
+  /**
+   * Builds the updates of the given expression index partitions from the commit metadata.
+   *
+   * @param context         shared metadata index update context
+   * @param indexPartitions expression index partitions to update
+   */
+  public List<IndexPartitionAndRecords> buildUpdate(IndexUpdateContext context, Set<String> indexPartitions) {
     if (!MetadataPartitionType.EXPRESSION_INDEX.isMetadataPartitionAvailable(dataTableMetaClient)) {
       log.info("Don't need to update expression index, since no expression index is available");
       return Collections.emptyList();
     }
-    return dataTableMetaClient.getTableConfig().getMetadataPartitions()
-        .stream()
-        .filter(partition -> partition.startsWith(HoodieTableMetadataUtil.PARTITION_NAME_EXPRESSION_INDEX_PREFIX))
+    return indexPartitions.stream()
         .map(partition -> {
           HoodieData<HoodieRecord> expressionIndexRecords;
           try {

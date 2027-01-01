@@ -18,6 +18,7 @@
 
 package org.apache.hudi.io.cdc;
 
+import org.apache.hudi.common.config.HoodieConfig;
 import org.apache.hudi.common.engine.TaskContextSupplier;
 import org.apache.hudi.common.fs.FSUtils;
 import org.apache.hudi.common.model.HoodieFileFormat;
@@ -29,7 +30,6 @@ import org.apache.hudi.common.table.log.LogFileCreationCallback;
 import org.apache.hudi.common.table.log.NativeLogFooterMetadata;
 import org.apache.hudi.common.table.log.block.HoodieLogBlock.HeaderMetadataType;
 import org.apache.hudi.common.util.StringUtils;
-import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.core.io.storage.HoodieFileWriter;
 import org.apache.hudi.core.io.storage.HoodieFileWriterFactory;
 import org.apache.hudi.exception.HoodieUpsertException;
@@ -52,7 +52,7 @@ class HoodieNativeCDCFileWriter<T> {
   private final String commitTime;
   private final String partitionPath;
   private final HoodieStorage storage;
-  private final HoodieWriteConfig config;
+  private final HoodieConfig config;
   private final HoodieSchema cdcSchema;
   private final HoodieFileFormat nativeFileFormat;
   private final StoragePath parentPath;
@@ -70,7 +70,7 @@ class HoodieNativeCDCFileWriter<T> {
       String commitTime,
       String partitionPath,
       HoodieStorage storage,
-      HoodieWriteConfig config,
+      HoodieConfig config,
       HoodieSchema cdcSchema,
       HoodieFileFormat nativeFileFormat,
       StoragePath parentPath,

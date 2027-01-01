@@ -103,6 +103,7 @@ import static org.apache.hudi.io.hfile.TestHFileReader.SIMPLE_SCHEMA_HFILE_SUFFI
 import static org.apache.hudi.io.hfile.TestHFileReader.readHFileFromResources;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -336,9 +337,11 @@ public class TestHoodieHFileReaderWriter extends TestHoodieReaderWriterBase {
       record.put("number", i);
       writer.writeAvro(key, record);
     }
+    assertFalse(writer.getWrittenFileSize().isPresent());
     writer.close();
 
     HoodieStorage storage = HoodieTestUtils.getStorage(getFilePath());
+    assertEquals(storage.getPathInfo(getFilePath()).getLength(), writer.getWrittenFileSize().get());
     try (HFileReader hfileReader = HFileReaderFactory.builder()
         .withStorage(storage)
         .withProps(DEFAULT_PROPS)

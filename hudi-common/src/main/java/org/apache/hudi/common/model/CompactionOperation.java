@@ -35,6 +35,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
 /**
  * Encapsulates all the needed information about a compaction and make a decision whether this compaction is effective
@@ -49,6 +51,8 @@ public class CompactionOperation implements Serializable {
   private String baseInstantTime;
   private Option<String> dataFileCommitTime;
   private List<String> deltaFileNames;
+  @EqualsAndHashCode.Exclude
+  private List<Long> deltaFileSizes;
   private Option<String> dataFileName;
   private HoodieFileGroupId fileGroupId;
   private Map<String, Double> metrics;
@@ -83,6 +87,7 @@ public class CompactionOperation implements Serializable {
       this.bootstrapFilePath = Option.empty();
     }
     this.deltaFileNames = logFiles.stream().map(s -> s.getPath().getName()).collect(Collectors.toList());
+    this.deltaFileSizes = logFiles.stream().map(HoodieLogFile::getFileSize).collect(Collectors.toList());
     this.metrics = metrics;
   }
 
@@ -104,6 +109,20 @@ public class CompactionOperation implements Serializable {
   }
 
   /**
+   * Returns the log files of this operation. A native log file carries the size recorded when the operation was
+   * planned, since native log files are never appended to; the size of any other log file is left unknown.
+   */
+  public Stream<HoodieLogFile> getLogFiles(String basePath) {
+    StoragePath partitionDir = FSUtils.constructAbsolutePath(basePath, getPartitionPath());
+    boolean hasFileSizes = deltaFileSizes != null && deltaFileSizes.size() == deltaFileNames.size();
+    return IntStream.range(0, deltaFileNames.size()).mapToObj(i -> {
+      String fileName = deltaFileNames.get(i);
+      long fileSize = hasFileSizes && FSUtils.isNativeLogFile(fileName) ? deltaFileSizes.get(i) : -1L;
+      return new HoodieLogFile(new StoragePath(partitionDir, fileName), fileSize);
+    });
+  }
+
+  /**
    * Convert Avro generated Compaction operation to POJO for Spark RDD operation.
    * 
    * @param operation Hoodie Compaction Operation
@@ -115,6 +134,7 @@ public class CompactionOperation implements Serializable {
     op.dataFileName = Option.ofNullable(operation.getDataFilePath());
     op.dataFileCommitTime = op.dataFileName.map(p -> FSUtils.getCommitTime(new StoragePath(p).getName()));
     op.deltaFileNames = new ArrayList<>(operation.getDeltaFilePaths());
+    op.deltaFileSizes = operation.getDeltaFileSizes() == null ? null : new ArrayList<>(operation.getDeltaFileSizes());
     op.fileGroupId = new HoodieFileGroupId(operation.getPartitionPath(), operation.getFileId());
     op.metrics = operation.getMetrics() == null ? new HashMap<>() : new HashMap<>(operation.getMetrics());
     op.bootstrapFilePath = Option.ofNullable(operation.getBootstrapFilePath());

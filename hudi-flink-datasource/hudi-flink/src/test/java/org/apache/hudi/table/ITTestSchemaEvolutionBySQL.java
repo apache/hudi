@@ -18,6 +18,9 @@
 
 package org.apache.hudi.table;
 
+import org.apache.hudi.common.table.HoodieTableMetaClient;
+import org.apache.hudi.common.testutils.HoodieTestUtils;
+import org.apache.hudi.configuration.FlinkOptions;
 import org.apache.hudi.exception.HoodieCatalogException;
 import org.apache.hudi.exception.HoodieNotSupportedException;
 import org.apache.hudi.exception.SchemaCompatibilityException;
@@ -38,6 +41,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.ExecutionException;
 
@@ -126,14 +130,14 @@ public abstract class ITTestSchemaEvolutionBySQL {
   void testDropColumns() {
     execInsertSql(tableEnv, INITIALIZE_INSERT_SQL);
 
-    String alterSql = "alter table t1 drop f_date";
+    String alterSql = "alter table t1 drop f_str";
     tableEnv.executeSql(alterSql);
 
     List<Row> result = CollectionUtil.iterableToList(
         () -> tableEnv.sqlQuery("select * from t1").execute().collect());
     String expected = "["
-        + "+I[1, first, 1], "
-        + "+I[2, second, 2]]";
+        + "+I[1, 2022-02-02, 1], "
+        + "+I[2, 2022-02-02, 2]]";
     assertRowsEquals(result, expected);
   }
 
@@ -192,6 +196,37 @@ public abstract class ITTestSchemaEvolutionBySQL {
     assertTrue(e.getCause() instanceof SchemaCompatibilityException);
     assertTrue(e.getCause().getMessage().contains("Cannot update column 'f_str' from type 'string' to incompatible type 'int'."),
         e.getCause().getMessage());
+  }
+
+  @Test
+  void testModifyOrderingFieldType() throws Exception {
+    execInsertSql(tableEnv, INITIALIZE_INSERT_SQL);
+    HoodieTableMetaClient metaClient = HoodieTestUtils.createMetaClient(
+        catalog.getTable(new ObjectPath(DB_NAME, "t1")).getOptions().get(FlinkOptions.PATH.key()));
+    int instantCount = metaClient.getActiveTimeline().countInstants();
+    int completedInstantCount = metaClient.getActiveTimeline().filterCompletedInstants().countInstants();
+
+    Exception e = assertThrows(
+        TableException.class,
+        () -> tableEnv.executeSql("alter table t1 modify f_date string"),
+        "Should throw exception when the type of the ordering field changes");
+    assertTrue(e.getCause() instanceof SchemaCompatibilityException);
+    assertEquals("Ordering field 'f_date' cannot change type from 'date' to 'string'. "
+        + "The type of an ordering field cannot be changed after the table is created.", e.getCause().getMessage());
+    // The rejected change leaves no instant on the timeline
+    assertEquals(instantCount, metaClient.reloadActiveTimeline().countInstants());
+
+    // Dropping or renaming the ordering field would let a later change add it back with another type
+    for (String alterSql : Arrays.asList("alter table t1 drop f_date", "alter table t1 rename f_date to f_day")) {
+      e = assertThrows(TableException.class, () -> tableEnv.executeSql(alterSql), alterSql);
+      assertTrue(e.getCause() instanceof SchemaCompatibilityException);
+      assertEquals("Ordering field 'f_date' cannot be renamed or dropped.", e.getCause().getMessage());
+      assertEquals(instantCount, metaClient.reloadActiveTimeline().countInstants());
+    }
+
+    // Other columns can still change type
+    tableEnv.executeSql("alter table t1 modify f_int bigint");
+    assertEquals(completedInstantCount + 1, metaClient.reloadActiveTimeline().filterCompletedInstants().countInstants());
   }
 
   @Test

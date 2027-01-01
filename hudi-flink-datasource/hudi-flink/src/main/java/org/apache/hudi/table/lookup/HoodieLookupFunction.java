@@ -18,9 +18,9 @@
 
 package org.apache.hudi.table.lookup;
 
+import org.apache.hudi.common.function.SerializableSupplier;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
-import org.apache.hudi.common.table.timeline.HoodieActiveTimeline;
-import org.apache.hudi.common.table.timeline.HoodieInstant;
+import org.apache.hudi.common.table.timeline.HoodieTimeline;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.configuration.FlinkOptions;
 import org.apache.hudi.configuration.HadoopConfigurations;
@@ -67,6 +67,7 @@ public class HoodieLookupFunction extends LookupFunction implements Serializable
   // interval between retries
   private static final Duration RETRY_INTERVAL = Duration.ofSeconds(10);
 
+  private final SerializableSupplier<HoodieTableMetaClient> metaClientSupplier;
   private final HoodieLookupTableReader partitionReader;
   private final RowData.FieldGetter[] lookupFieldGetters;
   private final Duration reloadInterval;
@@ -80,7 +81,7 @@ public class HoodieLookupFunction extends LookupFunction implements Serializable
   private transient long nextLoadTime;
 
   private transient HoodieTableMetaClient metaClient;
-  private transient HoodieInstant currentCommit;
+  private transient String currentTimelineHash;
   private final Configuration conf;
   protected FunctionContext functionContext;
 
@@ -90,6 +91,18 @@ public class HoodieLookupFunction extends LookupFunction implements Serializable
       int[] lookupKeys,
       Duration reloadInterval,
       Configuration conf) {
+    this(() -> StreamerUtil.metaClientForReader(conf, HadoopConfigurations.getHadoopConf(conf)),
+        partitionReader, rowType, lookupKeys, reloadInterval, conf);
+  }
+
+  public HoodieLookupFunction(
+      SerializableSupplier<HoodieTableMetaClient> metaClientSupplier,
+      HoodieLookupTableReader partitionReader,
+      RowType rowType,
+      int[] lookupKeys,
+      Duration reloadInterval,
+      Configuration conf) {
+    this.metaClientSupplier = metaClientSupplier;
     this.partitionReader = partitionReader;
     this.rowType = rowType;
     this.lookupKeys = lookupKeys;
@@ -108,8 +121,7 @@ public class HoodieLookupFunction extends LookupFunction implements Serializable
     functionContext = context;
     cache = createCache();
     nextLoadTime = -1L;
-    org.apache.hadoop.conf.Configuration hadoopConf = HadoopConfigurations.getHadoopConf(conf);
-    metaClient = StreamerUtil.metaClientForReader(conf, hadoopConf);
+    currentTimelineHash = null;
   }
 
   @Override
@@ -134,18 +146,32 @@ public class HoodieLookupFunction extends LookupFunction implements Serializable
       log.info("Populating lookup join cache");
     }
 
-    HoodieActiveTimeline latestCommit = metaClient.reloadActiveTimeline();
-    Option<HoodieInstant> latestCommitInstant =
-        latestCommit.getCommitsTimeline().filterCompletedInstants().lastInstant();
-    if (!latestCommitInstant.isPresent()) {
+    metaClient = Option.ofNullable(metaClient).orElseGet(metaClientSupplier::get);
+    if (metaClient == null) {
+      // A streaming table may not exist yet. Retry after the cache TTL.
       scheduleNextLoad();
-      log.info("No commit instant found currently.");
       return;
     }
-    // Determine whether to reload data by comparing instant
-    if (latestCommitInstant.get().equals(currentCommit)) {
+
+    // A table upgrade can change the timeline layout after planning or between cache reloads.
+    metaClient.reloadTableConfig();
+    HoodieTimeline completedCommits = metaClient.reloadActiveTimeline()
+        .getCommitsTimeline().filterCompletedInstants();
+    if (completedCommits.empty()) {
+      // The last remaining commit may have been rolled back.
+      if (currentTimelineHash != null) {
+        cache.clear();
+        currentTimelineHash = null;
+      }
       scheduleNextLoad();
-      log.info("Ignore loading data because the commit instant {} has not changed.", currentCommit);
+      log.info("No completed commits found.");
+      return;
+    }
+    // An out-of-order commit can leave both the last requested instant and the latest completion time unchanged.
+    String timelineHash = completedCommits.getTimelineHash();
+    if (timelineHash.equals(currentTimelineHash)) {
+      scheduleNextLoad();
+      log.info("Skipping cache reload because the completed commits have not changed.");
       return;
     }
 
@@ -154,19 +180,24 @@ public class HoodieLookupFunction extends LookupFunction implements Serializable
       cache.clear();
       try {
         long count = 0;
+        boolean reuseRows = cache.supportsRowReuse();
         GenericRowData reuse = new GenericRowData(rowType.getFieldCount());
+        GenericRowData reusableKey = reuseRows ? new GenericRowData(lookupFieldGetters.length) : null;
         try (HoodieLookupTableReader reader = partitionReader) {
           reader.open();
           RowData row;
           while ((row = reader.read(reuse)) != null) {
             count++;
-            RowData rowData = serializer.copy(row);
-            RowData key = extractLookupKey(rowData);
-            cache.addRow(key, rowData);
+            if (reuseRows) {
+              cache.addRow(extractLookupKey(row, reusableKey), row);
+            } else {
+              RowData rowData = serializer.copy(row);
+              cache.addRow(extractLookupKey(rowData), rowData);
+            }
           }
         }
         cache.flush();
-        currentCommit = latestCommitInstant.get();
+        currentTimelineHash = timelineHash;
         scheduleNextLoad();
         log.info("Loaded {} row(s) into lookup join cache", count);
         return;
@@ -195,15 +226,19 @@ public class HoodieLookupFunction extends LookupFunction implements Serializable
   }
 
   private RowData extractLookupKey(RowData row) {
-    GenericRowData key = new GenericRowData(lookupFieldGetters.length);
+    return extractLookupKey(row, new GenericRowData(lookupFieldGetters.length));
+  }
+
+  private RowData extractLookupKey(RowData row, GenericRowData reuse) {
     for (int i = 0; i < lookupFieldGetters.length; i++) {
-      key.setField(i, lookupFieldGetters[i].getFieldOrNull(row));
+      reuse.setField(i, lookupFieldGetters[i].getFieldOrNull(row));
     }
-    return key;
+    return reuse;
   }
 
   @Override
   public void close() {
+    metaClient = null;
     if (cache != null) {
       try {
         cache.close();

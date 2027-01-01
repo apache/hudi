@@ -21,14 +21,18 @@ package org.apache.hudi.common.util;
 import org.apache.hudi.avro.model.HoodieCompactionOperation;
 import org.apache.hudi.avro.model.HoodieCompactionPlan;
 import org.apache.hudi.common.fs.FSUtils;
+import org.apache.hudi.common.model.CompactionOperation;
 import org.apache.hudi.common.model.FileSlice;
 import org.apache.hudi.common.model.HoodieBaseFile;
+import org.apache.hudi.common.model.HoodieFileFormat;
 import org.apache.hudi.common.model.HoodieFileGroupId;
 import org.apache.hudi.common.model.HoodieLogFile;
 import org.apache.hudi.common.model.HoodieTableType;
+import org.apache.hudi.common.model.LogExtensions;
 import org.apache.hudi.common.table.timeline.HoodieActiveTimeline;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
+import org.apache.hudi.common.table.timeline.TimelineMetadataUtils;
 import org.apache.hudi.common.table.timeline.versioning.compaction.CompactionPlanMigrator;
 import org.apache.hudi.common.table.timeline.versioning.v2.ActiveTimelineV2;
 import org.apache.hudi.common.testutils.CompactionTestUtils.DummyHoodieBaseFile;
@@ -42,9 +46,11 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -189,6 +195,48 @@ public class TestCompactionUtils extends HoodieCommonTestHarness {
   public void testBuildFromFileSlices() {
     Pair<List<Pair<String, FileSlice>>, HoodieCompactionPlan> inputAndPlan = buildCompactionPlan();
     testFileSlicesCompactionPlanEquality(inputAndPlan.getKey(), inputAndPlan.getValue());
+  }
+
+  /**
+   * Native log file sizes survive plan serialization and are attached to the log files to compact; inline log files
+   * and plans without sizes leave the size unknown.
+   */
+  @Test
+  void testLogFileSizesFromCompactionPlan() throws IOException {
+    StoragePath partitionDir = new StoragePath(metaClient.getBasePath(), DEFAULT_PARTITION_PATHS[0]);
+    HoodieLogFile nativeDataLog = new HoodieLogFile(new StoragePath(partitionDir, FSUtils.makeNativeLogFileName(
+        "fg1", TEST_WRITE_TOKEN, "001", 1, LogExtensions.DATA_LOG_EXTENSION, HoodieFileFormat.PARQUET)), 1234L);
+    HoodieLogFile nativeDeleteLog = new HoodieLogFile(new StoragePath(partitionDir, FSUtils.makeNativeLogFileName(
+        "fg1", TEST_WRITE_TOKEN, "002", 1, LogExtensions.DELETE_LOG_EXTENSION, HoodieFileFormat.PARQUET)), 56L);
+    HoodieLogFile inlineLog = new HoodieLogFile(new StoragePath(partitionDir,
+        FSUtils.makeInlineLogFileName("fg1", ".log", "000", 1, TEST_WRITE_TOKEN)), 789L);
+    List<HoodieLogFile> logFiles = Arrays.asList(nativeDataLog, nativeDeleteLog, inlineLog);
+    CompactionOperation operation = new CompactionOperation(Option.empty(), DEFAULT_PARTITION_PATHS[0], logFiles, METRICS);
+    HoodieCompactionPlan plan = HoodieCompactionPlan.newBuilder()
+        .setOperations(Collections.singletonList(CompactionUtils.buildHoodieCompactionOperation(operation)))
+        .setVersion(LATEST_COMPACTION_METADATA_VERSION).build();
+    HoodieCompactionPlan deserializedPlan = TimelineMetadataUtils.deserializeAvroMetadata(
+        new ByteArrayInputStream(TimelineMetadataUtils.serializeAvroMetadata(plan, HoodieCompactionPlan.class).get()),
+        HoodieCompactionPlan.class);
+    HoodieCompactionOperation deserializedOp = deserializedPlan.getOperations().get(0);
+    assertEquals(Arrays.asList(1234L, 56L, 789L), deserializedOp.getDeltaFileSizes());
+
+    String basePath = metaClient.getBasePath().toString();
+    assertLogFiles(logFiles, Arrays.asList(1234L, 56L, -1L),
+        CompactionUtils.buildCompactionOperation(deserializedOp).getLogFiles(basePath));
+    deserializedOp.setDeltaFileSizes(null);
+    assertLogFiles(logFiles, Arrays.asList(-1L, -1L, -1L),
+        CompactionUtils.buildCompactionOperation(deserializedOp).getLogFiles(basePath));
+    deserializedOp.setDeltaFileSizes(Arrays.asList(1234L, 56L));
+    assertLogFiles(logFiles, Arrays.asList(-1L, -1L, -1L),
+        CompactionUtils.buildCompactionOperation(deserializedOp).getLogFiles(basePath));
+  }
+
+  private static void assertLogFiles(List<HoodieLogFile> expectedFiles, List<Long> expectedSizes, Stream<HoodieLogFile> actual) {
+    List<HoodieLogFile> actualFiles = actual.collect(Collectors.toList());
+    assertEquals(expectedFiles.stream().map(HoodieLogFile::getPath).collect(Collectors.toList()),
+        actualFiles.stream().map(HoodieLogFile::getPath).collect(Collectors.toList()));
+    assertEquals(expectedSizes, actualFiles.stream().map(HoodieLogFile::getFileSize).collect(Collectors.toList()));
   }
 
   @Test

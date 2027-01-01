@@ -19,13 +19,13 @@ package org.apache.hudi
 
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
-import org.apache.spark.sql.catalyst.expressions.{Abs, Add, And, AttributeReference, Cast, Coalesce, DateFormatClass, EqualNullSafe, EqualTo, Expression, FromUnixTime, GreaterThan, GreaterThanOrEqual, Hour, If, In, InSet, IsNull, LeafExpression, Length, LessThan, LessThanOrEqual, Literal, Log, Minute, Not, Or, StartsWith, TryEval, UnaryMinus, UnixTimestamp, Upper}
+import org.apache.spark.sql.catalyst.expressions.{Abs, Add, And, AttributeReference, Cast, Coalesce, DateFormatClass, EqualNullSafe, EqualTo, Expression, FromUnixTime, GreaterThan, GreaterThanOrEqual, Hour, If, In, InSet, IsNotNull, IsNull, LeafExpression, Length, LessThan, LessThanOrEqual, Literal, Log, Minute, Not, Or, StartsWith, TryEval, UnaryMinus, UnixTimestamp, Upper}
 import org.apache.spark.sql.catalyst.expressions.Literal.TrueLiteral
 import org.apache.spark.sql.hudi.dataskipping.{ColumnStatsSource, Decreasing, ExpressionIndexSource, Increasing, IndexedExpression, Leaf, Op, RangeRule, StatsFilterCompiler, Step, TermRange, TimeZones, Verdict}
 import org.apache.spark.sql.hudi.dataskipping.rules.DateTimeOrdering
 import org.apache.spark.sql.hudi.dataskipping.rules.DateTimeOrdering.Pattern
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{BinaryType, DataType, DateType, DoubleType, IntegerType, LongType, StringType, StructField, StructType, TimestampType}
+import org.apache.spark.sql.types.{BinaryType, DataType, DateType, Decimal, DecimalType, DoubleType, IntegerType, LongType, StringType, StructField, StructType, TimestampType}
 import org.apache.spark.unsafe.types.UTF8String
 import org.junit.jupiter.api.Assertions.{assertEquals, assertFalse, assertTrue}
 import org.junit.jupiter.api.Test
@@ -125,22 +125,31 @@ class TestDataSkippingStages {
       verdict(Op.In, ten, one))
     assertEquals(Not(Or(And(EqualTo(lo, ten), EqualTo(hi, ten)), And(EqualTo(lo, one), EqualTo(hi, one)))),
       verdict(Op.NotIn, ten, one))
-    // Bug #20430, pinned as is: STARTS WITH checks lo <= p <= hi
-    assertEquals(And(LessThanOrEqual(lo, prefix), GreaterThanOrEqual(hi, prefix)), verdict(Op.StartsWith, prefix))
+    assertEquals(And(GreaterThanOrEqual(hi, prefix), Or(LessThan(lo, prefix), StartsWith(lo, prefix))),
+      verdict(Op.StartsWith, prefix))
     assertEquals(Not(And(StartsWith(lo, prefix), StartsWith(hi, prefix))), verdict(Op.NotStartsWith, prefix))
     assertEquals(Or(IsNull(nulls), GreaterThan(nulls, Literal(0))), verdict(Op.IsNull))
     assertEquals(Or(Or(IsNull(nulls), IsNull(rows)), LessThan(nulls, rows)), verdict(Op.IsNotNull))
   }
 
   @Test
-  def testInSetVerdictBuildsLiterals(): Unit = {
+  def testInSetVerdictBuildsLiteralsOfTheTermType(): Unit = {
     val (lo, hi) = (markers.lo, markers.hi)
-    assertEquals(And(LessThanOrEqual(lo, ten), GreaterThanOrEqual(hi, ten)),
-      Verdict(Leaf(x, Op.InSet(Set(10.0d)), Nil), markers))
-    // Strings are held as UTF8String, which Literal.apply does not accept
-    val prefix = Literal("ab")
-    assertEquals(And(LessThanOrEqual(lo, prefix), GreaterThanOrEqual(hi, prefix)),
-      Verdict(Leaf(x, Op.InSet(Set(UTF8String.fromString("ab"))), Nil), markers))
+    def inSet(term: Expression, value: Any): Expression = Verdict(Leaf(term, Op.InSet(Set(value)), Nil), markers)
+    def mayContain(v: Literal): Expression = And(LessThanOrEqual(lo, v), GreaterThanOrEqual(hi, v))
+
+    assertEquals(mayContain(ten), inSet(x, 10.0d))
+    // Strings are held as UTF8String
+    val s = AttributeReference("s", StringType)()
+    assertEquals(mayContain(Literal("ab")), inSet(s, UTF8String.fromString("ab")))
+    // A DATE is held as an INT of days and a TIMESTAMP as a LONG of micros: typed by the term, not as INT / BIGINT
+    val d = AttributeReference("d", DateType)()
+    assertEquals(mayContain(Literal(19619, DateType)), inSet(d, 19619))
+    val ts = AttributeReference("ts", TimestampType)()
+    assertEquals(mayContain(Literal(1695166849000000L, TimestampType)), inSet(ts, 1695166849000000L))
+    val dec = AttributeReference("dec", DecimalType(10, 2))()
+    assertEquals(mayContain(Literal(Decimal(BigDecimal("1.50"), 10, 2), DecimalType(10, 2))),
+      inSet(dec, Decimal(BigDecimal("1.50"), 3, 2)))
   }
 
   @Test
@@ -291,8 +300,10 @@ class TestDataSkippingStages {
 
   @Test
   def testExpressionIndexHoldsOnlyItsOwnExpression(): Unit = {
-    // The stats sit under the source column's name, like a column stats index on ts
-    assertEquals(ColumnStatsSource(Seq("ts")).rangeOf(ts), hourIndex.rangeOf(hourOfTs))
+    // The stats sit under the source column's name, like a column stats index on ts, but for the row count: the
+    // value count of an expression index leaves the NULLs out, so the null count is added to it
+    assertEquals(ColumnStatsSource(Seq("ts")).rangeOf(ts).map(r => r.copy(rows = Some(Add(r.nulls.get, r.rows.get)))),
+      hourIndex.rangeOf(hourOfTs))
     // The bare column, another function of it, or the function over another column
     assertEquals(None, hourIndex.rangeOf(ts))
     assertEquals(None, hourIndex.rangeOf(Minute(Cast(ts, TimestampType, Some("UTC")), Some("UTC"))))
@@ -366,6 +377,29 @@ class TestDataSkippingStages {
     // Another function of the column, or the bare column: every file is kept
     assertEquals(TrueLiteral, compile(EqualTo(Minute(Cast(ts, TimestampType, Some("UTC")), Some("UTC")), sixteen)))
     assertEquals(TrueLiteral, compile(EqualTo(ts, Literal("2023-09-21 16:34:26"))))
+  }
+
+  @Test
+  def testExpressionIndexIsNotNullComparesTheNullCountWithTheRowCount(): Unit = {
+    val identityIndex = ExpressionIndexSource(IndexedExpression("identity", "ts", Map.empty))
+    val nullCountColumn = ColumnStatsSource(Seq("ts")).rangeOf(ts).get.nulls.get
+    // Spark adds `ts IS NOT NULL` to a comparison on ts
+    val isNotNull = StatsFilterCompiler.compile(IsNotNull(ts), identityIndex)
+    def keeps(nullCount: Any, valueCount: Any): Boolean = isNotNull.transform {
+      case column: UnresolvedAttribute =>
+        Literal.create(if (column == nullCountColumn) nullCount else valueCount, LongType)
+    }.eval().asInstanceOf[Boolean]
+
+    // The index's value count leaves the NULLs out: compared with it alone, the null count would drop a file holding
+    // at least as many NULLs as values
+    assertTrue(keeps(nullCount = 3L, valueCount = 1L))
+    assertTrue(keeps(nullCount = 1L, valueCount = 1L))
+    assertTrue(keeps(nullCount = 0L, valueCount = 4L))
+    // Only a file holding nothing but NULLs is dropped
+    assertFalse(keeps(nullCount = 3L, valueCount = 0L))
+    // No stats for the file: kept
+    assertTrue(keeps(nullCount = null, valueCount = null))
+    assertFalse(StatsFilterCompiler.compile(IsNull(ts), identityIndex).equals(TrueLiteral))
   }
 
   @Test

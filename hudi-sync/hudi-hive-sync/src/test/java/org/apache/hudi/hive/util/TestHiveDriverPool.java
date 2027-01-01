@@ -394,9 +394,9 @@ class TestHiveDriverPool {
       return d;
     };
     try (HiveDriverPool pool = new HiveDriverPool(config, 2, factory)) {
-      // Round-robin over 2 workers: index 0 -> worker 0, indices 1 and 2 -> worker 1.
+      // Round-robin over 2 workers: indices 0 and 2 -> worker 0, indices 1 and 3 -> worker 1.
       ParallelDispatch dispatch =
-          pool.dispatchAll(Arrays.asList("SLOW", "FAIL", "AFTER_FAIL"));
+          pool.dispatchAll(Arrays.asList("SLOW", "FAIL", "OTHER", "AFTER_FAIL"));
       assertTrue(failed.await(5, TimeUnit.SECONDS), "FAIL must have run");
       releaseSlow.countDown();
 
