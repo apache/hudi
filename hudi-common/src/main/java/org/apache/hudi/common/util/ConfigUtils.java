@@ -30,6 +30,7 @@ import org.apache.hudi.common.model.HoodieRecordPayload;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.exception.HoodieIOException;
 import org.apache.hudi.exception.HoodieNotSupportedException;
+import org.apache.hudi.exception.HoodiePropertiesNotFoundException;
 import org.apache.hudi.exception.TableNotFoundException;
 import org.apache.hudi.io.util.FileIOUtils;
 import org.apache.hudi.storage.HoodieStorage;
@@ -700,6 +701,7 @@ public class ConfigUtils {
     StoragePath backupCfgPath = new StoragePath(metaPath, propertiesBackupFile);
     int readRetryCount = 0;
     boolean found = false;
+    IOException lastReadFailure = null;
 
     TypedProperties props = new TypedProperties();
     while (readRetryCount++ < maxReadRetries) {
@@ -719,6 +721,7 @@ public class ConfigUtils {
             throw new HoodieIOException("Permission denied for " + path + " file path. User does not have read access on the dataset.", e);
           } else {
             log.warn("Could not read properties from {}: {}", path, e);
+            lastReadFailure = e;
           }
         } catch (IllegalArgumentException e) {
           log.warn("Invalid properties file {}: {}", path, props);
@@ -743,8 +746,11 @@ public class ConfigUtils {
           "hoodie.properties file seems invalid. Please check for left over `.updated` files if any, manually copy it to hoodie.properties and retry");
     } else if (!storage.exists(metaPath)) {
       throw new TableNotFoundException(metaPath.toString());
+    } else if (!storage.exists(cfgPath) && !storage.exists(backupCfgPath)) {
+      throw new HoodiePropertiesNotFoundException(cfgPath, lastReadFailure);
     } else {
-      throw new HoodieIOException("Could not load Hoodie properties from " + cfgPath);
+      // The files are present but could not be read, e.g. due to a transient storage failure.
+      throw new HoodieIOException("Could not read Hoodie properties from " + cfgPath, lastReadFailure);
     }
   }
 

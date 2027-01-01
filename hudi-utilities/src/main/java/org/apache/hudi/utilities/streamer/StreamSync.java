@@ -84,6 +84,7 @@ import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieIOException;
 import org.apache.hudi.exception.HoodieMetaSyncException;
 import org.apache.hudi.exception.HoodieNotSupportedException;
+import org.apache.hudi.exception.HoodiePropertiesNotFoundException;
 import org.apache.hudi.exception.HoodieValidationException;
 import org.apache.hudi.hadoop.fs.HadoopFSUtils;
 import org.apache.hudi.hive.HiveSyncConfig;
@@ -454,38 +455,21 @@ public class StreamSync implements Serializable, Closeable {
           }
         }
         return metaClient;
-      } catch (HoodieIOException e) {
-        log.warn("Full exception msg {}", e.getMessage());
-        if (e.getMessage().contains("Could not load Hoodie properties") && e.getMessage().contains(HoodieTableConfig.HOODIE_PROPERTIES_FILE)) {
-          String basePathWithForwardSlash = cfg.targetBasePath.endsWith("/") ? cfg.targetBasePath :
-              String.format("%s/", cfg.targetBasePath);
-          String pathToHoodieProps = String.format("%s%s/%s", basePathWithForwardSlash,
-              HoodieTableMetaClient.METAFOLDER_NAME, HoodieTableConfig.HOODIE_PROPERTIES_FILE);
-          String pathToHoodiePropsBackup = String.format("%s%s/%s", basePathWithForwardSlash,
-              HoodieTableMetaClient.METAFOLDER_NAME,
-              HoodieTableConfig.HOODIE_PROPERTIES_FILE_BACKUP);
-          boolean hoodiePropertiesExists =
-              storage.exists(new StoragePath(basePathWithForwardSlash))
-                  && storage.exists(new StoragePath(pathToHoodieProps))
-                  && storage.exists(new StoragePath(pathToHoodiePropsBackup));
-
-          if (!hoodiePropertiesExists) {
-            log.warn("Base path exists, but table is not fully initialized. Re-initializing again");
-            HoodieTableMetaClient metaClientToValidate = initializeEmptyTable();
-            // reload the timeline from metaClient and validate that its empty table. If there are any instants found, then we should fail the pipeline, bcoz hoodie.properties got deleted by mistake.
-            if (metaClientToValidate.reloadActiveTimeline().countInstants() > 0) {
-              // Deleting the recreated hoodie.properties and throwing exception.
-              storage.deleteDirectory(new StoragePath(String.format("%s%s/%s", basePathWithForwardSlash,
-                  HoodieTableMetaClient.METAFOLDER_NAME,
-                  HoodieTableConfig.HOODIE_PROPERTIES_FILE)));
-              throw new HoodieIOException(
-                  "hoodie.properties is missing. Likely due to some external entity. Please populate the hoodie.properties and restart the pipeline. ",
-                  e.getIOException());
-            }
-            return metaClientToValidate;
-          }
+      } catch (HoodiePropertiesNotFoundException e) {
+        if (!HoodieTableConfig.HOODIE_PROPERTIES_FILE.equals(e.getPropertiesPath().getName())) {
+          throw e;
         }
-        throw e;
+        log.warn("Base path exists, but table is not fully initialized. Re-initializing again", e);
+        HoodieTableMetaClient metaClientToValidate = initializeEmptyTable();
+        // reload the timeline from metaClient and validate that its empty table. If there are any instants found, then we should fail the pipeline, bcoz hoodie.properties got deleted by mistake.
+        if (metaClientToValidate.reloadActiveTimeline().countInstants() > 0) {
+          // Deleting the recreated hoodie.properties and throwing exception.
+          storage.deleteFile(new StoragePath(metaPath, HoodieTableConfig.HOODIE_PROPERTIES_FILE));
+          throw new HoodieIOException(
+              "hoodie.properties is missing. Likely due to some external entity. Please populate the hoodie.properties and restart the pipeline. ",
+              e.getIOException());
+        }
+        return metaClientToValidate;
       }
     } else {
       if (!this.storage.isEmpty(basePath)) {

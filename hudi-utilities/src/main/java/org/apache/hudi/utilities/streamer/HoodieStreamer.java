@@ -55,7 +55,7 @@ import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.data.HoodieJavaRDD;
 import org.apache.hudi.exception.HoodieClusteringUpdateException;
 import org.apache.hudi.exception.HoodieException;
-import org.apache.hudi.exception.HoodieIOException;
+import org.apache.hudi.exception.HoodiePropertiesNotFoundException;
 import org.apache.hudi.exception.HoodieUpsertException;
 import org.apache.hudi.hadoop.fs.HadoopFSUtils;
 import org.apache.hudi.hive.HiveSyncTool;
@@ -780,13 +780,12 @@ public class HoodieStreamer implements Serializable {
           Map<String, String> propsToValidate = new HashMap<>();
           props.forEach((k, v) -> propsToValidate.put(k.toString(), v.toString()));
           HoodieWriterUtils.validateTableConfig(this.sparkSession, org.apache.hudi.HoodieConversionUtils.mapAsScalaImmutableMap(propsToValidate), meta.getTableConfig());
-        } catch (HoodieIOException e) {
-          log.warn("Full exception msg {},  msg {}", e.getLocalizedMessage(), e.getMessage());
-          if (e.getMessage().contains("Could not load Hoodie properties") && e.getMessage().contains(HoodieTableConfig.HOODIE_PROPERTIES_FILE)) {
-            initializeTableTypeAndBaseFileFormat();
-          } else {
+        } catch (HoodiePropertiesNotFoundException e) {
+          if (!HoodieTableConfig.HOODIE_PROPERTIES_FILE.equals(e.getPropertiesPath().getName())) {
             throw e;
           }
+          log.warn("Base path exists, but hoodie.properties is missing. Initializing the table type and base file format from the config", e);
+          initializeTableTypeAndBaseFileFormat();
         }
       } else {
         if (!this.storage.isEmpty(basePath)) {
