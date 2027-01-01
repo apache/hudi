@@ -36,7 +36,6 @@ import org.objenesis.strategy.StdInstantiatorStrategy;
 
 import java.io.IOException;
 import java.io.Serializable;
-import java.util.List;
 import java.util.TreeSet;
 
 /**
@@ -90,11 +89,11 @@ public class SerializationUtils {
   }
 
   @VisibleForTesting
-  static List<?> cachedReadObjects() {
+  static Object cachedReadObjects() {
     return ((BoundedReferenceResolver) SERIALIZER_REF.get().kryo.getReferenceResolver()).getReadObjects();
   }
 
-  private static class KryoSerializerInstance implements Serializable {
+  private static class KryoSerializerInstance {
     private final Kryo kryo;
     // Caching ByteArrayOutputStream to avoid recreating it for every operation
     private final ReusableByteArrayOutputStream baos;
@@ -139,7 +138,7 @@ public class SerializationUtils {
       }
     }
 
-    private List<?> getReadObjects() {
+    private Object getReadObjects() {
       return readObjects;
     }
   }

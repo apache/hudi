@@ -408,7 +408,7 @@ public final class BitCaskDiskMap<T extends Serializable, R> extends DiskMap<T, 
     return Math.max(handler.compressBaos.capacity(), handler.decompressBaos.capacity());
   }
 
-  private static class CompressionHandler implements Serializable {
+  private static class CompressionHandler {
     private static final int DECOMPRESS_INTERMEDIATE_BUFFER_SIZE = 8192;
 
     // Caching ByteArrayOutputStreams to avoid recreating it for every operation
@@ -418,8 +418,8 @@ public final class BitCaskDiskMap<T extends Serializable, R> extends DiskMap<T, 
     // Each CompressionHandler is held in a ThreadLocal,
     // so a single Deflater/Inflater pair per worker thread is sufficient and
     // avoids per-call construction.
-    private transient Deflater deflater;
-    private transient Inflater inflater;
+    private Deflater deflater;
+    private Inflater inflater;
 
     CompressionHandler() {
       compressBaos = new ReusableByteArrayOutputStream();
