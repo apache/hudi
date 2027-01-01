@@ -234,7 +234,7 @@ public class ParquetSchemaConverter {
     RowType rowType = HoodieSchemaConverter.convertToRowType(rowSchema);
     Type[] types = new Type[rowType.getFieldCount()];
     for (int i = 0; i < rowType.getFieldCount(); i++) {
-      String fieldName = rowType.getFieldNames().get(i);
+      String fieldName = rowType.getFields().get(i).getName();
       LogicalType fieldType = rowType.getTypeAt(i);
       HoodieSchema fieldSchema = HoodieSchemaUtils.getFieldSchema(rowSchema, fieldName);
       types[i] = convertToParquetType(
