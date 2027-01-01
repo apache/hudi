@@ -31,6 +31,8 @@
 
   <properties>
     <main.basedir>${project.parent.parent.basedir}</main.basedir>
+    <!-- ScalaTest tags excluded from this module's scalatest runs; CI overrides it with -Dhudi.scalatest.tagsToExclude -->
+    <hudi.scalatest.tagsToExclude>org.apache.hudi.functional.SparkSQLCoreFlow</hudi.scalatest.tagsToExclude>
   </properties>
 
   <build>
@@ -56,6 +58,24 @@
               <overWriteReleases>true</overWriteReleases>
               <overWriteSnapshots>true</overWriteSnapshots>
               <overWriteIfNewer>true</overWriteIfNewer>
+            </configuration>
+          </execution>
+        </executions>
+      </plugin>
+      <plugin>
+        <groupId>org.codehaus.mojo</groupId>
+        <artifactId>build-helper-maven-plugin</artifactId>
+        <executions>
+          <execution>
+            <id>add-spark-version-source</id>
+            <phase>generate-sources</phase>
+            <goals>
+              <goal>add-source</goal>
+            </goals>
+            <configuration>
+              <sources>
+                <source>${hudi.spark.version.source.dir}</source>
+              </sources>
             </configuration>
           </execution>
         </executions>
@@ -116,7 +136,7 @@
         <groupId>org.scalatest</groupId>
         <artifactId>scalatest-maven-plugin</artifactId>
         <configuration>
-          <tagsToExclude>org.apache.hudi.functional.SparkSQLCoreFlow</tagsToExclude>
+          <tagsToExclude>${hudi.scalatest.tagsToExclude}</tagsToExclude>
         </configuration>
       </plugin>
       <plugin>

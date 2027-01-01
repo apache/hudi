@@ -527,7 +527,7 @@ public class TestHoodieCompactionStrategy {
           logFiles.stream().map(s -> s.getPath().toString()).collect(Collectors.toList()), baseFile.getPath(), baseFile.getFileId(),
           partitionPath,
           config.getCompactionStrategy().captureMetrics(config, slice),
-          baseFile.getBootstrapBaseFile().map(BaseFile::getPath).orElse(null))
+          baseFile.getBootstrapBaseFile().map(BaseFile::getPath).orElse(null), null)
       );
     });
     return operations;
@@ -551,7 +551,7 @@ public class TestHoodieCompactionStrategy {
             baseFile.getPath(), baseFile.getFileId(),
             partitionPath,
             config.getCompactionStrategy().captureMetrics(config, slice),
-            baseFile.getBootstrapBaseFile().map(BaseFile::getPath).orElse(null))
+            baseFile.getBootstrapBaseFile().map(BaseFile::getPath).orElse(null), null)
         );
       }
     });

@@ -20,9 +20,12 @@ package org.apache.hudi.client.transaction;
 
 import org.apache.hudi.client.WriteClientTestUtils;
 import org.apache.hudi.client.heartbeat.HoodieHeartbeatClient;
+import org.apache.hudi.common.config.LockConfiguration;
 import org.apache.hudi.common.model.HoodieCommitMetadata;
 import org.apache.hudi.common.model.HoodieReplaceCommitMetadata;
+import org.apache.hudi.common.model.WriteConcurrencyMode;
 import org.apache.hudi.common.model.WriteOperationType;
+import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.timeline.HoodieActiveTimeline;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.timeline.HoodieInstant.State;
@@ -30,17 +33,23 @@ import org.apache.hudi.common.table.timeline.HoodieTimeline;
 import org.apache.hudi.common.testutils.HoodieCommonTestHarness;
 import org.apache.hudi.common.testutils.HoodieTestTable;
 import org.apache.hudi.common.util.Option;
+import org.apache.hudi.config.HoodieLockConfig;
 import org.apache.hudi.config.HoodieWriteConfig;
+import org.apache.hudi.core.transaction.lock.InProcessLockProvider;
 import org.apache.hudi.exception.HoodieWriteConflictException;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.stream.Collectors;
 
 import static org.apache.hudi.client.transaction.TestConflictResolutionStrategyUtil.createCluster;
@@ -527,6 +536,327 @@ public class TestPreferWriterConflictResolutionStrategy extends HoodieCommonTest
         metaClient, currentInstant.get(), lastSuccessfulInstant, Option.of(writeConfig))
         .collect(Collectors.toList());
     Assertions.assertEquals(0, candidateInstants.size());
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {HoodieTimeline.COMMIT_ACTION, HoodieTimeline.DELTA_COMMIT_ACTION})
+  void testClusterConflictingWithMarkedInflightIngestionInstantWithActiveHeartbeat(String action) throws Exception {
+    HoodieWriteConfig writeConfig = blockingWriteConfig();
+    createCommit(WriteClientTestUtils.createNewInstantTime(), metaClient);
+    Option<HoodieInstant> lastSuccessfulInstant = metaClient.getActiveTimeline().getCommitsTimeline().filterCompletedInstants().lastInstant();
+    String currentWriterInstant = WriteClientTestUtils.createNewInstantTime();
+    createClusterRequested(currentWriterInstant, metaClient);
+    createClusterInflight(currentWriterInstant, metaClient);
+
+    String ingestionInstantTime = WriteClientTestUtils.createNewInstantTime();
+    createInflightPendingWorkloadProfile(action, ingestionInstantTime);
+    HoodieHeartbeatClient heartbeatClient = new HoodieHeartbeatClient(
+        metaClient.getStorage(), metaClient.getBasePath().toString(), (long) (1000 * 60), 5);
+    heartbeatClient.start(ingestionInstantTime);
+
+    HoodieInstant currentInstant =
+        INSTANT_GENERATOR.createNewInstant(HoodieInstant.State.INFLIGHT, HoodieTimeline.CLUSTERING_ACTION, currentWriterInstant);
+    PreferWriterConflictResolutionStrategy strategy = new PreferWriterConflictResolutionStrategy();
+    try {
+      List<HoodieInstant> candidateInstants = strategy.getCandidateInstants(
+          metaClient, currentInstant, lastSuccessfulInstant, Option.of(writeConfig)).collect(Collectors.toList());
+      Assertions.assertEquals(1, candidateInstants.size());
+      Assertions.assertEquals(ingestionInstantTime, candidateInstants.get(0).requestedTime());
+      Assertions.assertEquals(action, candidateInstants.get(0).getAction());
+      Assertions.assertTrue(candidateInstants.get(0).isInflight());
+
+      ConcurrentOperation thisOperation = new ConcurrentOperation(currentInstant, clusteringMetadata());
+      ConcurrentOperation otherOperation = new ConcurrentOperation(candidateInstants.get(0), metaClient);
+      Assertions.assertTrue(otherOperation.isWorkloadProfilePending(), "the writer's marker is read from the inflight file");
+      Assertions.assertTrue(otherOperation.getMutatedPartitionAndFileIds().isEmpty(), "the marked inflight names no file group");
+
+      Assertions.assertTrue(strategy.hasConflict(thisOperation, otherOperation));
+      HoodieWriteConflictException thrown = Assertions.assertThrows(
+          HoodieWriteConflictException.class, () -> strategy.resolveConflict(null, thisOperation, otherOperation));
+      Assertions.assertEquals(HoodieWriteConflictException.ConflictCategory.TABLE_SERVICE_VS_INGESTION, thrown.getCategory().get());
+    } finally {
+      heartbeatClient.stop(ingestionInstantTime);
+      heartbeatClient.close();
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {HoodieTimeline.COMMIT_ACTION, HoodieTimeline.DELTA_COMMIT_ACTION})
+  void testClusterWithBlockingEnabledAndExpiredHeartbeatMarkedInflight(String action) throws Exception {
+    HoodieWriteConfig writeConfig = blockingWriteConfig();
+    createCommit(WriteClientTestUtils.createNewInstantTime(), metaClient);
+    Option<HoodieInstant> lastSuccessfulInstant = metaClient.getActiveTimeline().getCommitsTimeline().filterCompletedInstants().lastInstant();
+    String currentWriterInstant = WriteClientTestUtils.createNewInstantTime();
+    createClusterRequested(currentWriterInstant, metaClient);
+    createClusterInflight(currentWriterInstant, metaClient);
+
+    createInflightPendingWorkloadProfile(action, WriteClientTestUtils.createNewInstantTime());
+
+    HoodieInstant currentInstant =
+        INSTANT_GENERATOR.createNewInstant(HoodieInstant.State.INFLIGHT, HoodieTimeline.CLUSTERING_ACTION, currentWriterInstant);
+    PreferWriterConflictResolutionStrategy strategy = new PreferWriterConflictResolutionStrategy();
+    List<HoodieInstant> candidateInstants = strategy.getCandidateInstants(
+        metaClient, currentInstant, lastSuccessfulInstant, Option.of(writeConfig)).collect(Collectors.toList());
+    Assertions.assertEquals(1, candidateInstants.size(), candidateInstants.toString());
+    ConcurrentOperation otherOperation = new ConcurrentOperation(candidateInstants.get(0), metaClient);
+    Assertions.assertFalse(strategy.hasConflict(new ConcurrentOperation(currentInstant, clusteringMetadata()), otherOperation));
+  }
+
+  @Test
+  void testClusterWithBlockingEnabledDoesNotBlockOnMarkedInflightReplaceCommit() throws Exception {
+    HoodieWriteConfig writeConfig = blockingWriteConfig();
+    createCommit(WriteClientTestUtils.createNewInstantTime(), metaClient);
+    Option<HoodieInstant> lastSuccessfulInstant = metaClient.getActiveTimeline().getCommitsTimeline().filterCompletedInstants().lastInstant();
+    String currentWriterInstant = WriteClientTestUtils.createNewInstantTime();
+    createClusterRequested(currentWriterInstant, metaClient);
+    createClusterInflight(currentWriterInstant, metaClient);
+
+    String ingestionInstantTime = WriteClientTestUtils.createNewInstantTime();
+    HoodieReplaceCommitMetadata markedReplaceMetadata = new HoodieReplaceCommitMetadata();
+    markedReplaceMetadata.setOperationType(WriteOperationType.INSERT_OVERWRITE);
+    markedReplaceMetadata.addMetadata(ConcurrentOperation.WORKLOAD_PROFILE_PENDING_KEY, Boolean.TRUE.toString());
+    HoodieTestTable.of(metaClient).addRequestedReplace(ingestionInstantTime, Option.empty())
+        .addInflightReplace(ingestionInstantTime, Option.of(markedReplaceMetadata));
+    HoodieHeartbeatClient heartbeatClient = new HoodieHeartbeatClient(
+        metaClient.getStorage(), metaClient.getBasePath().toString(), (long) (1000 * 60), 5);
+    heartbeatClient.start(ingestionInstantTime);
+
+    HoodieInstant currentInstant =
+        INSTANT_GENERATOR.createNewInstant(HoodieInstant.State.INFLIGHT, HoodieTimeline.CLUSTERING_ACTION, currentWriterInstant);
+    PreferWriterConflictResolutionStrategy strategy = new PreferWriterConflictResolutionStrategy();
+    try {
+      List<HoodieInstant> candidateInstants = strategy.getCandidateInstants(
+          metaClient, currentInstant, lastSuccessfulInstant, Option.of(writeConfig)).collect(Collectors.toList());
+      Assertions.assertEquals(1, candidateInstants.size(), candidateInstants.toString());
+      HoodieInstant inflightReplace = candidateInstants.get(0);
+      Assertions.assertEquals(HoodieTimeline.REPLACE_COMMIT_ACTION, inflightReplace.getAction());
+      Assertions.assertTrue(inflightReplace.isInflight());
+
+      ConcurrentOperation thisOperation = new ConcurrentOperation(currentInstant, clusteringMetadata());
+      ConcurrentOperation fromTimeline = new ConcurrentOperation(inflightReplace, metaClient);
+      ConcurrentOperation marked = new ConcurrentOperation(inflightReplace, markedReplaceMetadata);
+      Assertions.assertEquals(WriteOperationType.INSERT_OVERWRITE, marked.getOperationType());
+      Assertions.assertTrue(marked.isWorkloadProfilePending());
+      Assertions.assertTrue(marked.getMutatedPartitionAndFileIds().isEmpty());
+      Assertions.assertFalse(strategy.hasConflict(thisOperation, fromTimeline));
+      Assertions.assertFalse(strategy.hasConflict(thisOperation, marked), "a marked inflight replacecommit does not block clustering");
+    } finally {
+      heartbeatClient.stop(ingestionInstantTime);
+      heartbeatClient.close();
+    }
+  }
+
+  @Test
+  void testClusterWithBlockingEnabledDoesNotBlockOnUnmarkedEmptyInflight() throws Exception {
+    HoodieWriteConfig writeConfig = blockingWriteConfig();
+    createCommit(WriteClientTestUtils.createNewInstantTime(), metaClient);
+    Option<HoodieInstant> lastSuccessfulInstant = metaClient.getActiveTimeline().getCommitsTimeline().filterCompletedInstants().lastInstant();
+    String currentWriterInstant = WriteClientTestUtils.createNewInstantTime();
+    createClusterRequested(currentWriterInstant, metaClient);
+    createClusterInflight(currentWriterInstant, metaClient);
+
+    String ingestionInstantTime = WriteClientTestUtils.createNewInstantTime();
+    HoodieTestTable.of(metaClient).addInflightCommit(ingestionInstantTime);
+    HoodieHeartbeatClient heartbeatClient = new HoodieHeartbeatClient(
+        metaClient.getStorage(), metaClient.getBasePath().toString(), (long) (1000 * 60), 5);
+    heartbeatClient.start(ingestionInstantTime);
+
+    HoodieInstant currentInstant =
+        INSTANT_GENERATOR.createNewInstant(HoodieInstant.State.INFLIGHT, HoodieTimeline.CLUSTERING_ACTION, currentWriterInstant);
+    PreferWriterConflictResolutionStrategy strategy = new PreferWriterConflictResolutionStrategy();
+    try {
+      List<HoodieInstant> candidateInstants = strategy.getCandidateInstants(
+          metaClient, currentInstant, lastSuccessfulInstant, Option.of(writeConfig)).collect(Collectors.toList());
+      Assertions.assertEquals(1, candidateInstants.size(), candidateInstants.toString());
+      ConcurrentOperation otherOperation = new ConcurrentOperation(candidateInstants.get(0), metaClient);
+      Assertions.assertFalse(otherOperation.isWorkloadProfilePending());
+      Assertions.assertFalse(strategy.hasConflict(new ConcurrentOperation(currentInstant, clusteringMetadata()), otherOperation),
+          "an unmarked empty inflight does not block clustering");
+    } finally {
+      heartbeatClient.stop(ingestionInstantTime);
+      heartbeatClient.close();
+    }
+  }
+
+  @Test
+  void testClusterWithBlockingEnabledResolvesInflightWithWorkloadProfileByFileGroups() throws Exception {
+    HoodieWriteConfig writeConfig = blockingWriteConfig();
+    createCommit(WriteClientTestUtils.createNewInstantTime(), metaClient);
+    Option<HoodieInstant> lastSuccessfulInstant = metaClient.getActiveTimeline().getCommitsTimeline().filterCompletedInstants().lastInstant();
+    String currentWriterInstant = WriteClientTestUtils.createNewInstantTime();
+    createClusterRequested(currentWriterInstant, metaClient);
+    createClusterInflight(currentWriterInstant, metaClient);
+
+    String ingestionInstantTime = WriteClientTestUtils.createNewInstantTime();
+    createInflightCommitWithWorkloadProfile(ingestionInstantTime, "file-not-clustered");
+
+    HoodieInstant currentInstant =
+        INSTANT_GENERATOR.createNewInstant(HoodieInstant.State.INFLIGHT, HoodieTimeline.CLUSTERING_ACTION, currentWriterInstant);
+    PreferWriterConflictResolutionStrategy strategy = new PreferWriterConflictResolutionStrategy();
+    List<HoodieInstant> candidateInstants = strategy.getCandidateInstants(
+        metaClient, currentInstant, lastSuccessfulInstant, Option.of(writeConfig)).collect(Collectors.toList());
+    Assertions.assertEquals(1, candidateInstants.size());
+
+    ConcurrentOperation thisOperation = new ConcurrentOperation(currentInstant, clusteringMetadata());
+    ConcurrentOperation otherOperation = new ConcurrentOperation(candidateInstants.get(0), metaClient);
+    Assertions.assertFalse(otherOperation.getMutatedPartitionAndFileIds().isEmpty());
+    Assertions.assertFalse(otherOperation.isWorkloadProfilePending());
+    Assertions.assertFalse(strategy.hasConflict(thisOperation, otherOperation));
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {HoodieTimeline.COMMIT_ACTION, HoodieTimeline.DELTA_COMMIT_ACTION})
+  void testMarkedInflightOverwrittenWithItsWorkloadProfileResolvesByFileGroups(String action) throws Exception {
+    HoodieWriteConfig writeConfig = blockingWriteConfig();
+    createCommit(WriteClientTestUtils.createNewInstantTime(), metaClient);
+    Option<HoodieInstant> lastSuccessfulInstant = metaClient.getActiveTimeline().getCommitsTimeline().filterCompletedInstants().lastInstant();
+    String clusteringInstantTime = WriteClientTestUtils.createNewInstantTime();
+    createClusterRequested(clusteringInstantTime, metaClient);
+    createClusterInflight(clusteringInstantTime, metaClient);
+    String ingestionInstantTime = WriteClientTestUtils.createNewInstantTime();
+    createInflightPendingWorkloadProfile(action, ingestionInstantTime);
+    HoodieHeartbeatClient heartbeatClient = new HoodieHeartbeatClient(
+        metaClient.getStorage(), metaClient.getBasePath().toString(), (long) (1000 * 60), 5);
+    heartbeatClient.start(ingestionInstantTime);
+
+    HoodieInstant clusteringInstant =
+        INSTANT_GENERATOR.createNewInstant(HoodieInstant.State.INFLIGHT, HoodieTimeline.CLUSTERING_ACTION, clusteringInstantTime);
+    HoodieInstant requested = INSTANT_GENERATOR.createNewInstant(State.REQUESTED, action, ingestionInstantTime);
+    PreferWriterConflictResolutionStrategy strategy = new PreferWriterConflictResolutionStrategy();
+    try {
+      ConcurrentOperation clustering = new ConcurrentOperation(clusteringInstant, metaClient);
+      Assertions.assertTrue(strategy.hasConflict(clustering,
+          pendingIngestion(strategy, clusteringInstant, lastSuccessfulInstant, writeConfig)));
+
+      metaClient.getActiveTimeline().transitionRequestedToInflight(requested, Option.of(createCommitMetadata(ingestionInstantTime, "file-1")), true);
+      ConcurrentOperation overlapping = pendingIngestion(strategy, clusteringInstant, lastSuccessfulInstant, writeConfig);
+      Assertions.assertFalse(overlapping.isWorkloadProfilePending());
+      Assertions.assertTrue(strategy.hasConflict(clustering, overlapping), "the profile writes the file group clustering rewrites");
+
+      metaClient.getActiveTimeline().transitionRequestedToInflight(requested, Option.of(createCommitMetadata(ingestionInstantTime, "file-2")), true);
+      ConcurrentOperation disjoint = pendingIngestion(strategy, clusteringInstant, lastSuccessfulInstant, writeConfig);
+      Assertions.assertFalse(disjoint.isWorkloadProfilePending());
+      Assertions.assertFalse(strategy.hasConflict(clustering, disjoint), "the profile writes only file groups clustering keeps");
+    } finally {
+      heartbeatClient.stop(ingestionInstantTime);
+      heartbeatClient.close();
+    }
+  }
+
+  /**
+   * Clustering resolves conflicts under the table lock, so a same-instant transition to inflight waits for that lock: the
+   * in-place write of the inflight file, a first transition or an overwrite of the marker, exposes an empty file, which reads
+   * as an unmarked inflight that names no file group.
+   */
+  @ParameterizedTest
+  @CsvSource({"commit,true", "commit,false", "deltacommit,true", "deltacommit,false"})
+  void testSameInstantInflightWriteWaitsForTheLockClusteringHolds(String action, boolean marked) throws Exception {
+    HoodieWriteConfig writeConfig = HoodieWriteConfig.newBuilder()
+        .withPath(basePath)
+        .withClusteringBlockForPendingIngestion(true)
+        .withHeartbeatIntervalInMs(60 * 1000)
+        .withHeartbeatTolerableMisses(2)
+        .withAllowMultiWriteOnSameInstant(true)
+        .withWriteConcurrencyMode(WriteConcurrencyMode.OPTIMISTIC_CONCURRENCY_CONTROL)
+        .withLockConfig(HoodieLockConfig.newBuilder().withLockProvider(InProcessLockProvider.class).build())
+        .build();
+    createCommit(WriteClientTestUtils.createNewInstantTime(), metaClient);
+    Option<HoodieInstant> lastSuccessfulInstant = metaClient.getActiveTimeline().getCommitsTimeline().filterCompletedInstants().lastInstant();
+    String clusteringInstantTime = WriteClientTestUtils.createNewInstantTime();
+    createClusterRequested(clusteringInstantTime, metaClient);
+    createClusterInflight(clusteringInstantTime, metaClient);
+    String ingestionInstantTime = WriteClientTestUtils.createNewInstantTime();
+    HoodieInstant requested = INSTANT_GENERATOR.createNewInstant(State.REQUESTED, action, ingestionInstantTime);
+    if (marked) {
+      createInflightPendingWorkloadProfile(action, ingestionInstantTime);
+    } else {
+      metaClient.getActiveTimeline().createNewInstant(requested);
+    }
+    HoodieHeartbeatClient heartbeatClient = new HoodieHeartbeatClient(
+        metaClient.getStorage(), metaClient.getBasePath().toString(), (long) (1000 * 60), 5);
+    heartbeatClient.start(ingestionInstantTime);
+
+    HoodieInstant clusteringInstant =
+        INSTANT_GENERATOR.createNewInstant(HoodieInstant.State.INFLIGHT, HoodieTimeline.CLUSTERING_ACTION, clusteringInstantTime);
+    HoodieTableMetaClient writerMetaClient = HoodieTableMetaClient.reload(metaClient);
+    ReentrantReadWriteLock tableLock = new InProcessLockProvider(new LockConfiguration(writeConfig.getProps()), metaClient.getStorageConf()).getLock();
+    PreferWriterConflictResolutionStrategy strategy = new PreferWriterConflictResolutionStrategy();
+    AtomicReference<Throwable> writerFailure = new AtomicReference<>();
+    Thread writer = new Thread(() -> {
+      try {
+        TransactionUtils.transitionRequestedToInflight(writeConfig, writerMetaClient, requested,
+            Option.of(createCommitMetadata(ingestionInstantTime, "file-1")));
+      } catch (Throwable t) {
+        writerFailure.set(t);
+      }
+    });
+    TransactionManager clusteringTransaction = new TransactionManager(writeConfig, metaClient.getStorage());
+    try {
+      clusteringTransaction.beginStateChange(Option.of(clusteringInstant), Option.empty());
+      try {
+        writer.start();
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+        while (!tableLock.hasQueuedThread(writer)) {
+          Assertions.assertTrue(writer.isAlive() && System.nanoTime() < deadline, "the inflight write must wait for the table lock");
+          Thread.sleep(10);
+        }
+        ConcurrentOperation clustering = new ConcurrentOperation(clusteringInstant, metaClient);
+        ConcurrentOperation pending = pendingIngestion(strategy, clusteringInstant, lastSuccessfulInstant, writeConfig);
+        Assertions.assertEquals(marked ? "INFLIGHT" : "REQUESTED", pending.getInstantActionState());
+        Assertions.assertEquals(marked, pending.isWorkloadProfilePending());
+        Assertions.assertTrue(strategy.hasConflict(clustering, pending));
+      } finally {
+        clusteringTransaction.endStateChange(Option.of(clusteringInstant));
+      }
+      writer.join(TimeUnit.SECONDS.toMillis(30));
+      Assertions.assertFalse(writer.isAlive());
+      Assertions.assertNull(writerFailure.get());
+      ConcurrentOperation profiled = pendingIngestion(strategy, clusteringInstant, lastSuccessfulInstant, writeConfig);
+      Assertions.assertFalse(profiled.isWorkloadProfilePending());
+      Assertions.assertTrue(strategy.hasConflict(new ConcurrentOperation(clusteringInstant, metaClient), profiled));
+    } finally {
+      clusteringTransaction.close();
+      heartbeatClient.stop(ingestionInstantTime);
+      heartbeatClient.close();
+    }
+  }
+
+  private ConcurrentOperation pendingIngestion(PreferWriterConflictResolutionStrategy strategy, HoodieInstant clusteringInstant,
+                                               Option<HoodieInstant> lastSuccessfulInstant, HoodieWriteConfig writeConfig) throws IOException {
+    metaClient.reloadActiveTimeline();
+    List<HoodieInstant> candidates = strategy.getCandidateInstants(
+        metaClient, clusteringInstant, lastSuccessfulInstant, Option.of(writeConfig)).collect(Collectors.toList());
+    Assertions.assertEquals(1, candidates.size(), candidates.toString());
+    return new ConcurrentOperation(candidates.get(0), metaClient);
+  }
+
+  private static HoodieReplaceCommitMetadata clusteringMetadata() {
+    HoodieReplaceCommitMetadata clusteringMetadata = new HoodieReplaceCommitMetadata();
+    clusteringMetadata.setOperationType(WriteOperationType.CLUSTER);
+    return clusteringMetadata;
+  }
+
+  private void createInflightPendingWorkloadProfile(String action, String instantTime) throws Exception {
+    HoodieInstant requested = INSTANT_GENERATOR.createNewInstant(State.REQUESTED, action, instantTime);
+    metaClient.getActiveTimeline().createNewInstant(requested);
+    metaClient.getActiveTimeline().transitionRequestedToInflight(requested,
+        Option.of(ConcurrentOperation.pendingWorkloadProfileMetadata(WriteOperationType.INSERT)));
+  }
+
+  private HoodieWriteConfig blockingWriteConfig() {
+    return HoodieWriteConfig.newBuilder()
+        .withPath(basePath)
+        .withClusteringBlockForPendingIngestion(true)
+        .withHeartbeatIntervalInMs(60 * 1000)
+        .withHeartbeatTolerableMisses(2)
+        .build();
+  }
+
+  private void createInflightCommitWithWorkloadProfile(String instantTime, String fileId) throws Exception {
+    HoodieTestTable.of(metaClient).addRequestedCommit(instantTime);
+    metaClient.getActiveTimeline().transitionRequestedToInflight(
+        INSTANT_GENERATOR.createNewInstant(State.REQUESTED, HoodieTimeline.COMMIT_ACTION, instantTime),
+        Option.of(createCommitMetadata(instantTime, fileId)));
   }
 
   /**

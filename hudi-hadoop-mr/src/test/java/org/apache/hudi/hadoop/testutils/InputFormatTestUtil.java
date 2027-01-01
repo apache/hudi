@@ -60,14 +60,19 @@ import org.apache.hadoop.hive.metastore.api.hive_metastoreConstants;
 import org.apache.hadoop.hive.serde2.ColumnProjectionUtils;
 import org.apache.hadoop.mapred.JobConf;
 import org.apache.parquet.avro.AvroParquetWriter;
+import org.apache.parquet.avro.AvroSchemaConverter;
 import org.apache.parquet.avro.AvroWriteSupport;
 import org.apache.parquet.example.data.Group;
 import org.apache.parquet.example.data.simple.SimpleGroupFactory;
 import org.apache.parquet.hadoop.ParquetWriter;
+import org.apache.parquet.hadoop.api.WriteSupport;
 import org.apache.parquet.hadoop.example.ExampleParquetWriter;
 import org.apache.parquet.io.api.Binary;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.MessageTypeParser;
+import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName;
+import org.apache.parquet.schema.Type;
+import org.apache.parquet.schema.Types;
 
 import java.io.File;
 import java.io.IOException;
@@ -578,16 +583,11 @@ public class InputFormatTestUtil {
       fields.add(HoodieSchemaField.of("ts", timestampSchema));
     }
     HoodieSchema writeSchema = HoodieSchema.createRecord("TestRecord", null, null, fields);
-    Configuration conf = new Configuration();
-    if (withInt96Timestamp) {
-      // parquet-avro writes a fixed(12) as INT96 only for the paths named here.
-      conf.set(AvroWriteSupport.WRITE_FIXED_AS_INT96, "ts");
-    }
     java.nio.file.Path file = dir.resolve(fileName);
-    try (ParquetWriter<GenericRecord> writer = AvroParquetWriter.<GenericRecord>builder(new Path(file.toString()))
-        .withSchema(writeSchema.toAvroSchema())
-        .withConf(conf)
-        .build()) {
+    Path path = new Path(file.toString());
+    try (ParquetWriter<GenericRecord> writer = withInt96Timestamp
+        ? new Int96TimestampWriterBuilder(path, writeSchema.toAvroSchema()).withConf(new Configuration()).build()
+        : AvroParquetWriter.<GenericRecord>builder(path).withSchema(writeSchema.toAvroSchema()).withConf(new Configuration()).build()) {
       GenericRecord record = new GenericData.Record(writeSchema.toAvroSchema());
       record.put("id", 1);
       record.put("v", variantValue(variantSchema, shredded));
@@ -597,6 +597,33 @@ public class InputFormatTestUtil {
       writer.write(record);
     }
     return new StoragePath(file.toUri().toString());
+  }
+
+  /**
+   * Writes avro records with the {@code ts} column typed as an INT96 primitive in the parquet schema,
+   * since parquet-avro before 1.13 ignores {@code parquet.avro.writeFixedAsInt96} and writes a fixed.
+   */
+  private static class Int96TimestampWriterBuilder extends ParquetWriter.Builder<GenericRecord, Int96TimestampWriterBuilder> {
+    private final Schema avroSchema;
+
+    private Int96TimestampWriterBuilder(Path file, Schema avroSchema) {
+      super(file);
+      this.avroSchema = avroSchema;
+    }
+
+    @Override
+    protected Int96TimestampWriterBuilder self() {
+      return this;
+    }
+
+    @Override
+    protected WriteSupport<GenericRecord> getWriteSupport(Configuration conf) {
+      MessageType converted = new AvroSchemaConverter(conf).convert(avroSchema);
+      List<Type> fields = converted.getFields().stream()
+          .map(field -> field.getName().equals("ts") ? Types.required(PrimitiveTypeName.INT96).named("ts") : field)
+          .collect(Collectors.toList());
+      return new AvroWriteSupport<>(new MessageType(converted.getName(), fields), avroSchema, GenericData.get());
+    }
   }
 
   /**

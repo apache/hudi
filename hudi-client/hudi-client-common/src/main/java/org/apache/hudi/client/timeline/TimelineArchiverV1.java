@@ -463,9 +463,10 @@ public class TimelineArchiverV1<T extends HoodieAvroPayload, I, K, O> implements
       Schema wrapperSchema = HoodieArchivedMetaEntry.getClassSchema();
       log.info("Wrapper schema {}", wrapperSchema);
       List<IndexedRecord> records = new ArrayList<>();
+      Option<Set<String>> instantTimesWithMarkerDir = ArchivalUtils.getInstantTimesWithMarkerDir(metaClient);
       for (HoodieInstant hoodieInstant : instants) {
         try {
-          deleteAnyLeftOverMarkers(context, hoodieInstant);
+          deleteAnyLeftOverMarkers(context, hoodieInstant, instantTimesWithMarkerDir);
           records.add(convertToAvroRecord(hoodieInstant));
           if (records.size() >= this.config.getCommitArchivalBatchSize()) {
             writeToFile(wrapperSchema, records);
@@ -484,7 +485,11 @@ public class TimelineArchiverV1<T extends HoodieAvroPayload, I, K, O> implements
     }
   }
 
-  private void deleteAnyLeftOverMarkers(HoodieEngineContext context, HoodieInstant instant) {
+  private void deleteAnyLeftOverMarkers(HoodieEngineContext context, HoodieInstant instant,
+                                        Option<Set<String>> instantTimesWithMarkerDir) {
+    if (instantTimesWithMarkerDir.isPresent() && !instantTimesWithMarkerDir.get().contains(instant.requestedTime())) {
+      return;
+    }
     WriteMarkers writeMarkers = WriteMarkersFactory.get(config.getMarkersType(), table, instant.requestedTime());
     if (writeMarkers.deleteMarkerDir(context, config.getMarkersDeleteParallelism())) {
       log.info("Cleaned up left over marker directory for instant :{}", instant);

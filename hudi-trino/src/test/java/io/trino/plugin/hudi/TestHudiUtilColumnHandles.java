@@ -17,9 +17,15 @@ import io.trino.metastore.HiveType;
 import io.trino.plugin.hive.HiveColumnHandle;
 import io.trino.plugin.hudi.testing.MaxRankRecordMerger;
 import io.trino.plugin.hudi.testing.NonProjectionCompatibleRankMerger;
+import io.trino.plugin.hudi.util.TrinoTypeMapper;
 import io.trino.spi.TrinoException;
+import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.DecimalType;
+import io.trino.spi.type.MapType;
+import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
+import io.trino.spi.type.TypeOperators;
+import io.trino.spi.type.UuidType;
 import org.apache.avro.LogicalTypes;
 import org.apache.avro.Schema;
 import org.apache.avro.SchemaBuilder;
@@ -27,6 +33,7 @@ import org.apache.hudi.common.config.RecordMergeMode;
 import org.apache.hudi.common.model.OverwriteWithLatestAvroPayload;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.schema.HoodieSchemaField;
+import org.apache.hudi.common.schema.HoodieSchemaType;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.util.collection.Pair;
 import org.junit.jupiter.api.Test;
@@ -36,13 +43,22 @@ import java.util.Optional;
 
 import static io.trino.plugin.hudi.HudiUtil.appendMissingSchemaColumns;
 import static io.trino.plugin.hudi.HudiUtil.resolveMergeModeAndStrategyId;
+import static io.trino.plugin.hudi.HudiUtil.toMetadataHiveType;
+import static io.trino.plugin.hudi.HudiUtil.toSchemaTypedColumnHandle;
 import static io.trino.plugin.hudi.HudiUtil.usesNonProjectionCompatibleMerger;
 import static io.trino.plugin.hudi.HudiUtil.validateCustomMergeStrategyId;
+import static io.trino.plugin.hudi.HudiUtil.withSchemaColumnTypes;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.IntegerType.INTEGER;
+import static io.trino.spi.type.RealType.REAL;
+import static io.trino.spi.type.TimeType.TIME_MICROS;
+import static io.trino.spi.type.TimeType.TIME_MILLIS;
 import static io.trino.spi.type.TimestampType.TIMESTAMP_MICROS;
+import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_MICROS;
+import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_MILLIS;
+import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static org.apache.hudi.common.model.HoodieRecordMerger.PAYLOAD_BASED_MERGE_STRATEGY_UUID;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -50,14 +66,16 @@ import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * Tests {@link HudiUtil#toColumnHandle}, which types a {@link HiveColumnHandle} from a table-schema
- * field's Avro type, plus the merge-resolution helpers around it ({@link
+ * Tests {@link HudiUtil#toSchemaTypedColumnHandle}, which types a {@link HiveColumnHandle} from a table-schema
+ * field with {@link TrinoTypeMapper}, {@link HudiUtil#withSchemaColumnTypes}, plus the merge-resolution helpers around it ({@link
  * HudiUtil#appendMissingSchemaColumns}, {@link HudiUtil#usesNonProjectionCompatibleMerger} and {@link
  * HudiUtil#validateCustomMergeStrategyId}). Used by the reader context and page-source provider to
  * resolve merge-required columns that are absent from the query projection (see apache/hudi#19249).
  */
 class TestHudiUtilColumnHandles
 {
+    private static final TrinoTypeMapper TYPE_MAPPER = new TrinoTypeMapper(new TypeOperators());
+
     @Test
     public void testNullableStringMatchesHudiMetaColumnHandle()
     {
@@ -88,8 +106,12 @@ class TestHudiUtilColumnHandles
         assertColumnHandle(
                 LogicalTypes.date().addToSchema(Schema.create(Schema.Type.INT)),
                 DATE, HiveType.HIVE_DATE);
+        // Avro timestamp-micros is UTC-adjusted, an instant
         assertColumnHandle(
                 LogicalTypes.timestampMicros().addToSchema(Schema.create(Schema.Type.LONG)),
+                TIMESTAMP_TZ_MICROS, HiveType.HIVE_TIMESTAMP);
+        assertColumnHandle(
+                LogicalTypes.localTimestampMicros().addToSchema(Schema.create(Schema.Type.LONG)),
                 TIMESTAMP_MICROS, HiveType.HIVE_TIMESTAMP);
         assertColumnHandle(
                 LogicalTypes.decimal(10, 2).addToSchema(Schema.create(Schema.Type.BYTES)),
@@ -97,6 +119,13 @@ class TestHudiUtilColumnHandles
         assertColumnHandle(
                 LogicalTypes.decimal(10, 2).addToSchema(Schema.createFixed("fixed_dec", null, null, 5)),
                 DecimalType.createDecimalType(10, 2), HiveType.valueOf("decimal(10,2)"));
+        // Types Hive cannot declare carry the Hive type of toMetadataHiveType
+        assertColumnHandle(
+                LogicalTypes.timeMillis().addToSchema(Schema.create(Schema.Type.INT)),
+                TIME_MILLIS, HiveType.HIVE_INT);
+        assertColumnHandle(
+                LogicalTypes.uuid().addToSchema(Schema.create(Schema.Type.STRING)),
+                UuidType.UUID, HiveType.HIVE_STRING);
     }
 
     @Test
@@ -116,21 +145,34 @@ class TestHudiUtilColumnHandles
     }
 
     @Test
+    public void testNestedNullOnlyFieldsAreLeftOut()
+    {
+        // Hive sync leaves a null-only member out of a struct at any depth, and Trino has no type for it
+        Schema inner = SchemaBuilder.record("inner").fields()
+                .requiredString("label")
+                .name("always_null").type().nullType().noDefault()
+                .endRecord();
+        HiveColumnHandle rowHandle = toColumnHandle("rec", SchemaBuilder.record("rec").fields()
+                .requiredInt("a")
+                .name("null_union").type(Schema.createUnion(Schema.create(Schema.Type.NULL))).noDefault()
+                .name("inner").type().optional().type(inner)
+                .name("inners").type().array().items(inner).noDefault()
+                .endRecord());
+        assertThat(rowHandle.getHiveType())
+                .isEqualTo(HiveType.valueOf("struct<a:int,inner:struct<label:string>,inners:array<struct<label:string>>>"));
+
+        assertThatThrownBy(() -> toColumnHandle("rec", SchemaBuilder.record("rec").fields()
+                .name("always_null").type().nullType().noDefault()
+                .endRecord()))
+                .hasMessageContaining("every field of this record can only hold null");
+    }
+
+    @Test
     public void testNullableUnionOfLogicalType()
     {
         Schema nullableDate = SchemaBuilder.unionOf().nullType().and()
                 .type(LogicalTypes.date().addToSchema(Schema.create(Schema.Type.INT))).endUnion();
         assertColumnHandle(nullableDate, DATE, HiveType.HIVE_DATE);
-    }
-
-    @Test
-    public void testTypeWithoutHiveCounterpartThrows()
-    {
-        // Avro uuid maps to Trino UUID, which has no Hive counterpart; must fail with a clear error
-        Schema uuid = LogicalTypes.uuid().addToSchema(Schema.create(Schema.Type.STRING));
-        assertThatThrownBy(() -> toColumnHandle("id", uuid))
-                .isInstanceOf(TrinoException.class)
-                .hasMessageContaining("Unsupported Hive type");
     }
 
     @Test
@@ -144,7 +186,7 @@ class TestHudiUtilColumnHandles
         HiveColumnHandle projected = HiveColumnHandle.createBaseColumn(
                 "col_b", 1, HiveType.HIVE_LONG, BIGINT, HiveColumnHandle.ColumnType.REGULAR, Optional.empty());
 
-        List<HiveColumnHandle> expanded = appendMissingSchemaColumns(dataSchema, List.of(projected));
+        List<HiveColumnHandle> expanded = appendMissingSchemaColumns(dataSchema, List.of(projected), TYPE_MAPPER);
 
         // Projection handles keep their order and instances; missing fields append in schema order
         assertThat(expanded).hasSize(3);
@@ -156,6 +198,23 @@ class TestHudiUtilColumnHandles
     }
 
     @Test
+    public void testAppendMissingSchemaColumnsSkipsNullOnlyFields()
+    {
+        HoodieSchema dataSchema = HoodieSchema.fromAvroSchema(SchemaBuilder.record("rec").fields()
+                .requiredString("col_a")
+                .name("always_null").type().nullType().noDefault()
+                .name("null_union").type(Schema.createUnion(Schema.create(Schema.Type.NULL))).noDefault()
+                .optionalLong("col_b")
+                .endRecord());
+
+        // A field that can only hold null has no Trino type and no column in the files; it is left out, not typed.
+        // A nullable field is not null-only
+        assertThat(appendMissingSchemaColumns(dataSchema, List.of(), TYPE_MAPPER))
+                .extracting(HiveColumnHandle::getName)
+                .containsExactly("col_a", "col_b");
+    }
+
+    @Test
     public void testAppendMissingSchemaColumnsMatchesCaseInsensitively()
     {
         HoodieSchema dataSchema = HoodieSchema.fromAvroSchema(SchemaBuilder.record("rec").fields()
@@ -164,8 +223,79 @@ class TestHudiUtilColumnHandles
         HiveColumnHandle projected = HiveColumnHandle.createBaseColumn(
                 "col_a", 0, HiveType.HIVE_STRING, VARCHAR, HiveColumnHandle.ColumnType.REGULAR, Optional.empty());
 
-        assertThat(appendMissingSchemaColumns(dataSchema, List.of(projected)))
+        assertThat(appendMissingSchemaColumns(dataSchema, List.of(projected), TYPE_MAPPER))
                 .containsExactly(projected);
+    }
+
+    @Test
+    public void testWithSchemaColumnTypes()
+    {
+        HoodieSchema tableSchema = HoodieSchema.createRecord("rec", null, null, List.of(
+                HoodieSchemaField.of("_hoodie_record_key", HoodieSchema.createNullable(HoodieSchemaType.STRING), null, HoodieSchema.NULL_VALUE),
+                HoodieSchemaField.of("Event_Time", HoodieSchema.createTimestampMicros(), null, null),
+                HoodieSchemaField.of("id", HoodieSchema.createUUID(), null, null),
+                HoodieSchemaField.of("dt", HoodieSchema.create(HoodieSchemaType.STRING), null, null)));
+        HiveColumnHandle recordKey = HiveColumnHandle.createBaseColumn(
+                "_hoodie_record_key", 0, HiveType.HIVE_STRING, VARCHAR, HiveColumnHandle.ColumnType.REGULAR, Optional.empty());
+        // Hive sync declares a timestamp-micros as bigint without support_timestamp, and a uuid as binary (#14344)
+        HiveColumnHandle eventTime = HiveColumnHandle.createBaseColumn(
+                "event_time", 1, HiveType.HIVE_LONG, BIGINT, HiveColumnHandle.ColumnType.REGULAR, Optional.of("when"));
+        HiveColumnHandle id = HiveColumnHandle.createBaseColumn(
+                "id", 2, HiveType.HIVE_BINARY, VARBINARY, HiveColumnHandle.ColumnType.REGULAR, Optional.empty());
+        HiveColumnHandle notInSchema = HiveColumnHandle.createBaseColumn(
+                "extra", 3, HiveType.HIVE_INT, INTEGER, HiveColumnHandle.ColumnType.REGULAR, Optional.empty());
+        // A partition column keeps its metastore type even when the schema carries a field of that name
+        HiveColumnHandle partition = HiveColumnHandle.createBaseColumn(
+                "dt", -1, HiveType.HIVE_DATE, DATE, HiveColumnHandle.ColumnType.PARTITION_KEY, Optional.empty());
+        HiveColumnHandle path = HiveColumnHandle.pathColumnHandle();
+
+        List<HiveColumnHandle> typed = withSchemaColumnTypes(List.of(recordKey, eventTime, id, notInSchema, partition, path), tableSchema, TYPE_MAPPER);
+
+        assertThat(typed).hasSize(6);
+        assertThat(typed.get(0)).isEqualTo(recordKey);
+        // The data columns take the mapper's type and keep the metastore's name, index, comment and Hive type
+        assertThat(typed.get(1)).isEqualTo(HiveColumnHandle.createBaseColumn(
+                "event_time", 1, HiveType.HIVE_LONG, TIMESTAMP_TZ_MICROS, HiveColumnHandle.ColumnType.REGULAR, Optional.of("when")));
+        assertThat(typed.get(2)).isEqualTo(HiveColumnHandle.createBaseColumn(
+                "id", 2, HiveType.HIVE_BINARY, UuidType.UUID, HiveColumnHandle.ColumnType.REGULAR, Optional.empty()));
+        assertThat(typed.get(3)).isSameAs(notInSchema);
+        assertThat(typed.get(4)).isSameAs(partition);
+        assertThat(typed.get(5)).isSameAs(path);
+    }
+
+    @Test
+    public void testWithSchemaColumnTypesPrefersTheExactFieldName()
+    {
+        // Fields that differ by case only: the one of the handle's exact name types it, whatever the schema order
+        HoodieSchema tableSchema = HoodieSchema.createRecord("rec", null, null, List.of(
+                HoodieSchemaField.of("Foo", HoodieSchema.create(HoodieSchemaType.LONG), null, null),
+                HoodieSchemaField.of("foo", HoodieSchema.create(HoodieSchemaType.STRING), null, null),
+                HoodieSchemaField.of("Bar", HoodieSchema.create(HoodieSchemaType.LONG), null, null),
+                HoodieSchemaField.of("BAR", HoodieSchema.create(HoodieSchemaType.STRING), null, null)));
+        HiveColumnHandle foo = HiveColumnHandle.createBaseColumn(
+                "foo", 0, HiveType.HIVE_INT, INTEGER, HiveColumnHandle.ColumnType.REGULAR, Optional.empty());
+        HiveColumnHandle bar = HiveColumnHandle.createBaseColumn(
+                "bar", 1, HiveType.HIVE_INT, INTEGER, HiveColumnHandle.ColumnType.REGULAR, Optional.empty());
+
+        List<HiveColumnHandle> typed = withSchemaColumnTypes(List.of(foo, bar), tableSchema, TYPE_MAPPER);
+
+        assertThat(typed.get(0).getType()).isEqualTo(VARCHAR);
+        // No field is named exactly 'bar', so the first one that matches without case types it
+        assertThat(typed.get(1).getType()).isEqualTo(BIGINT);
+    }
+
+    @Test
+    public void testWithSchemaColumnTypesRejectsFieldsWithoutATrinoType()
+    {
+        HoodieSchema tableSchema = HoodieSchema.createRecord("rec", null, null, List.of(
+                HoodieSchemaField.of("u", HoodieSchema.createUnion(HoodieSchema.create(HoodieSchemaType.INT), HoodieSchema.create(HoodieSchemaType.STRING)), null, null)));
+        HiveColumnHandle handle = HiveColumnHandle.createBaseColumn(
+                "u", 0, HiveType.HIVE_STRING, VARCHAR, HiveColumnHandle.ColumnType.REGULAR, Optional.empty());
+
+        // Failing the query keeps the column visible rather than silently dropping it
+        assertThatThrownBy(() -> withSchemaColumnTypes(List.of(handle), tableSchema, TYPE_MAPPER))
+                .isInstanceOf(TrinoException.class)
+                .hasMessageContaining("Trino has no union type");
     }
 
     @Test
@@ -288,6 +418,25 @@ class TestHudiUtilColumnHandles
         assertThat(usesNonProjectionCompatibleMerger(resolved.getLeft(), resolved.getRight(), "")).isFalse();
     }
 
+    @Test
+    public void testMetadataHiveTypeFallbacks()
+    {
+        // Types Hive can declare translate as they are
+        assertThat(toMetadataHiveType(BIGINT)).isEqualTo(HiveType.HIVE_LONG);
+        assertThat(toMetadataHiveType(new ArrayType(REAL))).isEqualTo(HiveType.valueOf("array<float>"));
+        // Types it cannot fall back to what a Hive sync declares for them, at any depth
+        assertThat(toMetadataHiveType(TIMESTAMP_TZ_MILLIS)).isEqualTo(HiveType.HIVE_TIMESTAMP);
+        assertThat(toMetadataHiveType(TIMESTAMP_TZ_MICROS)).isEqualTo(HiveType.HIVE_TIMESTAMP);
+        assertThat(toMetadataHiveType(TIME_MILLIS)).isEqualTo(HiveType.HIVE_INT);
+        assertThat(toMetadataHiveType(TIME_MICROS)).isEqualTo(HiveType.HIVE_LONG);
+        assertThat(toMetadataHiveType(UuidType.UUID)).isEqualTo(HiveType.HIVE_STRING);
+        assertThat(toMetadataHiveType(RowType.from(List.of(
+                RowType.field("id", UuidType.UUID),
+                RowType.field("at", new ArrayType(TIME_MICROS)),
+                RowType.field("tags", new MapType(VARCHAR, TIMESTAMP_TZ_MICROS, new TypeOperators()))))))
+                .isEqualTo(HiveType.valueOf("struct<id:string,at:array<bigint>,tags:map<string,timestamp>>"));
+    }
+
     private static void assertColumnHandle(Schema avroSchema, Type expectedType, HiveType expectedHiveType)
     {
         HiveColumnHandle handle = toColumnHandle("col", avroSchema);
@@ -298,6 +447,6 @@ class TestHudiUtilColumnHandles
 
     private static HiveColumnHandle toColumnHandle(String name, Schema avroSchema)
     {
-        return HudiUtil.toColumnHandle(HoodieSchemaField.of(name, HoodieSchema.fromAvroSchema(avroSchema)));
+        return toSchemaTypedColumnHandle(HoodieSchemaField.of(name, HoodieSchema.fromAvroSchema(avroSchema)), TYPE_MAPPER);
     }
 }

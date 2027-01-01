@@ -38,13 +38,16 @@ import java.io.IOException;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.sql.DriverManager;
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.StringJoiner;
 import java.util.function.Function;
 
 import static org.apache.hudi.sync.adb.AdbSyncConfig.ADB_SYNC_JDBC_URL;
@@ -157,8 +160,14 @@ public class HoodieAdbJdbcClient extends HoodieSyncClient {
     }
 
     log.info("Adding partitions to table: {}, partitionNum: {}", tableName, partitionsToAdd.size());
-    String sql = constructAddPartitionsSql(tableName, partitionsToAdd);
-    executeAdbSql(sql);
+    List<String> fields = config.getSplitStrings(META_SYNC_PARTITION_FIELDS);
+    String sql = "alter table " + quoteIdentifier(databaseName) + "." + quoteIdentifier(tableName)
+        + " add if not exists" + getPartitionClause(fields).repeat(partitionsToAdd.size());
+    List<String> parameters = new ArrayList<>(partitionsToAdd.size() * (fields.size() + 1));
+    for (String partition : partitionsToAdd) {
+      parameters.addAll(getPartitionParameters(partition, fields));
+    }
+    executePartitionSql(sql, Collections.singletonList(parameters));
   }
 
   private void executeAdbSql(String sql) {
@@ -297,10 +306,14 @@ public class HoodieAdbJdbcClient extends HoodieSyncClient {
     }
 
     log.info("Changing partitions on table: {}, changedPartitionNum: {}", tableName, changedPartitions.size());
-    List<String> sqlList = constructChangePartitionsSql(tableName, changedPartitions);
-    for (String sql : sqlList) {
-      executeAdbSql(sql);
+    List<String> fields = config.getSplitStrings(META_SYNC_PARTITION_FIELDS);
+    String sql = "alter table " + quoteIdentifier(tableName) + " add if not exists" + getPartitionClause(fields);
+    List<List<String>> parameterSets = new ArrayList<>(changedPartitions.size());
+    for (String partition : changedPartitions) {
+      parameterSets.add(getPartitionParameters(partition, fields));
     }
+    executeAdbSql("use " + quoteIdentifier(databaseName));
+    executePartitionSql(sql, parameterSets);
   }
 
   @Override
@@ -352,56 +365,42 @@ public class HoodieAdbJdbcClient extends HoodieSyncClient {
     );
   }
 
-  private String constructAddPartitionsSql(String tableName, List<String> partitions) {
-    StringBuilder sqlBuilder = new StringBuilder("alter table `");
-    sqlBuilder.append(databaseName).append("`").append(".`")
-        .append(tableName).append("`").append(" add if not exists ");
-    for (String partition : partitions) {
-      String partitionClause = getPartitionClause(partition);
-      Path partitionPath = HadoopFSUtils.constructAbsolutePathInHadoopPath(config.getString(META_SYNC_BASE_PATH), partition);
-      String fullPartitionPathStr = config.generateAbsolutePathStr(partitionPath);
-      sqlBuilder.append("  partition (").append(partitionClause).append(") location '")
-          .append(fullPartitionPathStr).append("' ");
-    }
-
-    return sqlBuilder.toString();
+  private static String quoteIdentifier(String identifier) {
+    return "`" + identifier.replace("`", "``") + "`";
   }
 
-  private List<String> constructChangePartitionsSql(String tableName, List<String> partitions) {
-    List<String> changePartitions = new ArrayList<>();
-    String useDatabase = "use `" + databaseName + "`";
-    changePartitions.add(useDatabase);
-
-    String alterTable = "alter table `" + tableName + "`";
-    for (String partition : partitions) {
-      String partitionClause = getPartitionClause(partition);
-      Path partitionPath = HadoopFSUtils.constructAbsolutePathInHadoopPath(config.getString(META_SYNC_BASE_PATH), partition);
-      String fullPartitionPathStr = config.generateAbsolutePathStr(partitionPath);
-      String changePartition = alterTable + " add if not exists partition (" + partitionClause
-          + ") location '" + fullPartitionPathStr + "'";
-      changePartitions.add(changePartition);
+  private static String getPartitionClause(List<String> fields) {
+    StringJoiner clause = new StringJoiner(",", " partition (", ") location ?");
+    for (String field : fields) {
+      clause.add(quoteIdentifier(field) + "=?");
     }
-
-    return changePartitions;
+    return clause.toString();
   }
 
-  /**
-   * Generate Hive Partition from partition values.
-   *
-   * @param partition Partition path
-   * @return partition clause
-   */
-  private String getPartitionClause(String partition) {
+  private List<String> getPartitionParameters(String partition, List<String> partitionFields) {
     List<String> partitionValues = partitionValueExtractor.extractPartitionValuesInPath(partition);
-    ValidationUtils.checkArgument(config.getSplitStrings(META_SYNC_PARTITION_FIELDS).size() == partitionValues.size(),
-        "Partition key parts " + config.getSplitStrings(META_SYNC_PARTITION_FIELDS)
+    ValidationUtils.checkArgument(partitionFields.size() == partitionValues.size(),
+        () -> "Partition key parts " + partitionFields
             + " does not match with partition values " + partitionValues + ". Check partition strategy. ");
-    List<String> partBuilder = new ArrayList<>();
-    for (int i = 0; i < config.getSplitStrings(META_SYNC_PARTITION_FIELDS).size(); i++) {
-      partBuilder.add(config.getSplitStrings(META_SYNC_PARTITION_FIELDS).get(i) + "='" + partitionValues.get(i) + "'");
-    }
 
-    return String.join(",", partBuilder);
+    Path partitionPath = HadoopFSUtils.constructAbsolutePathInHadoopPath(config.getString(META_SYNC_BASE_PATH), partition);
+    List<String> parameters = new ArrayList<>(partitionValues.size() + 1);
+    parameters.addAll(partitionValues);
+    parameters.add(config.generateAbsolutePathStr(partitionPath));
+    return parameters;
+  }
+
+  private void executePartitionSql(String sql, List<List<String>> parameterSets) {
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      for (List<String> parameters : parameterSets) {
+        for (int i = 0; i < parameters.size(); i++) {
+          stmt.setString(i + 1, parameters.get(i));
+        }
+        stmt.execute();
+      }
+    } catch (SQLException e) {
+      throw new HoodieException("Fail to execute sql: " + sql, e);
+    }
   }
 
   private String constructShowPartitionSql(String tableName) {

@@ -19,6 +19,7 @@
 package org.apache.hudi.io;
 
 import org.apache.hudi.client.WriteStatus;
+import org.apache.hudi.common.NativeTableFormat;
 import org.apache.hudi.common.config.RecordMergeMode;
 import org.apache.hudi.common.config.TypedProperties;
 import org.apache.hudi.common.engine.HoodieReaderContext;
@@ -29,12 +30,14 @@ import org.apache.hudi.common.model.HoodieFileFormat;
 import org.apache.hudi.common.model.HoodieKey;
 import org.apache.hudi.common.model.HoodieOperation;
 import org.apache.hudi.common.model.HoodieRecord;
+import org.apache.hudi.common.model.HoodieWriteStat;
 import org.apache.hudi.common.model.MetaFieldsMode;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.HoodieTableVersion;
 import org.apache.hudi.common.table.read.HoodieRecordReader;
+import org.apache.hudi.common.table.timeline.versioning.TimelineLayoutVersion;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.collection.ClosableIterator;
 import org.apache.hudi.common.util.collection.ExternalSpillableMap;
@@ -80,6 +83,7 @@ import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -252,6 +256,25 @@ public class TestSortedAndChangeLogMergeHandles {
   }
 
   @Test
+  void testCloseTakesFileSizeFromWriter() throws Exception {
+    HoodieWriteConfig config = config();
+    TestContext context = new TestContext(config);
+    when(context.fileWriter.getWrittenFileSize()).thenReturn(Option.of(42L));
+
+    try (MockedStatic<WriteMarkersFactory> markers = mockStatic(WriteMarkersFactory.class);
+         MockedStatic<HoodieFileWriterFactory> writers = mockStatic(HoodieFileWriterFactory.class)) {
+      context.stubWriters(markers, writers);
+      TestableWriteMergeHandle handle = new TestableWriteMergeHandle(config, context.table, new HashMap<>());
+
+      HoodieWriteStat stat = ((WriteStatus) handle.close().get(0)).getStat();
+
+      verify(context.storage, never()).getPathInfo(any(StoragePath.class));
+      assertEquals(42L, stat.getFileSizeInBytes());
+      assertEquals(42L, stat.getTotalWriteBytes());
+    }
+  }
+
+  @Test
   public void testWriterCloseFailureDoesNotCloseWriterTwice() throws Exception {
     HoodieWriteConfig config = config();
     TestContext context = new TestContext(config);
@@ -377,6 +400,7 @@ public class TestSortedAndChangeLogMergeHandles {
       HoodieTableConfig tableConfig = mock(HoodieTableConfig.class);
       ReaderContextFactory contextFactory = mock(ReaderContextFactory.class);
       when(table.getStorage()).thenReturn(storage);
+      when(fileWriter.getWrittenFileSize()).thenReturn(Option.empty());
       when(table.getConfig()).thenReturn(config);
       when(table.getMetaClient()).thenReturn(metaClient);
       when(table.getBaseFileExtension()).thenReturn(HoodieFileFormat.PARQUET.getFileExtension());
@@ -386,6 +410,7 @@ public class TestSortedAndChangeLogMergeHandles {
       when(metaClient.getBasePath()).thenReturn(new StoragePath("/tmp"));
       when(metaClient.getTableConfig()).thenReturn(tableConfig);
       when(metaClient.getIndexMetadata()).thenReturn(Option.empty());
+      when(metaClient.getTableFormat()).thenReturn(new NativeTableFormat(TimelineLayoutVersion.CURR_LAYOUT_VERSION));
       when(tableConfig.getProps()).thenReturn(new TypedProperties());
       when(tableConfig.getTableVersion()).thenReturn(HoodieTableVersion.TEN);
       when(tableConfig.getMetaFieldsMode()).thenReturn(MetaFieldsMode.ALL);
