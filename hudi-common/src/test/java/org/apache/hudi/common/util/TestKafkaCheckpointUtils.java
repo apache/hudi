@@ -221,6 +221,14 @@ public class TestKafkaCheckpointUtils {
   }
 
   @Test
+  public void testFlinkTopicNamedKafkaCluster() {
+    String previous = "kafka_metadata%3Akafka_cluster%3A0:100;kafka_metadata%3Akafka_cluster%3Akafka_cluster%3A:123";
+    String current = "kafka_metadata%3Akafka_cluster%3A0:115;kafka_metadata%3Akafka_cluster%3Akafka_cluster%3A:123";
+
+    assertEquals(15L, KafkaCheckpointUtils.calculateOffsetDifference(CheckpointFormat.FLINK_KAFKA, previous, current));
+  }
+
+  @Test
   public void testCustomFormatThrows() {
     assertThrows(IllegalArgumentException.class, () ->
         KafkaCheckpointUtils.parseCheckpoint(CheckpointFormat.CUSTOM, "anystring"));

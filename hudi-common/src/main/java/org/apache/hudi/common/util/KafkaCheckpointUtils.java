@@ -41,7 +41,7 @@ import java.util.Map;
  *   Example: "kafka_metadata%3Aevents%3A0:100;kafka_metadata%3Aevents%3A1:200"
  *   Format: "kafka_metadata%3A{topic}%3A{partition}:{offset}" separated by ";"
  *   Used by: Flink streaming connector (stored in HoodieMetadataKey extraMetadata)
- *   Note: Cluster metadata entries (kafka_metadata%3Akafka_cluster%3A...) are skipped
+ *   Note: Cluster metadata entries have an empty partition field and are skipped
  *
  * - PULSAR: "partition:ledgerId:entryId,partition:ledgerId:entryId,..."
  *   Example: "0:123:45,1:234:56"
@@ -269,8 +269,7 @@ public class KafkaCheckpointUtils {
    * The format is produced by {@code StreamerUtil.stringFy()} in hudi-flink.</p>
    *
    * <p>Parsing uses {@code lastIndexOf} to locate the partition and offset from the end
-   * of each entry, consistent with the production parser in
-   * {@code StreamerUtil.parseKafkaOffsets()}.</p>
+   * of each entry.</p>
    *
    * @param checkpointStr Checkpoint string
    * @return Map of partition → offset (cluster metadata entries excluded)
@@ -290,8 +289,8 @@ public class KafkaCheckpointUtils {
         continue;
       }
 
-      // Skip cluster metadata entries (e.g., kafka_metadata%3Akafka_cluster%3Atopic%3A:cluster)
-      if (!entry.contains(":") || entry.contains("kafka_cluster")) {
+      // Cluster metadata has no partition between %3A and ':'. A topic can itself be named kafka_cluster.
+      if (entry.contains("%3A:")) {
         continue;
       }
 
