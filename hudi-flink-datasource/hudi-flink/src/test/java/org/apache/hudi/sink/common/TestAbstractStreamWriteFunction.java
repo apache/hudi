@@ -41,6 +41,7 @@ import org.apache.flink.streaming.api.operators.collect.utils.MockFunctionSnapsh
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.util.Collector;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -70,6 +71,7 @@ class TestAbstractStreamWriteFunction {
 
   private final MockOperatorStateStore stateStore = new MockOperatorStateStore();
   private final HoodieTimeline pendingTimeline = mock(HoodieTimeline.class);
+  private final HoodieTableMetaClient metaClient = mock(HoodieTableMetaClient.class, RETURNS_DEEP_STUBS);
   private final Correspondent correspondent = mock(Correspondent.class);
   private final TestWriteFunction function = new TestWriteFunction(conf);
 
@@ -146,6 +148,40 @@ class TestAbstractStreamWriteFunction {
     verify(correspondent).requestInstantTime(42L, instantRequestPollBudget());
   }
 
+  @Test
+  void testReplaysOnlyBatchesStillPendingAtSnapshot() throws Exception {
+    writeMetadataState().add(WriteMetadataEvent.builder()
+        .taskID(0).checkpointId(41L).instantTime("001")
+        .writeStatus(Collections.emptyList()).bootstrap(true).lastBatch(true).build());
+    when(pendingTimeline.containsInstant("001")).thenReturn(true);
+    initialize(42L, 0);
+    function.snapshotState(new MockFunctionSnapshotContext(43L));
+
+    events.clear();
+    when(pendingTimeline.containsInstant("002")).thenReturn(true);
+    initialize(43L, 0);
+    assertEquals(2, events.size());
+    assertEquals(41L, ((WriteMetadataEvent) events.get(0)).getCheckpointId());
+    assertEquals(42L, ((WriteMetadataEvent) events.get(1)).getCheckpointId());
+
+    when(pendingTimeline.containsInstant("001")).thenReturn(false);
+    when(correspondent.requestInstantTime(anyLong(), anyLong())).thenReturn("003");
+    function.snapshotState(new MockFunctionSnapshotContext(44L));
+    // Check the saved state itself. Filtering on the next restore could otherwise hide stale batches.
+    ListState<WriteMetadataEvent> deferred = stateStore.getListState(
+        new ListStateDescriptor<>("deferred-write-metadata-state", TypeInformation.of(WriteMetadataEvent.class)));
+    List<Long> checkpoints = new ArrayList<>();
+    deferred.get().forEach(event -> checkpoints.add(event.getCheckpointId()));
+    assertEquals(Collections.singletonList(42L), checkpoints);
+
+    events.clear();
+    when(pendingTimeline.containsInstant("003")).thenReturn(true);
+    initialize(44L, 0);
+    assertEquals(2, events.size());
+    assertEquals(42L, ((WriteMetadataEvent) events.get(0)).getCheckpointId());
+    assertEquals(43L, ((WriteMetadataEvent) events.get(1)).getCheckpointId());
+  }
+
   private void initialize(long checkpointId, int attempt) throws Exception {
     RuntimeContext runtimeContext = mock(RuntimeContext.class);
     FunctionInitializationContext context = mock(FunctionInitializationContext.class);
@@ -160,8 +196,8 @@ class TestAbstractStreamWriteFunction {
     try (MockedStatic<StreamerUtil> streamerUtil = mockStatic(StreamerUtil.class);
          MockedStatic<FlinkWriteClients> writeClients = mockStatic(FlinkWriteClients.class);
          MockedStatic<RuntimeContextUtils> runtimeContextUtils = mockStatic(RuntimeContextUtils.class)) {
-      HoodieTableMetaClient metaClient = mock(HoodieTableMetaClient.class, RETURNS_DEEP_STUBS);
       when(metaClient.getActiveTimeline().filterPendingExcludingCompaction()).thenReturn(pendingTimeline);
+      when(metaClient.reloadActiveTimeline().filterPendingExcludingCompaction()).thenReturn(pendingTimeline);
       streamerUtil.when(() -> StreamerUtil.createMetaClient(conf)).thenReturn(metaClient);
       writeClients.when(() -> FlinkWriteClients.createWriteClient(conf, runtimeContext)).thenReturn(mock(HoodieFlinkWriteClient.class));
       runtimeContextUtils.when(() -> RuntimeContextUtils.getJobId(runtimeContext)).thenReturn(jobId);
