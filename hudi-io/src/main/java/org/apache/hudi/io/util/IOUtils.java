@@ -315,12 +315,18 @@ public class IOUtils {
   }
 
   /**
+   * Reads from index zero to the limit, without changing the buffer's position or mark.
+   * Buffers without an accessible backing array are copied.
+   *
    * @param byteBuffer {@link ByteBuffer} containing the bytes.
    * @return {@link DataInputStream} based on the byte buffer.
    */
   public static DataInputStream getDataInputStream(ByteBuffer byteBuffer) {
+    if (!byteBuffer.hasArray()) {
+      return new DataInputStream(new ByteArrayInputStream(toBytes(byteBuffer)));
+    }
     return new DataInputStream(new ByteArrayInputStream(
-        byteBuffer.array(), byteBuffer.arrayOffset(), byteBuffer.limit() - byteBuffer.arrayOffset()));
+        byteBuffer.array(), byteBuffer.arrayOffset(), byteBuffer.limit()));
   }
 
   /**
