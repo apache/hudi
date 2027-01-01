@@ -19,7 +19,7 @@
 package org.apache.hudi.common.table.cdc;
 
 /**
- * Here define five cdc infer cases. The different cdc infer case will decide which file will be
+ * Here define six cdc infer cases. The different cdc infer case will decide which file will be
  * used to extract the change data, and how to do this.
  *
  * AS_IS:
@@ -65,6 +65,11 @@ package org.apache.hudi.common.table.cdc;
  *   For this type, it must be a replacecommit, like INSERT_OVERWRITE and DROP_PARTITION. It drops
  *   a whole file group. First we find this file group. Then load this, mark all the records with
  *   `d`, and treat them as the value of `before`. The value of `after` for each record is null.
+ *
+ * BASE_FILE_CONCAT:
+ *   For this type, there must be a base file at the current instant that holds the records of the previous
+ *   base file and the inserted ones, like an INSERT into a small file when duplicates are allowed. Load this,
+ *   keep the records whose `_hoodie_commit_time` is the current instant, and handle them as in BASE_FILE_INSERT.
  */
 public enum HoodieCDCInferenceCase {
 
@@ -72,6 +77,7 @@ public enum HoodieCDCInferenceCase {
   BASE_FILE_INSERT,
   BASE_FILE_DELETE,
   LOG_FILE,
-  REPLACE_COMMIT
+  REPLACE_COMMIT,
+  BASE_FILE_CONCAT
 
 }

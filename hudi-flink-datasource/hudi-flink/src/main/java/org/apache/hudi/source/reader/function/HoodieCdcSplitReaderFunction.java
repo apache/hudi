@@ -195,6 +195,15 @@ public class HoodieCdcSplitReaderFunction extends AbstractSplitReaderFunction {
         String path = new Path(tablePath, fileSplit.getCdcFiles().get(0)).toString();
         return new CdcIterators.AddBaseFileIterator(getBaseFileIterator(path, context.schemaManager));
       }
+      case BASE_FILE_CONCAT: {
+        ValidationUtils.checkState(fileSplit.getCdcFiles() != null && fileSplit.getCdcFiles().size() == 1,
+            "CDC file path should exist and be singleton for BASE_FILE_CONCAT");
+        String path = new Path(tablePath, fileSplit.getCdcFiles().get(0)).toString();
+        MergeOnReadInputSplit inputSplit = CdcIterators.concatBaseFile2Split(
+            tablePath, path, fileSplit.getInstant(), maxCompactionMemoryInBytes);
+        return new CdcIterators.AddBaseFileIterator(
+            createFileSliceReader(inputSplit, context, requiredSchema, false).getClosableIterator());
+      }
       case BASE_FILE_DELETE: {
         ValidationUtils.checkState(fileSplit.getBeforeFileSlice().isPresent(),
             "Before file slice should exist for BASE_FILE_DELETE");
@@ -257,7 +266,7 @@ public class HoodieCdcSplitReaderFunction extends AbstractSplitReaderFunction {
   /** Reads the full-schema before/after image for a file slice (emitDelete=false). */
   private ClosableIterator<RowData> getFileSliceIterator(MergeOnReadInputSplit split, SplitReadContext context) {
     try {
-      return createFileSliceReader(split, context, false).getClosableIterator();
+      return createFileSliceReader(split, context, getTableSchema(), false).getClosableIterator();
     } catch (IOException e) {
       throw new HoodieIOException("Failed to create file slice iterator for split: " + split, e);
     }
@@ -267,16 +276,20 @@ public class HoodieCdcSplitReaderFunction extends AbstractSplitReaderFunction {
   private ClosableIterator<HoodieRecord<RowData>> getFileSliceHoodieRecordIterator(
       MergeOnReadInputSplit split, SplitReadContext context) {
     try {
-      return createFileSliceReader(split, context, true).getClosableHoodieRecordIterator();
+      return createFileSliceReader(split, context, getTableSchema(), true).getClosableHoodieRecordIterator();
     } catch (IOException e) {
       throw new HoodieIOException("Failed to create Hoodie record iterator for split: " + split, e);
     }
   }
 
-  private HoodieRecordReader<RowData> createFileSliceReader(MergeOnReadInputSplit split, SplitReadContext context, boolean emitDelete) {
-    HoodieSchema schema = HoodieSchemaCache.intern(HoodieSchema.parse(tableState.getTableSchema()));
+  private HoodieSchema getTableSchema() {
+    return HoodieSchemaCache.intern(HoodieSchema.parse(tableState.getTableSchema()));
+  }
+
+  private HoodieRecordReader<RowData> createFileSliceReader(
+      MergeOnReadInputSplit split, SplitReadContext context, HoodieSchema requestedSchema, boolean emitDelete) {
     return FormatUtils.createRecordReader(context.tableState.get(), getStorage(), getWriteConfig(), context.schemaManager,
-        buildFileSlice(split), schema, schema, split.getLatestCommit(), FlinkOptions.REALTIME_PAYLOAD_COMBINE,
+        buildFileSlice(split), getTableSchema(), requestedSchema, split.getLatestCommit(), FlinkOptions.REALTIME_PAYLOAD_COMBINE,
         emitDelete, predicates, split.getInstantRange());
   }
 

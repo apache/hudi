@@ -105,8 +105,8 @@ class TestCdcVectorRead {
       for (boolean sourceV2 : new boolean[] {false, true}) {
         for (HoodieTableType tableType : HoodieTableType.values()) {
           for (HoodieCDCInferenceCase inference : Arrays.asList(
-              HoodieCDCInferenceCase.BASE_FILE_INSERT, HoodieCDCInferenceCase.BASE_FILE_DELETE,
-              HoodieCDCInferenceCase.REPLACE_COMMIT)) {
+              HoodieCDCInferenceCase.BASE_FILE_INSERT, HoodieCDCInferenceCase.BASE_FILE_CONCAT,
+              HoodieCDCInferenceCase.BASE_FILE_DELETE, HoodieCDCInferenceCase.REPLACE_COMMIT)) {
             for (int vectorColumns = 0; vectorColumns <= 2; vectorColumns++) {
               cases.add(Arguments.of(format, sourceV2, tableType, inference, vectorColumns));
             }
@@ -163,10 +163,12 @@ class TestCdcVectorRead {
     try (HoodieRowDataFileWriter writer = (HoodieRowDataFileWriter) (format == HoodieFileFormat.PARQUET
         ? factory.newParquetFileWriter(INSTANT, path, FlinkWriteClients.getHoodieClientConfig(conf), schema, mock(TaskContextSupplier.class))
         : factory.newLanceFileWriter(INSTANT, path, FlinkWriteClients.getHoodieClientConfig(conf), schema, mock(TaskContextSupplier.class)))) {
-      for (int i = 0; i < 2; i++) {
+      // A concatenated base file also holds a record of an earlier commit, which the reader has to leave out.
+      int numRows = inference == HoodieCDCInferenceCase.BASE_FILE_CONCAT ? 3 : 2;
+      for (int i = 0; i < numRows; i++) {
         StringData id = StringData.fromString("id" + i);
         writer.writeRow(id.toString(), GenericRowData.of(
-            StringData.fromString(INSTANT), StringData.fromString("seq" + i), id,
+            StringData.fromString(i < 2 ? INSTANT : "20260909000000000"), StringData.fromString("seq" + i), id,
             StringData.fromString(""), StringData.fromString(path.getName()), id,
             i == 0 ? new GenericArrayData(new float[] {1.25F, 2.5F}) : null,
             new GenericArrayData(new double[] {3.5D, 4.5D, 5.5D}),
@@ -178,7 +180,8 @@ class TestCdcVectorRead {
     HoodieCDCFileSplit change = new HoodieCDCFileSplit(INSTANT, inference,
         Collections.singletonList(path.getName()), Option.of(slice), Option.empty());
     HoodieCDCFileSplit[] changes = {change};
-    RowKind kind = inference == HoodieCDCInferenceCase.BASE_FILE_INSERT ? RowKind.INSERT : RowKind.DELETE;
+    RowKind kind = inference == HoodieCDCInferenceCase.BASE_FILE_INSERT || inference == HoodieCDCInferenceCase.BASE_FILE_CONCAT
+        ? RowKind.INSERT : RowKind.DELETE;
     List<DataType> fieldTypes = DataTypes.of(rowType).getChildren();
     if (sourceV2) {
       HoodieCdcSplitReaderFunction function = new HoodieCdcSplitReaderFunction(

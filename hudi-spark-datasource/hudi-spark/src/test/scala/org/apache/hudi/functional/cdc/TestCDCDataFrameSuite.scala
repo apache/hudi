@@ -21,18 +21,19 @@ package org.apache.hudi.functional.cdc
 import org.apache.hudi.DataSourceWriteOptions
 import org.apache.hudi.DataSourceWriteOptions.{MOR_TABLE_TYPE_OPT_VAL, PARTITIONPATH_FIELD_OPT_KEY, PRECOMBINE_FIELD_OPT_KEY, RECORDKEY_FIELD_OPT_KEY}
 import org.apache.hudi.QuickstartUtils.getQuickstartWriteConfigs
-import org.apache.hudi.common.model.HoodieRecord
+import org.apache.hudi.common.model.{HoodieRecord, MetaFieldsMode}
 import org.apache.hudi.common.table.{HoodieTableConfig, HoodieTableVersion, TableSchemaResolver}
 import org.apache.hudi.common.table.cdc.{HoodieCDCOperation, HoodieCDCSupplementalLoggingMode}
 import org.apache.hudi.common.table.cdc.HoodieCDCSupplementalLoggingMode.OP_KEY_ONLY
 import org.apache.hudi.common.table.cdc.HoodieCDCUtils.schemaBySupplementalLoggingMode
+import org.apache.hudi.common.table.timeline.HoodieInstant
 import org.apache.hudi.common.testutils.HoodieTestDataGenerator
 import org.apache.hudi.common.testutils.HoodieTestDataGenerator.{deleteRecordsToStrings, recordsToStrings}
-import org.apache.hudi.config.HoodieWriteConfig
+import org.apache.hudi.config.{HoodieCompactionConfig, HoodieWriteConfig}
 import org.apache.hudi.exception.HoodieException
 
 import org.apache.avro.generic.GenericRecord
-import org.apache.spark.sql.{Row, SaveMode}
+import org.apache.spark.sql.{DataFrame, Row, SaveMode}
 import org.apache.spark.sql.types.{ArrayType, DateType, DecimalType, IntegerType, LongType, MapType, StringType, StructField, StructType, TimestampType}
 import org.junit.jupiter.api.Assertions.{assertEquals, assertFalse, assertThrows, assertTrue}
 import org.junit.jupiter.api.Test
@@ -40,6 +41,7 @@ import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.{CsvSource, EnumSource}
 
 import java.time.{Instant, LocalDate}
+import java.util.Properties
 
 import scala.collection.JavaConverters._
 
@@ -1104,5 +1106,181 @@ class TestCDCDataFrameSuite extends HoodieCDCTestBase {
     assertEquals(
       """{"_row_key":"1","timestamp":2,"amt":9.99,"d":"2026-10-13","ts":"2026-10-13T17:00:00.123456Z"}""",
       updateRow.getString(1))
+  }
+
+  /**
+   * With duplicate inserts allowed, an insert into a small file writes a new version of the file that holds the
+   * existing records and the new ones, without a cdc log. Only the new ones are changes of that commit.
+   */
+  @ParameterizedTest
+  @CsvSource(Array(
+    "COPY_ON_WRITE,data_before_after", "MERGE_ON_READ,data_before_after",
+    "COPY_ON_WRITE,data_before", "MERGE_ON_READ,data_before",
+    "COPY_ON_WRITE,op_key_only", "MERGE_ON_READ,op_key_only"))
+  def testInsertIntoExistingBaseFile(tableType: String, loggingMode: String): Unit = {
+    val options = Map(
+      DataSourceWriteOptions.TABLE_TYPE.key -> tableType,
+      HoodieTableConfig.CDC_SUPPLEMENTAL_LOGGING_MODE.key -> loggingMode,
+      HoodieCompactionConfig.INLINE_COMPACT.key -> "false")
+    val insert = DataSourceWriteOptions.INSERT_OPERATION_OPT_VAL
+    val upsert = DataSourceWriteOptions.UPSERT_OPERATION_OPT_VAL
+
+    val commit1 = writeRows(options, insert, ("1", "a", "p1"), ("1", "b", "p2"))
+    val commit2 = writeRows(options, insert, ("2", "c", "p1"))
+    // key 1 exists in p1 already, and key 3 occurs twice
+    val commit3 = writeRows(options, insert, ("1", "d", "p1"), ("3", "e", "p1"), ("3", "f", "p1"))
+    val commit4 = writeRows(options, upsert, ("2", "g", "p1"))
+    val commit5 = writeRows(options, insert, ("4", "h", "p1"), ("4", "i", "p2"))
+    Seq(commit2, commit3).foreach { commit =>
+      val stats = metaClient.getActiveTimeline.readCommitMetadata(commit).getWriteStats
+      assertEquals(1, stats.size())
+      assertTrue(stats.get(0).getNumInserts < stats.get(0).getNumWrites, "The insert should rewrite an existing base file")
+    }
+
+    val commit3Changes = Seq(
+      (commit3.requestedTime, "i", null, image("1", "d", "p1")),
+      (commit3.requestedTime, "i", null, image("3", "e", "p1")),
+      (commit3.requestedTime, "i", null, image("3", "f", "p1")))
+    val allChanges = Seq(
+      (commit1.requestedTime, "i", null, image("1", "a", "p1")),
+      (commit1.requestedTime, "i", null, image("1", "b", "p2")),
+      (commit2.requestedTime, "i", null, image("2", "c", "p1"))) ++ commit3Changes ++ Seq(
+      (commit4.requestedTime, "u", image("2", "c", "p1"), image("2", "g", "p1")),
+      (commit5.requestedTime, "i", null, image("4", "h", "p1")),
+      (commit5.requestedTime, "i", null, image("4", "i", "p2")))
+    assertEquals(allChanges, readChanges(cdcDataFrame("earliest")))
+    assertEquals(commit3Changes, readChanges(cdcDataFrame(commit2.requestedTime, commit3.requestedTime)))
+  }
+
+  /**
+   * The inserted records of a rewritten base file are recognized by their commit time, so the other meta fields are
+   * not needed.
+   */
+  @ParameterizedTest
+  @EnumSource(value = classOf[MetaFieldsMode], names = Array("COMMIT_TIME_ONLY", "COMMIT_TIME_AND_FILE_NAME"))
+  def testInsertIntoExistingBaseFileWithCommitTime(metaFieldsMode: MetaFieldsMode): Unit = {
+    val options = Map(HoodieTableConfig.META_FIELDS_MODE.key -> metaFieldsMode.name)
+    val insert = DataSourceWriteOptions.INSERT_OPERATION_OPT_VAL
+    val commit1 = writeRows(options, insert, ("1", "a", "p1"))
+    val commit2 = writeRows(options, insert, ("2", "b", "p1"))
+
+    assertEquals(
+      Seq((commit1.requestedTime, "i", null, image("1", "a", "p1")), (commit2.requestedTime, "i", null, image("2", "b", "p1"))),
+      readChanges(cdcDataFrame("earliest")))
+  }
+
+  /**
+   * Without commit times, the inserted records of a rewritten base file cannot be recognized. This is a MERGE_ON_READ
+   * table, because Spark rejects every CDC query on a COPY_ON_WRITE table without commit times.
+   */
+  @Test
+  def testInsertIntoExistingBaseFileWithoutCommitTime(): Unit = {
+    val options = Map(
+      DataSourceWriteOptions.TABLE_TYPE.key -> MOR_TABLE_TYPE_OPT_VAL,
+      HoodieTableConfig.META_FIELDS_MODE.key -> MetaFieldsMode.NONE.name)
+    insertKeys(options, Seq("1"))
+    insertKeys(options, Seq("2"))
+
+    assertCDCQueryFails("_hoodie_commit_time is not populated")
+  }
+
+  /**
+   * The statistics of an insert that rewrites a file count the delete-marked records as inserts, so they can equal
+   * those of a new file. Whether such a record removed an existing one is unknown, so the query has to fail.
+   */
+  @ParameterizedTest
+  @CsvSource(Array(
+    "COPY_ON_WRITE,2,1,2", "MERGE_ON_READ,2,1,2",
+    "COPY_ON_WRITE,1,1,1", "COPY_ON_WRITE,1,0,1", "COPY_ON_WRITE,1,1,2"))
+  def testInsertOfDeleteMarkedRecords(tableType: String, numExisting: Int, numNew: Int, numMarked: Int): Unit = {
+    val options = Map(DataSourceWriteOptions.TABLE_TYPE.key -> tableType)
+    // the delete-marked record of the first insert goes into a new file
+    insertKeys(options, Seq("0"), markedKeys = Seq("90"))
+    val existingKeys = (1 until numExisting).map(_.toString)
+    existingKeys.foreach(key => insertKeys(options, Seq(key)))
+    assertEquals("0" +: existingKeys, insertedKeys(cdcDataFrame("earliest")))
+
+    insertKeys(options, (10 until 10 + numNew).map(_.toString), markedKeys = (91 until 91 + numMarked).map(_.toString))
+    assertCDCQueryFails(deleteMarkedRecordsMessage)
+  }
+
+  /**
+   * Without duplicates, an insert removes the existing records that its delete-marked records match. If CDC was off at
+   * that time, there is no cdc log that tells so.
+   */
+  @Test
+  def testInsertOfDeleteMarkedRecordsBeforeEnablingCDC(): Unit = {
+    insertKeys(optionsWithoutCDCAndDuplicates, Seq("1", "2"))
+    insertKeys(optionsWithoutCDCAndDuplicates, Seq("3"), markedKeys = Seq("2"))
+    assertEquals(Seq("1", "3"), spark.read.format("hudi").load(basePath).select("_row_key").collect().map(_.getString(0)).sorted.toSeq)
+
+    enableCDC()
+    assertCDCQueryFails(deleteMarkedRecordsMessage)
+  }
+
+  /**
+   * Without duplicates, an insert updates the existing records with the same keys. If CDC was off at that time, the
+   * updated records must not be returned as inserts.
+   */
+  @Test
+  def testInsertOfExistingKeyBeforeEnablingCDC(): Unit = {
+    insertKeys(optionsWithoutCDCAndDuplicates, Seq("1"))
+    insertKeys(optionsWithoutCDCAndDuplicates, Seq("1", "2"))
+
+    enableCDC()
+    assertCDCQueryFails("There should be a cdc log file.")
+  }
+
+  private val deleteMarkedRecordsMessage = "an insert with delete-marked records rewrote an existing file"
+
+  private val optionsWithoutCDCAndDuplicates = Map(
+    HoodieTableConfig.CDC_ENABLED.key -> "false",
+    HoodieWriteConfig.MERGE_ALLOW_DUPLICATE_ON_INSERTS_ENABLE.key -> "false")
+
+  private def enableCDC(): Unit = {
+    val cdcProps = new Properties()
+    cdcProps.put(HoodieTableConfig.CDC_ENABLED.key, "true")
+    HoodieTableConfig.update(metaClient.getStorage, metaClient.getMetaPath, cdcProps)
+  }
+
+  private def assertCDCQueryFails(expectedMessage: String): Unit = {
+    val exception = assertThrows(classOf[HoodieException], () => cdcDataFrame("earliest").collect())
+    assertTrue(exception.getMessage.contains(expectedMessage), exception.getMessage)
+  }
+
+  private def insertKeys(options: Map[String, String], keys: Seq[String], markedKeys: Seq[String] = Seq.empty): Unit = {
+    writeData(options, DataSourceWriteOptions.INSERT_OPERATION_OPT_VAL,
+      spark.createDataFrame((keys.map((_, false)) ++ markedKeys.map((_, true))).map { case (key, marked) => (key, "p1", 1L, marked) })
+        .toDF("_row_key", "partition", "timestamp", HoodieRecord.HOODIE_IS_DELETED_FIELD))
+  }
+
+  private def insertedKeys(cdcData: DataFrame): Seq[String] = {
+    cdcData.where("op = 'i'").selectExpr("get_json_object(after, '$._row_key')").collect().map(_.getString(0)).sorted.toSeq
+  }
+
+  private def writeRows(options: Map[String, String], operation: String, rows: (String, String, String)*): HoodieInstant = {
+    writeData(options, operation, spark.createDataFrame(rows.map { case (key, name, partition) => (key, name, partition, 1L) })
+      .toDF("_row_key", "name", "partition", "timestamp"))
+  }
+
+  private def writeData(options: Map[String, String], operation: String, data: DataFrame): HoodieInstant = {
+    data.coalesce(1)
+      .write.format("hudi")
+      .options(commonOpts ++ options)
+      .option(DataSourceWriteOptions.OPERATION.key, operation)
+      .mode(SaveMode.Append)
+      .save(basePath)
+    metaClient = createMetaClient(spark, basePath)
+    metaClient.getCommitsTimeline.lastInstant().get()
+  }
+
+  private def image(key: String, name: String, partition: String): String =
+    s"""{"_row_key":"$key","name":"$name","partition":"$partition","timestamp":1}"""
+
+  private def readChanges(cdcData: DataFrame): Seq[(String, String, String, String)] = {
+    cdcData.select("ts_ms", "op", "before", "after").collect()
+      .map(row => (row.getString(0), row.getString(1), row.getString(2), row.getString(3)))
+      .sortBy { case (commitTime, _, _, after) => (commitTime, after) }
+      .toSeq
   }
 }

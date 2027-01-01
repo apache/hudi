@@ -33,6 +33,7 @@ import org.apache.hudi.common.model.HoodieCommitMetadata;
 import org.apache.hudi.common.model.HoodieLogFile;
 import org.apache.hudi.common.model.HoodieRecordGlobalLocation;
 import org.apache.hudi.common.model.HoodieTableType;
+import org.apache.hudi.common.model.MetaFieldsMode;
 import org.apache.hudi.common.model.OverwriteWithLatestAvroPayload;
 import org.apache.hudi.common.model.PartialUpdateAvroPayload;
 import org.apache.hudi.common.model.WriteConcurrencyMode;
@@ -55,6 +56,7 @@ import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.configuration.FlinkOptions;
 import org.apache.hudi.configuration.HadoopConfigurations;
 import org.apache.hudi.core.io.storage.HoodieAvroHFileReaderImplBase;
+import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.hadoop.fs.RecordingLocalFileSystem;
 import org.apache.hudi.hadoop.fs.RecordingLocalFileSystem.Call;
 import org.apache.hudi.index.HoodieIndex;
@@ -95,6 +97,7 @@ import org.apache.flink.table.catalog.ResolvedSchema;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.data.StringData;
 import org.apache.flink.table.data.TimestampData;
+import org.apache.flink.table.data.binary.BinaryRowData;
 import org.apache.flink.table.expressions.CallExpression;
 import org.apache.flink.table.expressions.FieldReferenceExpression;
 import org.apache.flink.table.expressions.ValueLiteralExpression;
@@ -122,6 +125,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
 import static org.apache.hudi.common.table.timeline.InstantComparison.LESSER_THAN;
@@ -129,12 +133,14 @@ import static org.apache.hudi.common.table.timeline.InstantComparison.compareTim
 import static org.apache.hudi.common.testutils.HoodieTestUtils.INSTANT_FILE_NAME_GENERATOR;
 import static org.apache.hudi.common.util.StringUtils.fromUTF8Bytes;
 import static org.apache.hudi.utils.TestData.insertRow;
+import static org.hamcrest.CoreMatchers.containsString;
 import static org.hamcrest.CoreMatchers.instanceOf;
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -1114,6 +1120,104 @@ public class TestInputFormat {
     assertThat(commits.size(), is(3));
 
     testReadChangelogInternal(commits);
+  }
+
+  /**
+   * Insert clustering appends the new records to the ones in the existing base file, without a cdc log.
+   * Only the new ones are changes of that commit.
+   */
+  @Test
+  void testReadChangelogOfInsertClustering() throws Exception {
+    beforeEach(HoodieTableType.COPY_ON_WRITE, twoMiniBatchesOptions());
+    List<RowData> inserts1 = insertRows("Danny", 5);
+    List<RowData> inserts2 = insertRows("Stephen", 5);
+
+    TestData.writeData(inserts1, 1, conf);
+    String commit1 = latestCompletionTime();
+    TestData.writeData(inserts2, 1, conf);
+    String commit2 = latestCompletionTime();
+
+    List<RowData> allInserts = new ArrayList<>(inserts1);
+    allInserts.addAll(inserts2);
+    assertChangelog(commit1, allInserts);
+    assertChangelog(commit2, inserts2);
+  }
+
+  /**
+   * Insert clustering does not write the DELETE rows. They must not hide the new records of a new file, and the read
+   * has to fail when they went into an existing file.
+   */
+  @Test
+  void testReadChangelogOfInsertClusteringWithDeletes() throws Exception {
+    beforeEach(HoodieTableType.COPY_ON_WRITE, twoMiniBatchesOptions());
+    List<RowData> inserts = insertRows("Danny", 4);
+    BinaryRowData delete = insertRow(StringData.fromString("id1"), StringData.fromString("Danny"), 23,
+        TimestampData.fromEpochMillis(4), StringData.fromString("par1"));
+    delete.setRowKind(RowKind.DELETE);
+    List<RowData> insertsAndDelete = new ArrayList<>(inserts);
+    insertsAndDelete.add(delete);
+
+    TestData.writeData(insertsAndDelete, 1, conf);
+    assertChangelog(latestCompletionTime(), inserts);
+
+    TestData.writeData(insertsAndDelete, 1, conf);
+    conf.set(FlinkOptions.READ_START_COMMIT, latestCompletionTime());
+    HoodieException exception = assertThrows(HoodieException.class, () -> readData(getTableSource(conf).getInputFormat()));
+    assertThat(exception.getMessage(), containsString("an insert with delete-marked records rewrote an existing file"));
+  }
+
+  /**
+   * The new records are recognized by their commit time, so the read has to fail when the table does not store it.
+   */
+  @ParameterizedTest
+  @EnumSource(value = MetaFieldsMode.class, names = {"NONE", "FILE_NAME_ONLY"})
+  void testReadChangelogOfInsertClusteringRequiresCommitTime(MetaFieldsMode mode) throws Exception {
+    Map<String, String> options = insertClusteringOptions();
+    options.put(HoodieTableConfig.META_FIELDS_MODE.key(), mode.name());
+    beforeEach(HoodieTableType.COPY_ON_WRITE, options);
+
+    TestData.writeData(TestData.DATA_SET_SINGLE_INSERT, conf);
+    TestData.writeData(TestData.DATA_SET_SINGLE_INSERT, conf);
+
+    conf.set(FlinkOptions.READ_START_COMMIT, latestCompletionTime());
+    HoodieException exception = assertThrows(HoodieException.class, () -> readData(getTableSource(conf).getInputFormat()));
+    assertThat(exception.getMessage(), containsString("Cannot tell the inserted records"));
+  }
+
+  private String latestCompletionTime() {
+    return StreamerUtil.createMetaClient(conf).getCommitsTimeline().lastInstant().get().getCompletionTime();
+  }
+
+  private static List<RowData> insertRows(String name, int num) {
+    return IntStream.range(0, num).mapToObj(i -> insertRow(StringData.fromString("id1"), StringData.fromString(name), 23,
+        TimestampData.fromEpochMillis(i), StringData.fromString("par1"))).collect(Collectors.toList());
+  }
+
+  private static Map<String, String> twoMiniBatchesOptions() {
+    Map<String, String> options = insertClusteringOptions();
+    // Each row fits on one page; the fourth row must flush the first three, so a commit writes two mini-batches.
+    options.put(FlinkOptions.WRITE_MEMORY_SEGMENT_PAGE_SIZE.key(), "64");
+    options.put(FlinkOptions.WRITE_TASK_MAX_SIZE.key(), String.valueOf(200.0 + 3 * 64.0 / (1024 * 1024)));
+    return options;
+  }
+
+  private static Map<String, String> insertClusteringOptions() {
+    Map<String, String> options = new HashMap<>();
+    options.put(FlinkOptions.QUERY_TYPE.key(), FlinkOptions.QUERY_TYPE_INCREMENTAL);
+    options.put(FlinkOptions.CDC_ENABLED.key(), "true");
+    options.put(FlinkOptions.OPERATION.key(), "insert");
+    options.put(FlinkOptions.INSERT_CLUSTER.key(), "true");
+    return options;
+  }
+
+  private void assertChangelog(String startCompletionTime, List<RowData> expected) throws IOException {
+    conf.set(FlinkOptions.READ_START_COMMIT, startCompletionTime);
+    InputFormat<RowData, ?> inputFormat = getTableSource(conf).getInputFormat();
+    assertThat(inputFormat, instanceOf(CdcInputFormat.class));
+    List<String> actual = readData(inputFormat).stream()
+        .map(row -> TestData.rowDataToString(Collections.singletonList(row))).sorted().collect(Collectors.toList());
+    assertThat(actual, is(expected.stream()
+        .map(row -> TestData.rowDataToString(Collections.singletonList(row))).sorted().collect(Collectors.toList())));
   }
 
   @Test

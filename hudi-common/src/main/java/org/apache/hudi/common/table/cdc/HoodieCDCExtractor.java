@@ -59,6 +59,7 @@ import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
 
 import static org.apache.hudi.common.table.cdc.HoodieCDCInferenceCase.AS_IS;
+import static org.apache.hudi.common.table.cdc.HoodieCDCInferenceCase.BASE_FILE_CONCAT;
 import static org.apache.hudi.common.table.cdc.HoodieCDCInferenceCase.BASE_FILE_DELETE;
 import static org.apache.hudi.common.table.cdc.HoodieCDCInferenceCase.BASE_FILE_INSERT;
 import static org.apache.hudi.common.table.cdc.HoodieCDCInferenceCase.LOG_FILE;
@@ -303,6 +304,21 @@ public class HoodieCDCExtractor {
           );
           FileSlice beforeFileSlice = new FileSlice(fileGroupId, writeStat.getPrevCommit(), beforeBaseFile, Collections.emptyList());
           cdcFileSplit = new HoodieCDCFileSplit(instantTs, BASE_FILE_DELETE, new ArrayList<>(), Option.of(beforeFileSlice), Option.empty());
+        } else if (operation == WriteOperationType.INSERT && writeStat.getNumUpdateWrites() == 0L
+            && !HoodieWriteStat.NULL_COMMIT.equals(writeStat.getPrevCommit())) {
+          // the new records were added to the ones of the previous base file.
+          if (!metaClient.getTableConfig().isCommitTimePopulated()) {
+            throw new HoodieException("Cannot tell the inserted records in " + path
+                + " from the existing ones, because _hoodie_commit_time is not populated.");
+          }
+          // a delete-marked record may have removed an existing record, and the new file does not show that.
+          // a file that Flink creates in several mini-batches is new, although its previous commit is this instant.
+          if (writeStat.getNumDeletes() > 0L
+              && (writeStat.getPrevBaseFile() != null || !instantTs.equals(writeStat.getPrevCommit()))) {
+            throw new HoodieException("Cannot extract the changes of " + path
+                + ", because an insert with delete-marked records rewrote an existing file.");
+          }
+          cdcFileSplit = new HoodieCDCFileSplit(instantTs, BASE_FILE_CONCAT, path);
         } else if ((writeStat.getNumUpdateWrites() == 0L && writeStat.getNumWrites() == writeStat.getNumInserts())) {
           // all the records in this file are new.
           cdcFileSplit = new HoodieCDCFileSplit(instantTs, BASE_FILE_INSERT, path);

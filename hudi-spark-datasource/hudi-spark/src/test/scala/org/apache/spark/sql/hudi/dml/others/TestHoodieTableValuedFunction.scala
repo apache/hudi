@@ -415,6 +415,42 @@ class TestHoodieTableValuedFunction extends HoodieSparkSqlTestBase {
     }
   }
 
+  test("Test hudi_table_changes cdc after inserts without primary key") {
+    withTempDir { tmp =>
+      Seq("cow", "mor").foreach { tableType =>
+        val tableName = generateTableName
+        spark.sql(
+          s"""
+             |create table $tableName (
+             |  id int,
+             |  name string
+             |) using hudi
+             |tblproperties (
+             |  type = '$tableType',
+             |  'hoodie.table.cdc.enabled' = 'true',
+             |  'hoodie.table.cdc.supplemental.logging.mode' = 'data_before_after'
+             |)
+             |location '${tmp.getCanonicalPath}/$tableName'
+             |""".stripMargin
+        )
+
+        spark.sql(s"insert into $tableName select 1, 'a'")
+        spark.sql(s"insert into $tableName select 2, 'b'")
+
+        checkAnswer(
+          s"""
+             |select op, before, get_json_object(after, '$$.id'), get_json_object(after, '$$.name')
+             |from hudi_table_changes('$tableName', 'cdc', 'earliest')
+             |order by ts_ms
+             |""".stripMargin
+        )(
+          Seq("i", null, "1", "a"),
+          Seq("i", null, "2", "b")
+        )
+      }
+    }
+  }
+
   test(s"Test hudi_query_timeline") {
     withTempDir { tmp =>
       Seq(

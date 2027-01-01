@@ -124,6 +124,15 @@ public class CdcInputFormat extends MergeOnReadInputFormat {
             "CDC file path should exist and be singleton");
         String path = new Path(tablePath, fileSplit.getCdcFiles().get(0)).toString();
         return new CdcIterators.AddBaseFileIterator(getBaseFileIterator(path));
+      case BASE_FILE_CONCAT:
+        ValidationUtils.checkState(fileSplit.getCdcFiles() != null && fileSplit.getCdcFiles().size() == 1,
+            "CDC file path should exist and be singleton");
+        String concatFilePath = new Path(tablePath, fileSplit.getCdcFiles().get(0)).toString();
+        MergeOnReadInputSplit concatSplit = CdcIterators.concatBaseFile2Split(
+            tablePath, concatFilePath, fileSplit.getInstant(), maxCompactionMemoryInBytes);
+        return new CdcIterators.AddBaseFileIterator(getSplitRowIterator(
+            concatSplit, HoodieSchema.parse(tableState.getTableSchema()), HoodieSchema.parse(tableState.getRequiredSchema()),
+            FlinkOptions.REALTIME_PAYLOAD_COMBINE, false));
       case BASE_FILE_DELETE:
         ValidationUtils.checkState(fileSplit.getBeforeFileSlice().isPresent(),
             "Before file slice should exist");

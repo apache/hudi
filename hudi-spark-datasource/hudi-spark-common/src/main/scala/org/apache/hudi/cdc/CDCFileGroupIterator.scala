@@ -27,7 +27,7 @@ import org.apache.hudi.common.config.{HoodieCommonConfig, HoodieMemoryConfig, Ho
 import org.apache.hudi.common.config.HoodieCommonConfig.{DISK_MAP_BITCASK_COMPRESSION_ENABLED, SPILLABLE_DISK_MAP_TYPE}
 import org.apache.hudi.common.config.HoodieMemoryConfig.SPILLABLE_MAP_BASE_PATH
 import org.apache.hudi.common.fs.FSUtils
-import org.apache.hudi.common.model.{FileSlice, HoodieLogFile, HoodieRecordMerger}
+import org.apache.hudi.common.model.{FileSlice, HoodieLogFile, HoodieRecord, HoodieRecordMerger}
 import org.apache.hudi.common.model.HoodieRecordMerger.PAYLOAD_BASED_MERGE_STRATEGY_UUID
 import org.apache.hudi.common.schema.{HoodieSchema, HoodieSchemaUtils}
 import org.apache.hudi.common.schema.internal.InternalSchema
@@ -179,7 +179,7 @@ class CDCFileGroupIterator(split: HoodieCDCFileGroupSplit,
 
   /**
    * Two cases will use this to iterator the records:
-   * 1) extract the change data from the base file directly, including 'BASE_FILE_INSERT' and 'BASE_FILE_DELETE'.
+   * 1) extract the change data from the base file directly, including 'BASE_FILE_INSERT', 'BASE_FILE_CONCAT' and 'BASE_FILE_DELETE'.
    * 2) when the type of cdc file is 'REPLACE_COMMIT',
    * use this to trace the records that are converted from the '[[beforeImageRecords]]
    */
@@ -267,7 +267,7 @@ class CDCFileGroupIterator(split: HoodieCDCFileGroupSplit,
       false
     } else {
       currentCDCFileSplit.getCdcInferCase match {
-        case BASE_FILE_INSERT | BASE_FILE_DELETE | REPLACE_COMMIT =>
+        case BASE_FILE_INSERT | BASE_FILE_CONCAT | BASE_FILE_DELETE | REPLACE_COMMIT =>
           if (recordIter.hasNext && loadNext()) {
             true
           } else {
@@ -305,7 +305,7 @@ class CDCFileGroupIterator(split: HoodieCDCFileGroupSplit,
   def loadNext(): Boolean = {
     var loaded = false
     currentCDCFileSplit.getCdcInferCase match {
-      case BASE_FILE_INSERT =>
+      case BASE_FILE_INSERT | BASE_FILE_CONCAT =>
         val originRecord = recordIter.next()
         recordToLoad.update(3, convertBufferedRecordToJsonString(originRecord))
         loaded = true
@@ -388,7 +388,7 @@ class CDCFileGroupIterator(split: HoodieCDCFileGroupSplit,
       currentInstant = split.getInstant
       currentCDCFileSplit = split
       currentCDCFileSplit.getCdcInferCase match {
-        case BASE_FILE_INSERT =>
+        case BASE_FILE_INSERT | BASE_FILE_CONCAT =>
           assert(currentCDCFileSplit.getCdcFiles != null && currentCDCFileSplit.getCdcFiles.size() == 1)
           val absCDCPath = new StoragePath(basePath, currentCDCFileSplit.getCdcFiles.get(0))
           val fileStatus = storage.getPathInfo(absCDCPath)
@@ -412,7 +412,13 @@ class CDCFileGroupIterator(split: HoodieCDCFileGroupSplit,
               baseFileReader.read(pf, originTableSchema.structTypeSchema, new StructType(),
                 toJavaOption(originTableSchema.internalSchema), Seq.empty, conf, tableSchemaOpt)
           }
-          recordIter = baseRows
+          val insertedRows = if (split.getCdcInferCase == BASE_FILE_CONCAT) {
+            val commitTimeOrdinal = originTableSchema.structTypeSchema.fieldIndex(HoodieRecord.COMMIT_TIME_METADATA_FIELD)
+            baseRows.filter(_.getString(commitTimeOrdinal) == currentInstant)
+          } else {
+            baseRows
+          }
+          recordIter = insertedRows
             .map(record => BufferedRecords.fromEngineRecord(record, schema, readerContext.getRecordContext, orderingFieldNames, false))
         case BASE_FILE_DELETE =>
           assert(currentCDCFileSplit.getBeforeFileSlice.isPresent)
@@ -458,7 +464,7 @@ class CDCFileGroupIterator(split: HoodieCDCFileGroupSplit,
    */
   private def resetRecordFormat(): Unit = {
     recordToLoad = currentCDCFileSplit.getCdcInferCase match {
-      case BASE_FILE_INSERT =>
+      case BASE_FILE_INSERT | BASE_FILE_CONCAT =>
         InternalRow.fromSeq(Seq(
           CDC_OPERATION_INSERT, convertToUTF8String(currentInstant),
           null, null))
