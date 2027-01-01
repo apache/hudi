@@ -20,6 +20,8 @@
 package org.apache.hudi.metadata.stats;
 
 import org.apache.hudi.avro.model.HoodieMetadataColumnStats;
+import org.apache.hudi.common.model.HoodieRecord;
+import org.apache.hudi.common.table.HoodieTableVersion;
 import org.apache.hudi.common.util.ValidationUtils;
 import org.apache.hudi.metadata.HoodieIndexVersion;
 
@@ -39,6 +41,11 @@ import static org.apache.hudi.metadata.stats.ValueMetadata.getEmptyValueMetadata
  * NOTE: {@link Comparable} is used as raw-type so that we can handle polymorphism, where
  *        caller apriori is not aware of the type {@link HoodieColumnRangeMetadata} is
  *        associated with
+ *
+ * <p>A null min / max with a known null count means that every value of the column is null. A file
+ * may hold no statistics for a column though (see {@link #createWithoutStats}): the range then has an
+ * unknown null count and no min / max, and its column stats record stores a null null count, which
+ * readers take as missing statistics.
  */
 @SuppressWarnings("rawtype")
 @Value
@@ -57,6 +64,19 @@ public class HoodieColumnRangeMetadata<T extends Comparable> implements Serializ
   @EqualsAndHashCode.Exclude
   @ToString.Exclude
   ValueMetadata valueMetadata;
+
+  /**
+   * Null count of a range without statistics, see {@link #hasStats()}.
+   */
+  public static final long UNKNOWN_NULL_COUNT = -1L;
+
+  /**
+   * Whether the file holds statistics for the column. Without them the column may hold any value: the
+   * range has no min / max, and its null count is unknown.
+   */
+  public boolean hasStats() {
+    return nullCount >= 0;
+  }
 
   public Object getMinValueWrapped() {
     return getValueMetadata().wrapValue(getMinValue());
@@ -80,20 +100,74 @@ public class HoodieColumnRangeMetadata<T extends Comparable> implements Serializ
   }
 
   /**
-   * Converts instance of {@link HoodieMetadataColumnStats} to {@link HoodieColumnRangeMetadata}
+   * The range of a column the file holds no statistics for. For ex, Parquet drops the statistics of a
+   * column chunk whose min and max reach 4 KB together, null count included, and the min / max of a
+   * FLOAT / DOUBLE chunk holding NaN.
+   */
+  public static <T extends Comparable<T>> HoodieColumnRangeMetadata<T> createWithoutStats(String filePath,
+                                                                                          String columnName,
+                                                                                          long valueCount,
+                                                                                          long totalSize,
+                                                                                          long totalUncompressedSize,
+                                                                                          ValueMetadata valueMetadata) {
+    return new HoodieColumnRangeMetadata<>(filePath, columnName, null, null, UNKNOWN_NULL_COUNT, valueCount, totalSize, totalUncompressedSize, valueMetadata);
+  }
+
+  /**
+   * Converts instance of {@link HoodieMetadataColumnStats} to {@link HoodieColumnRangeMetadata}. Statistics with a
+   * null null count, or with {@link #hasUnknownValues unknown values}, give a range without statistics.
    */
   public static HoodieColumnRangeMetadata<Comparable> fromColumnStats(HoodieMetadataColumnStats columnStats) {
     ValueMetadata valueMetadata = ValueMetadata.getValueMetadata(columnStats.getValueType());
+    boolean hasStats = columnStats.getNullCount() != null && !hasUnknownValues(columnStats);
     return HoodieColumnRangeMetadata.<Comparable>create(
         columnStats.getFileName(),
         columnStats.getColumnName(),
         valueMetadata.unwrapValue(columnStats.getMinValue()),
         valueMetadata.unwrapValue(columnStats.getMaxValue()),
-        columnStats.getNullCount(),
+        hasStats ? columnStats.getNullCount() : UNKNOWN_NULL_COUNT,
         columnStats.getValueCount(),
         columnStats.getTotalSize(),
         columnStats.getTotalUncompressedSize(),
         valueMetadata);
+  }
+
+  /**
+   * Whether a column stats record holds no min / max while some values are not null. Writers stored such records
+   * for column chunks Parquet gives no min / max for, for ex INT96 and other types without a column order, or
+   * legacy binary statistics Parquet drops as corrupt. The values are then unknown, the same as for a record with a
+   * null null count, whatever the null count says.
+   */
+  public static boolean hasUnknownValues(HoodieMetadataColumnStats columnStats) {
+    return columnStats.getMinValue() == null && columnStats.getMaxValue() == null
+        && hasUnknownValues(columnStats.getNullCount(), columnStats.getValueCount());
+  }
+
+  /**
+   * Same as {@link #hasUnknownValues(HoodieMetadataColumnStats)} for a record without min / max.
+   */
+  public static boolean hasUnknownValues(@Nullable Long nullCount, @Nullable Long valueCount) {
+    return nullCount != null && valueCount != null && nullCount >= 0 && nullCount < valueCount;
+  }
+
+  /**
+   * Whether readers can use the column stats and partition stats of every column of a table at the given version.
+   * Writers below table version 10 stored statistics that look valid but are not for FLOAT / DOUBLE column chunks
+   * holding NaN (min = max = 0.0) and for chunks Parquet writes no statistics for, for example a string of 4 KB (every
+   * value null). Below version 10, readers thus ignore the statistics of FLOAT, DOUBLE, string and binary columns, but for
+   * those {@link #isMetaColumnWithReliableStats} names. Upgrading a table to version 10 rebuilds the indexes.
+   */
+  public static boolean hasReliableStatsOfAllTypes(HoodieTableVersion tableVersion) {
+    return tableVersion.greaterThanOrEquals(HoodieTableVersion.TEN);
+  }
+
+  /**
+   * Whether the column is a meta column that writers below table version 10 stored right statistics for although it is
+   * a string column. The values of these columns, such as commit times and partition paths, are too short for Parquet
+   * to leave out their statistics. A record key can be long enough, so its column is not one of them.
+   */
+  public static boolean isMetaColumnWithReliableStats(String columnName) {
+    return HoodieRecord.HOODIE_META_COLUMNS.contains(columnName) && !HoodieRecord.RECORD_KEY_METADATA_FIELD.equals(columnName);
   }
 
   @SuppressWarnings("rawtype")
@@ -133,12 +207,16 @@ public class HoodieColumnRangeMetadata<T extends Comparable> implements Serializ
         "Column names should be the same for merging column ranges");
     String filePath = left.getFilePath();
     String columnName = left.getColumnName();
-    T min = minVal(left.getMinValue(), right.getMinValue());
-    T max = maxVal(left.getMaxValue(), right.getMaxValue());
-    long nullCount = left.getNullCount() + right.getNullCount();
     long valueCount = left.getValueCount() + right.getValueCount();
     long totalSize = left.getTotalSize() + right.getTotalSize();
     long totalUncompressedSize = left.getTotalUncompressedSize() + right.getTotalUncompressedSize();
+    if (!left.hasStats() || !right.hasStats()) {
+      // The values of one side are unknown, so are those of the merged range
+      return createWithoutStats(filePath, columnName, valueCount, totalSize, totalUncompressedSize, left.getValueMetadata());
+    }
+    T min = minVal(left.getMinValue(), right.getMinValue());
+    T max = maxVal(left.getMaxValue(), right.getMaxValue());
+    long nullCount = left.getNullCount() + right.getNullCount();
 
     return new HoodieColumnRangeMetadata<>(filePath, columnName, min, max, nullCount, valueCount, totalSize, totalUncompressedSize, left.getValueMetadata());
   }

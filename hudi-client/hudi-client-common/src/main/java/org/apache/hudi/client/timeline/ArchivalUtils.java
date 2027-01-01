@@ -25,15 +25,20 @@ import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
 import org.apache.hudi.common.util.CleanerUtils;
+import org.apache.hudi.common.util.MarkerUtils;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.collection.Pair;
 import org.apache.hudi.config.HoodieWriteConfig;
+import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.table.HoodieTable;
 
 import lombok.extern.slf4j.Slf4j;
 
+import java.io.IOException;
 import java.text.ParseException;
 import java.time.Instant;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 import static org.apache.hudi.common.table.timeline.TimelineUtils.NOT_PARSABLE_TIMESTAMPS;
 import static org.apache.hudi.common.table.timeline.TimelineUtils.parseDateFromInstantTime;
@@ -49,6 +54,24 @@ import static org.apache.hudi.config.HoodieCleanConfig.CLEANER_POLICY;
  */
 @Slf4j
 public class ArchivalUtils {
+
+  /**
+   * Lists the marker directories under the temporary folder of the table once, so that the archival only deletes
+   * the left over marker directories of the archived instants that have one.
+   *
+   * @param metaClient meta client of the table to archive.
+   * @return the instant times owning a marker directory, or {@code Option.empty()} if the temporary folder cannot be
+   * listed, in which case the caller deletes the marker directory of every archived instant.
+   */
+  public static Option<Set<String>> getInstantTimesWithMarkerDir(HoodieTableMetaClient metaClient) {
+    try {
+      return Option.of(MarkerUtils.getAllMarkerDir(new StoragePath(metaClient.getTempFolderPath()), metaClient.getStorage())
+          .stream().map(StoragePath::getName).collect(Collectors.toSet()));
+    } catch (IOException e) {
+      log.warn("Failed to list marker directories under {}", metaClient.getTempFolderPath(), e);
+      return Option.empty();
+    }
+  }
 
   /**
    *  getMinAndMaxInstantsToKeep is used by archival service to find the

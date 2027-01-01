@@ -110,6 +110,13 @@
     <kafka.version>3.4.1</kafka.version>
     <pulsar.version>3.0.2</pulsar.version>
     <tika.version>3.3.2</tika.version>
+    <jcodec.version>0.2.5</jcodec.version>
+    <!-- Video frame decoding: FFmpeg 7.1 through JavaCV. Stay on 1.5.11: its linux-arm64 FFmpeg natives are self-contained,
+         1.5.12's link libva. -->
+    <javacv.version>1.5.11</javacv.version>
+    <javacv.ffmpeg.version>7.1-${javacv.version}</javacv.ffmpeg.version>
+    <whisper.jni.version>1.7.1</whisper.jni.version>
+    <pdfbox.version>3.0.8</pdfbox.version>
     <kafka.connect.api.version>2.5.0</kafka.connect.api.version>
     <kafka.spark3.version>2.8.2</kafka.spark3.version>
     <pulsar.spark.version>${pulsar.spark.scala12.version}</pulsar.spark.version>
@@ -147,8 +154,8 @@
          for local E2E runs; CI's E2E server image is built from trino.sha); the nightly
          pin-advance job refreshes all three, humans merge its bot/trino-pin branch. Keep each
          property on one line: the workflows and scripts/trino/bootstrap_trino.sh read them with sed. -->
-    <trino.version>484-SNAPSHOT</trino.version>
-    <trino.sha>40b70400a8a67dfcc12cd9192e9050ea09b7c995</trino.sha>
+    <trino.version>485-SNAPSHOT</trino.version>
+    <trino.sha>17328825f46ce6f757c5b09f69498cd2b9db35f6</trino.sha>
     <trino.e2e.version>483</trino.e2e.version>
     <hive.exec.classifier>core</hive.exec.classifier>
     <metrics.version>4.1.1</metrics.version>
@@ -166,19 +173,20 @@
     <spark3.version>${spark35.version}</spark3.version>
     <spark4.version>4.0.2</spark4.version>
     <sparkbundle.version></sparkbundle.version>
+    <flink2.3.version>2.3.0</flink2.3.version>
     <flink2.2.version>2.2.1</flink2.2.version>
     <flink2.1.version>2.1.1</flink2.1.version>
     <flink2.0.version>2.0.0</flink2.0.version>
     <flink1.20.version>1.20.1</flink1.20.version>
     <flink1.19.version>1.19.2</flink1.19.version>
     <flink1.18.version>1.18.1</flink1.18.version>
-    <flink.version>${flink2.2.version}</flink.version>
-    <hudi.flink.module>hudi-flink2.2.x</hudi.flink.module>
-    <flink.bundle.version>2.2</flink.bundle.version>
+    <flink.version>${flink2.3.version}</flink.version>
+    <hudi.flink.module>hudi-flink2.3.x</hudi.flink.module>
+    <flink.bundle.version>2.3</flink.bundle.version>
     <!-- This is fixed to match with version from flink-avro -->
     <flink.avro.version>1.11.4</flink.avro.version>
     <flink.format.parquet.version>1.15.2</flink.format.parquet.version>
-    <flink.connector.kafka.version>5.0.0-2.2</flink.connector.kafka.version>
+    <flink.connector.kafka.version>5.1.0-2.3</flink.connector.kafka.version>
     <flink.runtime.artifactId>flink-runtime</flink.runtime.artifactId>
     <flink.table.runtime.artifactId>flink-table-runtime</flink.table.runtime.artifactId>
     <flink.table.planner.artifactId>flink-table-planner_2.12</flink.table.planner.artifactId>
@@ -192,11 +200,13 @@
     <rocksdbjni.version>7.5.3</rocksdbjni.version>
     <spark33.version>3.3.4</spark33.version>
     <spark34.version>3.4.3</spark34.version>
-    <spark35.version>3.5.9</spark35.version>
+    <spark35.version>3.5.10</spark35.version>
     <spark40.version>4.0.2</spark40.version>
     <spark41.version>4.1.1</spark41.version>
     <spark42.version>4.2.0</spark42.version>
-    <datafusion.comet.version>1.1.0</datafusion.comet.version>
+    <datafusion.comet.version>1.2.0</datafusion.comet.version>
+    <spark43.version>4.3.0</spark43.version>
+    <hudi.spark.version.source.dir>src/main/scala-pre-spark4.3</hudi.spark.version.source.dir>
     <hudi.spark.module>hudi-spark3.5.x</hudi.spark.module>
     <hudi.spark.common.module>hudi-spark3-common</hudi.spark.common.module>
     <avro.version>1.11.4</avro.version>
@@ -225,6 +235,12 @@
     <skipUTs>${skipTests}</skipUTs>
     <skipFTs>${skipTests}</skipFTs>
     <skipITs>${skipTests}</skipITs>
+    <!-- Surefire forks per module, expressed per CPU core the way Maven -T is, so a 4-core GitHub
+         runner gets two forks and a 2-core Azure agent gets one; each fork gets the full argLine
+         heap; override with -Dhudi.surefire.forkCount=1 to serialise a module (for example when
+         bisecting a test that depends on shared state), and pass an explicit integer on machines
+         with a single core. -->
+    <hudi.surefire.forkCount>0.5C</hudi.surefire.forkCount>
     <skip.hudi-spark3.unit.tests>${skipTests}</skip.hudi-spark3.unit.tests>
     <skip.hudi-spark4.unit.tests>${skipTests}</skip.hudi-spark4.unit.tests>
     <skipDocker>${skipTests}</skipDocker>
@@ -270,6 +286,11 @@
     <lance.spark.connector.version>0.4.0</lance.spark.connector.version>
     <lance.spark.artifact>lance-spark-3.5_${scala.binary.version}</lance.spark.artifact>
     <lance.skip.tests>false</lance.skip.tests>
+    <!-- Scala SQL suites: one shared SparkContext per JVM with a child session per suite (see HoodieSparkSqlTestBase) -->
+    <hudi.spark.test.sharedSession>false</hudi.spark.test.sharedSession>
+    <!-- Run scalatest suites concurrently (needs hudi.spark.test.sharedSession=true); 0 threads = scalatest's default -->
+    <hudi.scalatest.parallel>false</hudi.scalatest.parallel>
+    <hudi.scalatest.threads>0</hudi.scalatest.threads>
     <vortex.version>0.76.0</vortex.version>
     <vortex.spark.artifact>vortex-spark_${scala.binary.version}</vortex.spark.artifact>
     <vortex.skip.tests>false</vortex.skip.tests>
@@ -477,6 +498,9 @@
                          transitively; KCL 2.x moved to software.amazon.kinesis and stays allowed -->
                     <exclude>com.amazonaws:amazon-kinesis-client</exclude>
                     <exclude>com.amazonaws:amazon-kinesis-deaggregator</exclude>
+                    <!-- NOTE: FFmpeg (LGPL v3+ build) and its Java bindings are not shipped: provided or test scope only -->
+                    <exclude>org.bytedeco:*:*:*:compile</exclude>
+                    <exclude>org.bytedeco:*:*:*:runtime</exclude>
                   </excludes>
                   <includes>
                     <include>org.slf4j:slf4j-simple:*:*:test</include>
@@ -493,6 +517,82 @@
         <groupId>org.jacoco</groupId>
         <artifactId>jacoco-maven-plugin</artifactId>
         <version>${jacoco.version}</version>
+        <executions>
+          <!-- Merged into the prepare-agent execution of each test profile, which has the default id. The agent
+               instruments only Hudi's classes: unrestricted, it instruments every class a test loads, Spark's and
+               Hadoop's included, which slows the Spark tests by about a third and adds nothing to the report. A
+               Hudi class in a package of another project needs Hoodie or Hudi in its name, or an entry here. -->
+          <execution>
+            <id>default</id>
+            <configuration>
+              <includes>
+                <include>org.apache.hudi.*</include>
+                <include>*.hudi.*</include>
+                <include>*Hoodie*</include>
+                <include>*Hudi*</include>
+                <include>org.apache.flink.types.variant.Variant*</include>
+                <include>org.apache.parquet.avro.AvroSchemaConverterWithTimestampNTZ*</include>
+                <include>org.apache.parquet.avro.NativeAvroSchemaConverter*</include>
+                <include>org.apache.parquet.conf.ParquetConfiguration*</include>
+                <include>org.apache.parquet.schema.SchemaRepair*</include>
+                <include>org.apache.spark.sql.BucketPartitionUtils*</include>
+                <include>org.apache.spark.sql.DataFrameUtil*</include>
+                <include>org.apache.spark.sql.ExpressionColumnNodeWrapper*</include>
+                <include>org.apache.spark.sql.FileFormatUtilsForFileGroupReader*</include>
+                <include>org.apache.spark.sql.ResolveInsertionBase*</include>
+                <include>org.apache.spark.sql.Spark3DataFrameUtil*</include>
+                <include>org.apache.spark.sql.Spark4DataFrameUtil*</include>
+                <include>org.apache.spark.sql.adapter.BaseSpark3Adapter*</include>
+                <include>org.apache.spark.sql.adapter.BaseSpark4Adapter*</include>
+                <include>org.apache.spark.sql.adapter.Spark3_3Adapter*</include>
+                <include>org.apache.spark.sql.adapter.Spark3_4Adapter*</include>
+                <include>org.apache.spark.sql.adapter.Spark3_5Adapter*</include>
+                <include>org.apache.spark.sql.adapter.Spark4_0Adapter*</include>
+                <include>org.apache.spark.sql.adapter.Spark4_1Adapter*</include>
+                <include>org.apache.spark.sql.adapter.Spark4_2Adapter*</include>
+                <include>org.apache.spark.sql.avro.AvroDeserializer*</include>
+                <include>org.apache.spark.sql.avro.AvroSerializer*</include>
+                <include>org.apache.spark.sql.avro.IncompatibleSchemaException*</include>
+                <include>org.apache.spark.sql.catalyst.expressions.AttributeEq*</include>
+                <include>org.apache.spark.sql.catalyst.plans.logical.Call*</include>
+                <include>org.apache.spark.sql.catalyst.plans.logical.Compaction*</include>
+                <include>org.apache.spark.sql.catalyst.plans.logical.CreateIndex*</include>
+                <include>org.apache.spark.sql.catalyst.plans.logical.DropIndex*</include>
+                <include>org.apache.spark.sql.catalyst.plans.logical.Index*</include>
+                <include>org.apache.spark.sql.catalyst.plans.logical.NamedArgument*</include>
+                <include>org.apache.spark.sql.catalyst.plans.logical.PositionalArgument*</include>
+                <include>org.apache.spark.sql.catalyst.plans.logical.RefreshIndex*</include>
+                <include>org.apache.spark.sql.catalyst.plans.logical.TimeTravelRelation*</include>
+                <include>org.apache.spark.sql.execution.SQLConfInjectingRDD*</include>
+                <include>org.apache.spark.sql.execution.datasources.SparkColumnarFileReader*</include>
+                <include>org.apache.spark.sql.execution.datasources.SparkParsePartitionUtil*</include>
+                <include>org.apache.spark.sql.execution.datasources.SparkSchemaTransformUtils*</include>
+                <include>org.apache.spark.sql.execution.datasources.lance.SparkLanceReaderBase*</include>
+                <include>org.apache.spark.sql.execution.datasources.orc.SparkOrcReaderBase*</include>
+                <include>org.apache.spark.sql.execution.datasources.parquet.BaseFileReadSchemas*</include>
+                <include>org.apache.spark.sql.execution.datasources.parquet.JavaSerializedValue*</include>
+                <include>org.apache.spark.sql.execution.datasources.parquet.ParquetSchemaEvolutionUtils*</include>
+                <include>org.apache.spark.sql.execution.datasources.parquet.Spark33ParquetReader*</include>
+                <include>org.apache.spark.sql.execution.datasources.parquet.Spark34ParquetReader*</include>
+                <include>org.apache.spark.sql.execution.datasources.parquet.Spark35ParquetReader*</include>
+                <include>org.apache.spark.sql.execution.datasources.parquet.Spark40ParquetReader*</include>
+                <include>org.apache.spark.sql.execution.datasources.parquet.Spark41ParquetReader*</include>
+                <include>org.apache.spark.sql.execution.datasources.parquet.Spark42ParquetReader*</include>
+                <include>org.apache.spark.sql.execution.datasources.parquet.SparkBasicSchemaEvolution*</include>
+                <include>org.apache.spark.sql.execution.datasources.parquet.SparkColumnarBatchSupport*</include>
+                <include>org.apache.spark.sql.execution.datasources.parquet.SparkParquetReaderBase*</include>
+                <include>org.apache.spark.sql.execution.datasources.parquet.SparkParquetReaderBuilder*</include>
+                <include>org.apache.spark.sql.execution.datasources.vortex.SparkVortexReaderBase*</include>
+                <include>org.apache.spark.sql.hive.HiveClientUtils*</include>
+                <include>org.apache.spark.sql.hive.SparkCatalogMetaStoreClient*</include>
+                <include>org.apache.spark.sql.parser.PostProcessor*</include>
+                <include>org.apache.spark.sql.parser.UpperCaseCharStream*</include>
+                <include>org.apache.spark.sql.types.BlobType*</include>
+                <include>org.apache.spark.sql.vectorized.ColumnarBatchUtils*</include>
+              </includes>
+            </configuration>
+          </execution>
+        </executions>
       </plugin>
       <plugin>
         <groupId>io.fabric8</groupId>
@@ -563,12 +663,19 @@
           <version>${maven-surefire-plugin.version}</version>
           <configuration>
             <rerunFailingTestsCount>3</rerunFailingTestsCount>
+            <forkCount>${hudi.surefire.forkCount}</forkCount>
+            <reuseForks>true</reuseForks>
             <argLine>@{argLine}</argLine>
             <trimStackTrace>false</trimStackTrace>
             <systemPropertyVariables>
               <log4j.configurationFile>${surefire-log4j.file}</log4j.configurationFile>
               <lance.skip.tests>${lance.skip.tests}</lance.skip.tests>
               <vortex.skip.tests>${vortex.skip.tests}</vortex.skip.tests>
+              <!-- ZooKeeper 3.5+ starts a Jetty admin server on the fixed port 8080 when a test boots a Curator TestingServer; two surefire forks would collide on it, and TestHoodieClientMultiWriter already sets this per class. -->
+              <zookeeper.admin.enableServer>false</zookeeper.admin.enableServer>
+              <!-- Spark 4.3 compares both analyzers' plans when spark.testing is set, and Hudi's analysis rules
+                   only run in the fixed-point analyzer, which is the only one used unless explicitly enabled. -->
+              <spark.sql.analyzer.singlePassResolver.dualRunWithLegacy>false</spark.sql.analyzer.singlePassResolver.dualRunWithLegacy>
             </systemPropertyVariables>
             <useSystemClassLoader>false</useSystemClassLoader>
             <forkedProcessExitTimeoutInSeconds>30</forkedProcessExitTimeoutInSeconds>
@@ -614,7 +721,13 @@
               <log4j.configurationFile>${surefire-log4j.file}</log4j.configurationFile>
               <lance.skip.tests>${lance.skip.tests}</lance.skip.tests>
               <vortex.skip.tests>${vortex.skip.tests}</vortex.skip.tests>
+              <hudi.spark.test.sharedSession>${hudi.spark.test.sharedSession}</hudi.spark.test.sharedSession>
+              <!-- Spark 4.3 compares both analyzers' plans when spark.testing is set, and Hudi's analysis rules
+                   only run in the fixed-point analyzer, which is the only one used unless explicitly enabled. -->
+              <spark.sql.analyzer.singlePassResolver.dualRunWithLegacy>false</spark.sql.analyzer.singlePassResolver.dualRunWithLegacy>
             </systemProperties>
+            <parallel>${hudi.scalatest.parallel}</parallel>
+            <threadCount>${hudi.scalatest.threads}</threadCount>
           </configuration>
           <executions>
             <execution>
@@ -2048,8 +2161,9 @@
     </dependencies>
   </dependencyManagement>
   <repositories>
+    <!-- Declared explicitly so Central is tried before confluent/jitpack.io (see #18905). -->
     <repository>
-      <id>Maven Central</id>
+      <id>central</id>
       <name>Maven Repository</name>
       <url>https://repo.maven.apache.org/maven2</url>
       <releases>
@@ -2068,16 +2182,6 @@
            a transitive dep of io.confluent:kafka-json-schema-{serializer,provider} (not on Maven Central). -->
       <id>jitpack.io</id>
       <url>https://jitpack.io</url>
-    </repository>
-    <repository>
-      <id>cloudera-repo-releases</id>
-      <url>https://repository.cloudera.com/artifactory/public/</url>
-      <releases>
-        <enabled>true</enabled>
-      </releases>
-      <snapshots>
-        <enabled>false</enabled>
-      </snapshots>
     </repository>
   </repositories>
 
@@ -2178,7 +2282,7 @@
             <configuration combine.self="append">
               <skip>${skipUTs}</skip>
               <forkedProcessExitTimeoutInSeconds>120</forkedProcessExitTimeoutInSeconds>
-              <excludedGroups>functional,functional-b,functional-c</excludedGroups>
+              <excludedGroups>functional,functional-b,functional-c,benchmark</excludedGroups>
               <excludes>
                 <exclude>**/IT*.java</exclude>
                 <exclude>**/testsuite/**/Test*.java</exclude>
@@ -2228,8 +2332,6 @@
             <version>${maven-surefire-plugin.version}</version>
             <configuration combine.self="append">
               <skip>${skipFTs}</skip>
-              <forkCount>1</forkCount>
-              <reuseForks>true</reuseForks>
               <groups>functional</groups>
             </configuration>
           </plugin>
@@ -2276,8 +2378,6 @@
             <version>${maven-surefire-plugin.version}</version>
             <configuration combine.self="append">
               <skip>${skipFTs}</skip>
-              <forkCount>1</forkCount>
-              <reuseForks>true</reuseForks>
               <groups>functional-b</groups>
             </configuration>
           </plugin>
@@ -2324,8 +2424,6 @@
             <version>${maven-surefire-plugin.version}</version>
             <configuration combine.self="append">
               <skip>${skipFTs}</skip>
-              <forkCount>1</forkCount>
-              <reuseForks>true</reuseForks>
               <groups>functional-c</groups>
             </configuration>
           </plugin>
@@ -3095,6 +3193,102 @@
         </property>
       </activation>
     </profile>
+    <profile>
+      <id>spark4.3</id>
+      <properties>
+        <spark4.version>${spark43.version}</spark4.version>
+        <spark.version>${spark4.version}</spark.version>
+        <sparkbundle.version>4.3</sparkbundle.version>
+        <scala13.version>2.13.18</scala13.version>
+        <scala.version>${scala13.version}</scala.version>
+        <scala.binary.version>2.13</scala.binary.version>
+        <hudi.spark.module>hudi-spark4.3.x</hudi.spark.module>
+        <hudi.spark.version.source.dir>src/main/scala-spark4.3</hudi.spark.version.source.dir>
+        <!-- This glob has to include hudi-spark4-common -->
+        <hudi.spark.common.module>hudi-spark4-common</hudi.spark.common.module>
+        <scalatest.version>${scalatest.spark4.version}</scalatest.version>
+        <hadoop.version>3.5.0</hadoop.version>
+        <kafka.version>3.9.2</kafka.version>
+        <hive.storage.version>2.8.1</hive.storage.version>
+        <!-- Spark 4.x ships libthrift 0.16.0 alongside the same Hive 2.3.10 client;
+             keep the Spark-selected version instead of the Spark 3 minimum. See #19680. -->
+        <hive.libthrift.version>0.16.0</hive.libthrift.version>
+        <!-- TODO: Enable lance tests on Spark 4.3 -->
+        <lance.spark.artifact>lance-spark-4.0_2.13</lance.spark.artifact>
+        <lance.skip.tests>true</lance.skip.tests>
+        <!-- NOTE: Some Hudi modules require standalone Parquet/Orc/etc file-format dependency (hudi-hive-sync,
+                   hudi-hadoop-mr, for ex). Since these Hudi modules might be used from w/in the execution engine(s)
+                   bringing these file-formats as dependencies as well, we need to make sure that versions are
+                   synchronized to avoid classpath ambiguity -->
+        <parquet.version>1.17.0</parquet.version>
+        <orc.spark.version>2.3.0</orc.spark.version>
+        <avro.version>1.12.1</avro.version>
+        <antlr.version>4.13.1</antlr.version>
+        <fasterxml.spark4.version>2.21.2</fasterxml.spark4.version>
+        <fasterxml.version>${fasterxml.spark4.version}</fasterxml.version>
+        <fasterxml.jackson.annotation.version>2.21</fasterxml.jackson.annotation.version>
+        <fasterxml.jackson.databind.version>${fasterxml.spark4.version}</fasterxml.jackson.databind.version>
+        <fasterxml.jackson.module.scala.version>${fasterxml.spark4.version}</fasterxml.jackson.module.scala.version>
+        <fasterxml.jackson.dataformat.yaml.version>${fasterxml.spark4.version}
+        </fasterxml.jackson.dataformat.yaml.version>
+        <pulsar.spark.version>${pulsar.spark.scala13.version}</pulsar.spark.version>
+        <glassfish.version>3.1.11</glassfish.version>
+        <log4j2.version>2.25.4</log4j2.version>
+        <slf4j.version>2.0.17</slf4j.version>
+        <!-- Spark 4.2 relocated lz4-java from org.lz4 to at.yawk.lz4 with a newer version;
+             both provide the same net.jpountz.lz4 package so we must use the Spark-provided one
+             to avoid classpath conflicts (the newer version adds LZ4BlockInputStream.newBuilder()) -->
+        <lz4.groupId>at.yawk.lz4</lz4.groupId>
+        <lz4.version>1.11.0</lz4.version>
+        <skip.hudi-spark2.unit.tests>true</skip.hudi-spark2.unit.tests>
+        <skipITs>true</skipITs>
+      </properties>
+      <modules>
+        <module>hudi-spark-datasource/hudi-spark4.3.x</module>
+        <module>hudi-spark-datasource/hudi-spark4-common</module>
+      </modules>
+      <dependencies>
+        <dependency>
+          <groupId>org.slf4j</groupId>
+          <artifactId>slf4j-log4j12</artifactId>
+          <version>${slf4j.version}</version>
+          <scope>test</scope>
+        </dependency>
+        <dependency>
+          <groupId>${hive.groupid}</groupId>
+          <artifactId>hive-storage-api</artifactId>
+          <version>${hive.storage.version}</version>
+        </dependency>
+      </dependencies>
+      <activation>
+        <property>
+          <name>spark4.3</name>
+        </property>
+      </activation>
+    </profile>
+
+    <profile>
+      <id>flink2.3</id>
+      <properties>
+        <flink.version>${flink2.3.version}</flink.version>
+        <hudi.flink.module>hudi-flink2.3.x</hudi.flink.module>
+        <flink.bundle.version>2.3</flink.bundle.version>
+        <flink.connector.kafka.version>5.1.0-2.3</flink.connector.kafka.version>
+        <orc.flink.version>1.5.6</orc.flink.version>
+        <flink.avro.version>1.11.4</flink.avro.version>
+        <flink.format.parquet.version>1.15.2</flink.format.parquet.version>
+        <flink.hadoop.compatibility.artifactId>flink-hadoop-compatibility</flink.hadoop.compatibility.artifactId>
+      </properties>
+      <modules>
+        <module>hudi-flink-datasource/hudi-flink2.3.x</module>
+      </modules>
+      <activation>
+        <activeByDefault>true</activeByDefault>
+        <property>
+          <name>flink2.3</name>
+        </property>
+      </activation>
+    </profile>
 
     <profile>
       <id>flink2.2</id>
@@ -3112,7 +3306,6 @@
         <module>hudi-flink-datasource/hudi-flink2.2.x</module>
       </modules>
       <activation>
-        <activeByDefault>true</activeByDefault>
         <property>
           <name>flink2.2</name>
         </property>
@@ -3329,6 +3522,21 @@
           </plugin>
         </plugins>
       </build>
+    </profile>
+    <!-- Adds the Comet glue module for the native Hudi scan. Requires the
+         Hudi-built Comet artifact in the local repository (see
+         packaging/hudi-spark-native-bundle/comet/build_comet.sh) and an
+         explicit -Ddatafusion.comet.version naming it. -->
+    <profile>
+      <id>comet-hudi-build</id>
+      <activation>
+        <property>
+          <name>comet.hudi.build</name>
+        </property>
+      </activation>
+      <modules>
+        <module>hudi-spark-datasource/hudi-spark-comet</module>
+      </modules>
     </profile>
   </profiles>
 </project>

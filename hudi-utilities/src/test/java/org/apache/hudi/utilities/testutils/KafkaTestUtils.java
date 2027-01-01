@@ -20,32 +20,36 @@ package org.apache.hudi.utilities.testutils;
 
 import org.apache.hudi.common.util.StringUtils;
 
+import lombok.extern.slf4j.Slf4j;
 import org.apache.kafka.clients.admin.AdminClient;
 import org.apache.kafka.clients.admin.AdminClientConfig;
 import org.apache.kafka.clients.admin.Config;
 import org.apache.kafka.clients.admin.ConfigEntry;
 import org.apache.kafka.clients.admin.NewTopic;
+import org.apache.kafka.clients.admin.OffsetSpec;
+import org.apache.kafka.clients.admin.RecordsToDelete;
 import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.clients.producer.ProducerRecord;
+import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.config.ConfigResource;
 import org.apache.kafka.common.errors.TopicExistsException;
 import org.apache.kafka.common.serialization.StringSerializer;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.testcontainers.kafka.ConfluentKafkaContainer;
 import org.testcontainers.utility.DockerImageName;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Properties;
 import java.util.stream.Collectors;
 
 import scala.Tuple2;
 
+@Slf4j
 public class KafkaTestUtils {
-  private static final Logger LOG = LoggerFactory.getLogger(KafkaTestUtils.class);
   private static final DockerImageName KAFKA_IMAGE = DockerImageName.parse("confluentinc/cp-kafka:7.7.1");
   private final List<String> createdTopics = new ArrayList<>();
   private ConfluentKafkaContainer kafkaContainer;
@@ -102,6 +106,25 @@ public class KafkaTestUtils {
     return adminProps;
   }
 
+  /**
+   * Deletes every record now in the first {@code numPartitions} partitions of the topic, as retention would, by
+   * moving each partition's log start offset to its end offset.
+   */
+  public void deleteAllRecords(String topic, int numPartitions) {
+    try (AdminClient adminClient = AdminClient.create(getAdminProps())) {
+      Map<TopicPartition, OffsetSpec> latest = new HashMap<>();
+      for (int partition = 0; partition < numPartitions; partition++) {
+        latest.put(new TopicPartition(topic, partition), OffsetSpec.latest());
+      }
+      Map<TopicPartition, RecordsToDelete> recordsToDelete = new HashMap<>();
+      adminClient.listOffsets(latest).all().get()
+          .forEach((topicPartition, offsetInfo) -> recordsToDelete.put(topicPartition, RecordsToDelete.beforeOffset(offsetInfo.offset())));
+      adminClient.deleteRecords(recordsToDelete).all().get();
+    } catch (Exception e) {
+      throw new RuntimeException(e);
+    }
+  }
+
   public void deleteTopics() {
     if (createdTopics.isEmpty()) {
       return;
@@ -110,7 +133,7 @@ public class KafkaTestUtils {
       adminClient.deleteTopics(createdTopics).all().get();
       createdTopics.clear();
     } catch (Exception e) {
-      LOG.warn("Failed to delete topics: {}", StringUtils.join(createdTopics, ","), e);
+      log.warn("Failed to delete topics: {}", StringUtils.join(createdTopics, ","), e);
     }
   }
 

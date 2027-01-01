@@ -23,7 +23,6 @@ import org.apache.hudi.common.util.hash.BucketIndexUtil;
 import org.apache.hudi.configuration.FlinkOptions;
 import org.apache.hudi.index.bucket.BucketIdentifier;
 import org.apache.hudi.index.bucket.partition.NumBucketsFunction;
-import org.apache.hudi.source.split.HoodieSourceSplit;
 
 import org.apache.flink.configuration.Configuration;
 
@@ -52,10 +51,9 @@ public class HoodieSplitBucketAssigner implements HoodieSplitAssigner {
   }
 
   @Override
-  public int assign(HoodieSourceSplit split) {
-
-    int curBucket = BucketIdentifier.bucketIdFromFileId(split.getFileId());
-    int numBuckets = numBucketsFunction.getNumBuckets(split.getPartitionPath());
-    return this.partitionIndexFunc.apply(numBuckets, split.getPartitionPath(), curBucket);
+  public int assign(int splitNumber, String partitionPath, String fileId) {
+    int curBucket = BucketIdentifier.bucketIdFromFileId(fileId);
+    int numBuckets = numBucketsFunction.getNumBuckets(partitionPath);
+    return this.partitionIndexFunc.apply(numBuckets, partitionPath, curBucket);
   }
 }

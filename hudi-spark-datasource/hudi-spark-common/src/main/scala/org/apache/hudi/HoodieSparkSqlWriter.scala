@@ -17,7 +17,7 @@
 
 package org.apache.hudi
 
-import org.apache.hudi.AutoRecordKeyGenerationUtils.mayBeValidateParamsForAutoGenerationOfRecordKeys
+import org.apache.hudi.AutoRecordKeyGenerationUtils.{mayBeValidateParamsForAutoGenerationOfRecordKeys, shouldAutoGenerateRecordKeys}
 import org.apache.hudi.DataSourceOptionsHelper.fetchMissingWriteConfigsFromTableConfig
 import org.apache.hudi.DataSourceUtils.SparkDataSourceWriteStatusValidator
 import org.apache.hudi.DataSourceWriteOptions._
@@ -29,6 +29,7 @@ import org.apache.hudi.HoodieWriterUtils._
 import org.apache.hudi.client.{HoodieWriteResult, SparkRDDWriteClient}
 import org.apache.hudi.client.common.HoodieSparkEngineContext
 import org.apache.hudi.commit.{DatasetBucketRescaleCommitActionExecutor, DatasetBulkInsertCommitActionExecutor, DatasetBulkInsertOverwriteCommitActionExecutor, DatasetBulkInsertOverwriteTableCommitActionExecutor}
+import org.apache.hudi.common.NativeTableFormat
 import org.apache.hudi.common.config._
 import org.apache.hudi.common.engine.HoodieEngineContext
 import org.apache.hudi.common.fs.FSUtils
@@ -54,11 +55,13 @@ import org.apache.hudi.index.bucket.partition.PartitionBucketIndexUtils
 import org.apache.hudi.keygen.{BaseKeyGenerator, KeyGenUtils, TimestampBasedAvroKeyGenerator, TimestampBasedKeyGenerator}
 import org.apache.hudi.keygen.constant.{ComplexKeyGenEncoding, KeyGeneratorType}
 import org.apache.hudi.keygen.factory.HoodieSparkKeyGeneratorFactory
+import org.apache.hudi.metadata.MetadataPartitionType
 import org.apache.hudi.metrics.Metrics
 import org.apache.hudi.storage.HoodieStorage
 import org.apache.hudi.sync.common.HoodieSyncConfig
 import org.apache.hudi.sync.common.util.SyncUtilHelpers
 import org.apache.hudi.sync.common.util.SyncUtilHelpers.getHoodieMetaSyncException
+import org.apache.hudi.table.action.commit.BaseWriteHelper
 import org.apache.hudi.util.{SparkConfigUtils, SparkKeyGenUtils}
 import org.apache.hudi.util.SparkConfigUtils.getStringWithAltKeys
 
@@ -125,6 +128,14 @@ object HoodieSparkSqlWriter {
    */
   val SQL_MERGE_INTO_WRITES: ConfigProperty[Boolean] =
     ConfigProperty.key("hoodie.internal.sql.merge.into.writes")
+      .defaultValue(false)
+
+  /**
+   * Set for a MERGE INTO that is written as an insert, which fails unless the index finds every record key the table
+   * holds. This config is used for internal purposes.
+   */
+  val SQL_MERGE_INTO_INSERTS: ConfigProperty[Boolean] =
+    ConfigProperty.key("hoodie.internal.sql.merge.into.inserts")
       .defaultValue(false)
 
   /**
@@ -304,6 +315,12 @@ class HoodieSparkSqlWriterInternal {
     val preppedSparkSqlMergeInto = parameters.getOrElse(SPARK_SQL_MERGE_INTO_PREPPED_KEY, "false").toBoolean
     val preppedSparkSqlWrites = parameters.getOrElse(SPARK_SQL_WRITES_PREPPED_KEY, "false").toBoolean
     val preppedWriteOperation = canDoPreppedWrites(hoodieConfig, parameters, operation, sourceDf)
+    if (preppedWriteOperation && tableType == HoodieTableType.MERGE_ON_READ
+      && hoodieConfig.getBooleanOrDefault(HoodieWriteConfig.WRITE_UPDATES_AS_DELETES_AND_INSERTS)) {
+      // The frame can hold a row more than once, or a row another write has replaced since the frame was read, and
+      // each of its records would be split into a delete of that row and an insert
+      throw BaseWriteHelper.keylessTableNotSupported()
+    }
 
     val jsc = new JavaSparkContext(sparkContext)
     if (streamingWritesParamsOpt.map(_.asyncCompactionTriggerFn.isDefined).orElse(Some(false)).get) {
@@ -379,6 +396,12 @@ class HoodieSparkSqlWriterInternal {
           .set(timestampKeyGeneratorConfigs.asJava.asInstanceOf[java.util.Map[String, Object]])
           .setHiveStylePartitioningEnable(hoodieConfig.getBoolean(HIVE_STYLE_PARTITIONING))
           .setUrlEncodePartitioning(hoodieConfig.getBoolean(URL_ENCODE_PARTITIONING))
+          .setTimestampPartitionFractionalSeconds(
+            if (hoodieConfig.contains(HoodieTableConfig.TIMESTAMP_PARTITION_FRACTIONAL_SECONDS)) {
+              hoodieConfig.getBoolean(HoodieTableConfig.TIMESTAMP_PARTITION_FRACTIONAL_SECONDS)
+            } else {
+              null
+            })
           .setPartitionMetafileUseBaseFormat(useBaseFormatMetaFile)
           .setShouldDropPartitionColumns(hoodieConfig.getBooleanOrDefault(HoodieTableConfig.DROP_PARTITION_COLUMNS))
           .setCommitTimezone(timelineTimeZone)
@@ -387,6 +410,7 @@ class HoodieSparkSqlWriterInternal {
           .setRecordMergeMode(RecordMergeMode.getValue(hoodieConfig.getString(HoodieWriteConfig.RECORD_MERGE_MODE)))
           .setMultipleBaseFileFormatsEnabled(hoodieConfig.getBoolean(HoodieTableConfig.MULTIPLE_BASE_FILE_FORMATS_ENABLE))
           .setTableFormat(hoodieConfig.getStringOrDefault(HoodieTableConfig.TABLE_FORMAT))
+          .setTableFormatConfigs(hoodieConfig.getProps)
           .setRecordDeleteFieldAndMarker(parameters.getOrElse(DefaultHoodieRecordPayload.DELETE_KEY, null), parameters.getOrElse(DefaultHoodieRecordPayload.DELETE_MARKER, null))
           .initTable(HadoopFSUtils.getStorageConfWithCopy(sparkContext.hadoopConfiguration), path)
       }
@@ -408,6 +432,12 @@ class HoodieSparkSqlWriterInternal {
 
       var instantTime: String = null
       tableConfig = tableMetaClient.getTableConfig
+      // The key generator follows the layout the table records, including the one a new table was just given,
+      // whatever the write options say: validateTableConfig does not check them under SaveMode.Overwrite
+      val fractionalSecondsKey = HoodieTableConfig.TIMESTAMP_PARTITION_FRACTIONAL_SECONDS.key
+      val fractionalSeconds = tableConfig.getStringOrDefault(HoodieTableConfig.TIMESTAMP_PARTITION_FRACTIONAL_SECONDS)
+      parameters = parameters ++ Map(fractionalSecondsKey -> fractionalSeconds)
+      hoodieConfig.setValue(fractionalSecondsKey, fractionalSeconds)
 
       val commitActionType = CommitUtils.getCommitActionType(operation, tableConfig.getTableType)
 
@@ -608,9 +638,9 @@ class HoodieSparkSqlWriterInternal {
               case Failure(e) => throw new HoodieRecordCreationException("Failed to create Hoodie Spark Record", e)
             }
 
-            // Remove duplicates from incoming records based on existing keys from storage.
-            val dedupedHoodieRecords = handleInsertDuplicates(hoodieRecords, hoodieConfig, operation, client)
             try {
+              // Remove duplicates from incoming records based on existing keys from storage.
+              val dedupedHoodieRecords = handleInsertDuplicates(hoodieRecords, hoodieConfig, tableMetaClient, operation, client, instantTime)
               val writeResult = DataSourceUtils.doWriteOperation(client, dedupedHoodieRecords, instantTime, operation,
                 preppedSparkSqlWrites || preppedWriteOperation)
               (writeResult, client)
@@ -904,6 +934,7 @@ class HoodieSparkSqlWriterInternal {
           .setComplexKeyGenEncoding(explicitComplexKeyGenEncoding(hoodieConfig))
           .setTableVersion(tableVersion)
           .setTableFormat(tableFormat)
+          .setTableFormatConfigs(hoodieConfig.getProps)
           .setTableStorageLayout(hoodieConfig.getStringOrDefault(HoodieTableConfig.TABLE_STORAGE_LAYOUT))
           .setArchiveLogFolder(archiveLogFolder)
           .setPayloadClassName(payloadClass)
@@ -1252,7 +1283,8 @@ class HoodieSparkSqlWriterInternal {
           translatedOptsWithMappedTableConfig += (key -> value)
         }
     }
-    val mergedParams = mutable.Map.empty ++ HoodieWriterUtils.parametersWithWriteDefaults(translatedOptsWithMappedTableConfig.toMap)
+    val mergedParams = mutable.Map.empty ++ HoodieWriterUtils.withDefaultIndexOfTableFormat(
+      HoodieWriterUtils.parametersWithWriteDefaults(translatedOptsWithMappedTableConfig.toMap))
     if (!mergedParams.contains(HoodieTableConfig.TYPE.key) && mergedParams.contains(TABLE_TYPE.key)) {
       mergedParams(HoodieTableConfig.TYPE.key) = mergedParams(TABLE_TYPE.key)
     }
@@ -1357,26 +1389,64 @@ object HoodieSparkSqlWriterInternal {
       shouldDropDuplicatesForInserts(hoodieConfig)
   }
 
+  // An insert into a table of a non-native table format with a record key that sets no duplicate policy fails on
+  // duplicate record keys. A native table keeps them unless a policy says otherwise. This is the format the table
+  // loads, which is native for a name that no table format implementation answers to, such as NATIVE.
+  def failsOnDuplicatesByDefault(hoodieConfig: HoodieConfig, tableMetaClient: HoodieTableMetaClient): Boolean = {
+    !hoodieConfig.contains(INSERT_DUP_POLICY) &&
+      !NativeTableFormat.TABLE_FORMAT.equals(tableMetaClient.getTableFormat.getName) &&
+      !shouldAutoGenerateRecordKeys(hoodieConfig.getProps.asScala.toMap)
+  }
+
   // Check if deduplication is needed.
   def isDeduplicationNeeded(operation: WriteOperationType): Boolean = {
     operation == WriteOperationType.INSERT
   }
 
+  // Without the record level index its lookup reads the keys of the base files only, which misses the keys in the log
+  // files of a merge-on-read table. The start of the commit may have dropped the index, as by rolling back a failed
+  // write with the index disabled.
+  private def validateRecordIndexFindsEveryKey(tableConfig: HoodieTableConfig, writeConfig: HoodieWriteConfig): Unit = {
+    val isRecordIndex = writeConfig.getIndexType match {
+      case HoodieIndex.IndexType.RECORD_INDEX | HoodieIndex.IndexType.GLOBAL_RECORD_LEVEL_INDEX |
+           HoodieIndex.IndexType.RECORD_LEVEL_INDEX => true
+      case _ => false
+    }
+    if (isRecordIndex && tableConfig.getTableType == HoodieTableType.MERGE_ON_READ
+      && !tableConfig.isMetadataPartitionAvailable(MetadataPartitionType.RECORD_INDEX)) {
+      throw new HoodieException("Cannot insert the source records of a MERGE INTO whose merge condition is always false: " +
+        "the record level index is not available, so the write cannot tell whether the table holds a record key")
+    }
+  }
+
   def handleInsertDuplicates(incomingRecords: JavaRDD[HoodieRecord[_]],
                              hoodieConfig: HoodieConfig,
+                             tableMetaClient: HoodieTableMetaClient,
                              operation: WriteOperationType,
-                             client: SparkRDDWriteClient[_]): JavaRDD[HoodieRecord[_]] = {
-    // If no deduplication is needed, return the incoming records as is
-    if (!isDeduplicationRequired(hoodieConfig) || !isDeduplicationNeeded(operation)) {
+                             client: SparkRDDWriteClient[_],
+                             instantTime: String): JavaRDD[HoodieRecord[_]] = {
+    // Resolve duplicates on the committing client's engine context and config rather than a throwaway
+    // context. The record index lookup this triggers collects its counters into a registry owned by the
+    // context that ran the lookup, and postCommit drains the client's context; a separate context would
+    // strand those counters and the INSERT would publish none. See RecordIndexLookupMetrics.
+    lazy val engineContext = client.getEngineContext.asInstanceOf[HoodieSparkEngineContext]
+    val mergeIntoInserts = isDeduplicationRequired(hoodieConfig) && isDeduplicationNeeded(operation) &&
+      hoodieConfig.getBooleanOrDefault(HoodieSparkSqlWriter.SQL_MERGE_INTO_INSERTS)
+    if (mergeIntoInserts) {
+      validateRecordIndexFindsEveryKey(tableMetaClient.getTableConfig, client.getConfig)
+    }
+    if (!isDeduplicationNeeded(operation)) {
+      incomingRecords
+    } else if (shouldFailWhenDuplicatesFound(hoodieConfig)) {
+      DataSourceUtils.failOnDuplicates(engineContext, incomingRecords, client.getConfig, instantTime, true)
+      incomingRecords
+    } else if (isDeduplicationRequired(hoodieConfig)) {
+      DataSourceUtils.handleDuplicates(engineContext, incomingRecords, client.getConfig, false)
+    } else if (failsOnDuplicatesByDefault(hoodieConfig, tableMetaClient)) {
+      DataSourceUtils.failOnDuplicatesByDefault(engineContext, incomingRecords, client.getConfig, instantTime)
       incomingRecords
     } else {
-      // Resolve duplicates on the committing client's engine context and config rather than a throwaway
-      // context. The record index lookup this triggers collects its counters into a registry owned by the
-      // context that ran the lookup, and postCommit drains the client's context; a separate context would
-      // strand those counters and the INSERT would publish none. See RecordIndexLookupMetrics.
-      DataSourceUtils.handleDuplicates(
-        client.getEngineContext.asInstanceOf[HoodieSparkEngineContext], incomingRecords,
-        client.getConfig, shouldFailWhenDuplicatesFound(hoodieConfig))
+      incomingRecords
     }
   }
 }

@@ -66,6 +66,15 @@
                      "name":"bootstrapFilePath",
                      "type":["null", "string"],
                      "default": null
+                  },
+                  {
+                     "name":"deltaFileSizes",
+                     "doc":"Sizes of the files in deltaFilePaths, in the same order; -1 when unknown. Only the sizes of native log files are used.",
+                     "type":["null", {
+                        "type":"array",
+                        "items":"long"
+                     }],
+                     "default": null
                   }
                ]
             }

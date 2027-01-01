@@ -34,6 +34,7 @@ import org.apache.hudi.common.function.SerializableFunction;
 import org.apache.hudi.common.function.SerializablePairFlatMapFunction;
 import org.apache.hudi.common.function.SerializablePairFunction;
 import org.apache.hudi.common.metrics.Registry;
+import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.util.Functions;
 import org.apache.hudi.common.util.Option;
@@ -133,6 +134,23 @@ public class HoodieSparkEngineContext extends HoodieEngineContext {
   @Override
   public <T> HoodieData<T> parallelize(List<T> data, int parallelism) {
     return HoodieJavaRDD.of(javaSparkContext.parallelize(data, parallelism));
+  }
+
+  /**
+   * Unions all the inputs with a single {@link JavaSparkContext#union}, which yields one
+   * {@code UnionRDD} whose parents are the inputs, instead of a chain of nested ones.
+   */
+  @Override
+  public <T> HoodieData<T> union(List<HoodieData<T>> dataList) {
+    if (dataList.isEmpty()) {
+      return emptyHoodieData();
+    }
+    if (dataList.size() == 1) {
+      return dataList.get(0);
+    }
+    @SuppressWarnings("unchecked")
+    JavaRDD<T>[] rdds = dataList.stream().map(data -> HoodieJavaRDD.getJavaRDD(data)).toArray(JavaRDD[]::new);
+    return HoodieJavaRDD.of(javaSparkContext.union(rdds));
   }
 
   @Override
@@ -354,6 +372,14 @@ public class HoodieSparkEngineContext extends HoodieEngineContext {
       return new AvroReaderContextFactory(metaClient, new TypedProperties());
     }
     return getEngineReaderContextFactory(metaClient);
+  }
+
+  @Override
+  public ReaderContextFactory<?> getReaderContextFactory(HoodieTableMetaClient metaClient, HoodieSchema schemaIfAbsent) {
+    if (metaClient.isMetadataTable()) {
+      return getReaderContextFactory(metaClient);
+    }
+    return new SparkReaderContextFactory(this, metaClient, Option.of(schemaIfAbsent));
   }
 
   @Override

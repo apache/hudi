@@ -26,14 +26,15 @@ import org.apache.spark.sql.{SaveMode, SparkSession}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
 import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTable, HoodieCatalogTable}
-import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeSeq, Expression, GenericInternalRow}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeSeq, Expression, GenericInternalRow, SubqueryExpression, WindowExpression, WindowFunction}
+import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.optimizer.ReplaceExpressions
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.execution.command._
 import org.apache.spark.sql.execution.datasources.{CreateTable, LogicalRelation}
 import org.apache.spark.sql.hudi.HoodieOptionConfig.mapSqlOptionsToDataSourceWriteConfigs
-import org.apache.spark.sql.hudi.HoodieSqlCommonUtils.{isMetaField, makePathQualified, removeMetaFields}
+import org.apache.spark.sql.hudi.HoodieSqlCommonUtils.{isMetaField, isNonNativeTableFormat, makePathQualified, removeMetaFields}
 import org.apache.spark.sql.hudi.analysis.HoodieAnalysis.{sparkAdapter, MatchCreateIndex, MatchCreateTableLike, MatchDropIndex, MatchInsertIntoStatement, MatchMergeIntoTable, MatchRefreshIndex, MatchShowIndexes, ResolvesToHudiTable}
 import org.apache.spark.sql.hudi.blob.ReadBlobRule
 import org.apache.spark.sql.hudi.command._
@@ -60,7 +61,9 @@ object HoodieAnalysis extends SparkAdapterSupport {
     val adaptIngestionTargetLogicalRelations: RuleBuilder = session => AdaptIngestionTargetLogicalRelations(session)
 
     rules += adaptIngestionTargetLogicalRelations
-    val dataSourceV2ToV1FallbackClass = if (HoodieSparkUtils.isSpark4_2) {
+    val dataSourceV2ToV1FallbackClass = if (HoodieSparkUtils.isSpark4_3) {
+      "org.apache.spark.sql.hudi.analysis.HoodieSpark43DataSourceV2ToV1Fallback"
+    } else if (HoodieSparkUtils.isSpark4_2) {
       "org.apache.spark.sql.hudi.analysis.HoodieSpark42DataSourceV2ToV1Fallback"
     } else if (HoodieSparkUtils.isSpark4_1) {
       "org.apache.spark.sql.hudi.analysis.HoodieSpark41DataSourceV2ToV1Fallback"
@@ -88,7 +91,10 @@ object HoodieAnalysis extends SparkAdapterSupport {
     // leading to all relations resolving as V2 instead of current expectation of them being resolved as V1)
     rules ++= Seq(dataSourceV2ToV1Fallback, resolveReferences)
 
-    if (HoodieSparkUtils.isSpark4_2) {
+    if (HoodieSparkUtils.isSpark4_3) {
+      rules += (_ => instantiateKlass(
+        "org.apache.spark.sql.hudi.analysis.HoodieSpark43ResolveColumnsForInsertInto"))
+    } else if (HoodieSparkUtils.isSpark4_2) {
       rules += (_ => instantiateKlass(
         "org.apache.spark.sql.hudi.analysis.HoodieSpark42ResolveColumnsForInsertInto"))
     } else if (HoodieSparkUtils.isSpark4_1) {
@@ -131,6 +137,11 @@ object HoodieAnalysis extends SparkAdapterSupport {
       session => ResolveImplementations(session),
       session => HoodiePostAnalysisRule(session)
     )
+
+    if (HoodieSparkUtils.isSpark4_3) {
+      rules += (session => instantiateKlass(
+        "org.apache.spark.sql.hudi.analysis.HoodieSpark43PostAnalysisRule", session))
+    }
 
     val postHocResolutionClass = "org.apache.spark.sql.hudi.analysis.PostAnalysisRule"
     val sparkBasePostHocResolution: RuleBuilder =
@@ -513,17 +524,33 @@ case class ResolveImplementations(sparkSession: SparkSession) extends Rule[Logic
     AnalysisHelper.allowInvokingTransformsInAnalyzer {
       plan match {
         // Convert to MergeIntoHoodieTableCommand
-        case mit@MatchMergeIntoTable(target@ResolvesToHudiTable(_), _, _) if mit.resolved =>
-          MergeIntoHoodieTableCommand(ReplaceExpressions(mit).asInstanceOf[MergeIntoTable])
+        case mit@MatchMergeIntoTable(target@ResolvesToHudiTable(table), _, _) if mit.resolved =>
+          if (sparkAdapter.getCatalystPlanUtils.hasNotMatchedBySourceActions(mit)) {
+            // The clause acts on the target records no source record matches, which the write of the
+            // source records never reads
+            throw new HoodieAnalysisException(
+              "WHEN NOT MATCHED BY SOURCE clause is not supported in MERGE INTO statement on a Hudi table")
+          }
+          val mergeInto = mit.asInstanceOf[MergeIntoTable]
+          validateActionConditions(mergeInto)
+          if (hasNonDeterministicCondition(mergeInto)) {
+            mergeInto
+          } else {
+            MergeIntoHoodieTableCommand(resolveAssignments(ReplaceExpressions(mergeInto).asInstanceOf[MergeIntoTable],
+              isNonNativeTableFormat(sparkSession, table)))
+          }
 
         // Convert to UpdateHoodieTableCommand
-        case ut@UpdateTable(plan@ResolvesToHudiTable(_), _, _) if ut.resolved =>
-          val inputPlan = UpdateHoodieTableCommand.inputPlan(sparkSession, ut)
-          UpdateHoodieTableCommand(ut, inputPlan)
+        case ut@UpdateTable(plan@ResolvesToHudiTable(table), _, _) if ut.resolved && !ut.condition.exists(!_.deterministic) =>
+          val resolvedUpdate = ut.copy(assignments = sparkAdapter.getCatalystPlanUtils.resolveRowLevelAssignments(
+            ut.table.output, ut.assignments, isInsert = false, isNonNativeTableFormat(sparkSession, table)))
+          val inputPlan = UpdateHoodieTableCommand.inputPlan(sparkSession, resolvedUpdate)
+          UpdateHoodieTableCommand(resolvedUpdate, inputPlan)
 
 
         // Convert to DeleteHoodieTableCommand
-        case dft@DeleteFromTable(ResolvesToHudiTable(table), _) if dft.resolved =>
+        case dft@DeleteFromTable(ResolvesToHudiTable(table), _)
+          if dft.resolved && Option(sparkAdapter.extractDeleteCondition(dft)).forall(_.deterministic) =>
           val catalogTable = new HoodieCatalogTable(sparkSession, table)
           val (plan, config) = DeleteHoodieTableCommand.inputPlan(sparkSession, dft, catalogTable)
           DeleteHoodieTableCommand(catalogTable, plan, config)
@@ -607,6 +634,59 @@ case class ResolveImplementations(sparkSession: SparkSession) extends Rule[Logic
     }
     ProcedureArgs(isNamedArgs, map, new GenericInternalRow(values))
   }
+
+  private def resolveAssignments(mergeInto: MergeIntoTable, applyStoreAssignmentPolicy: Boolean): MergeIntoTable = {
+    val planUtils = sparkAdapter.getCatalystPlanUtils
+    val targetOutput = mergeInto.targetTable.output
+    def resolveActions(actions: Seq[MergeAction]): Seq[MergeAction] = actions.map {
+      case update: UpdateAction =>
+        update.copy(assignments = planUtils.resolveRowLevelAssignments(
+          targetOutput, update.assignments, isInsert = false, applyStoreAssignmentPolicy))
+      case insert: InsertAction =>
+        insert.copy(assignments = planUtils.resolveRowLevelAssignments(
+          removeMetaFields(targetOutput), insert.assignments, isInsert = true, applyStoreAssignmentPolicy))
+      case action => action
+    }
+    mergeInto.copy(
+      matchedActions = resolveActions(mergeInto.matchedActions),
+      notMatchedActions = resolveActions(mergeInto.notMatchedActions))
+  }
+
+  /**
+   * A statement with a non-deterministic condition is left as it is, for Spark's analysis check to
+   * reject it as it does on other tables: the write evaluates a condition more than once per record.
+   */
+  private def hasNonDeterministicCondition(mergeInto: MergeIntoTable): Boolean =
+    !mergeInto.mergeCondition.deterministic ||
+      (mergeInto.matchedActions ++ mergeInto.notMatchedActions).exists(_.condition.exists(!_.deterministic))
+
+  /**
+   * The write evaluates the condition of each action per record, where a subquery has no result,
+   * an aggregate has no group to aggregate and a window function has no window.
+   */
+  private def validateActionConditions(mergeInto: MergeIntoTable): Unit =
+    (mergeInto.matchedActions ++ mergeInto.notMatchedActions).foreach { action =>
+      val actionName = action match {
+        case _: UpdateAction => "UPDATE"
+        case _: DeleteAction => "DELETE"
+        case _: InsertAction => "INSERT"
+        case _ => action.prettyName.toUpperCase
+      }
+      action.condition.foreach { condition =>
+        if (SubqueryExpression.hasSubquery(condition)) {
+          throw new HoodieAnalysisException(s"MERGE operation contains unsupported $actionName condition. " +
+            s"Subqueries are not allowed: ${condition.sql}")
+        }
+        if (condition.exists(_.isInstanceOf[AggregateExpression])) {
+          throw new HoodieAnalysisException(s"MERGE operation contains unsupported $actionName condition. " +
+            s"Aggregates are not allowed: ${condition.sql}")
+        }
+        if (condition.exists(e => e.isInstanceOf[WindowExpression] || e.isInstanceOf[WindowFunction])) {
+          throw new HoodieAnalysisException(s"MERGE operation contains unsupported $actionName condition. " +
+            s"Window functions are not allowed: ${condition.sql}")
+        }
+      }
+    }
 }
 
 /**
@@ -650,9 +730,9 @@ case class HoodiePostAnalysisRule(sparkSession: SparkSession) extends Rule[Logic
         if !isView && sparkAdapter.isHoodieTable(oldName, sparkSession) =>
           AlterHoodieTableRenameCommand(oldName, newName, isView)
       // Rewrite the AlterTableChangeColumnCommand to AlterHoodieTableChangeColumnCommand
-      case AlterTableChangeColumnCommand(tableName, columnName, newColumn)
-        if sparkAdapter.isHoodieTable(tableName, sparkSession) =>
-          AlterHoodieTableChangeColumnCommand(tableName, columnName, newColumn)
+      case c: AlterTableChangeColumnCommand
+        if sparkAdapter.isHoodieTable(c.tableName, sparkSession) =>
+          AlterHoodieTableChangeColumnCommand(c.tableName, c.columnName, c.newColumn)
       // SPARK-34238: the definition of ShowPartitionsCommand has been changed in Spark3.2.
       // Match the class type instead of call the `unapply` method.
       case s: ShowPartitionsCommand

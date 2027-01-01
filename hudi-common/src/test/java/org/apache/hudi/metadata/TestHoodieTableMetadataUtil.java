@@ -70,6 +70,9 @@ import org.apache.avro.AvroTypeException;
 import org.apache.avro.LogicalTypes;
 import org.apache.avro.generic.GenericRecord;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.NullSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
 
@@ -78,6 +81,7 @@ import java.io.IOException;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.math.BigDecimal;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Date;
@@ -355,34 +359,6 @@ class TestHoodieTableMetadataUtil {
   }
 
   @Test
-  void testIsTimestampMillisField() {
-    // Test timestamp-millis
-    HoodieSchema timestampMillisSchema = HoodieSchema.createTimestampMillis();
-    assertTrue(HoodieTableMetadataUtil.isTimestampMillisField(timestampMillisSchema),
-        "Should return true for timestamp-millis");
-
-    // Test nullable timestamp-millis
-    HoodieSchema nullableTimestampMillisSchema = HoodieSchema.createNullable(HoodieSchema.createTimestampMillis());
-    assertTrue(HoodieTableMetadataUtil.isTimestampMillisField(nullableTimestampMillisSchema),
-        "Should return true for nullable timestamp-millis");
-
-    // Test timestamp-micros (should return false)
-    HoodieSchema timestampMicrosSchema = HoodieSchema.createTimestampMicros();
-    assertFalse(HoodieTableMetadataUtil.isTimestampMillisField(timestampMicrosSchema),
-        "Should return false for timestamp-micros");
-
-    // Test regular long (should return false)
-    HoodieSchema longSchema = HoodieSchema.create(HoodieSchemaType.LONG);
-    assertFalse(HoodieTableMetadataUtil.isTimestampMillisField(longSchema),
-        "Should return false for regular long");
-
-    // Test string (should return false)
-    HoodieSchema stringSchema = HoodieSchema.create(HoodieSchemaType.STRING);
-    assertFalse(HoodieTableMetadataUtil.isTimestampMillisField(stringSchema),
-        "Should return false for string");
-  }
-
-  @Test
   void testVectorColumnsAreNotSupportedForV2ColumnStats() {
     HoodieSchema vectorSchema = HoodieSchema.createNullable(HoodieSchema.createVector(128));
     HoodieSchema stringSchema = HoodieSchema.createNullable(HoodieSchema.create(HoodieSchemaType.STRING));
@@ -504,6 +480,32 @@ class TestHoodieTableMetadataUtil {
     }
   }
 
+  @ParameterizedTest
+  @ValueSource(strings = {HoodieTimeline.METADATA_BOOTSTRAP_INSTANT_TS, HoodieTimeline.FULL_BOOTSTRAP_INSTANT_TS})
+  void testRecordIndexEntryRoundTripsBootstrapInstant(String bootstrapInstant) throws Exception {
+    // bootstrapped file groups have a bootstrap instant as their base instant time, which is no date
+    assertEquals(Long.parseLong(bootstrapInstant), HoodieMetadataPayload.parseRecordIndexInstantTime(bootstrapInstant));
+    TimeZone originalTimeZone = TimeZone.getDefault();
+    try {
+      for (String zoneId : new String[] {"UTC", "Asia/Kolkata"}) {
+        TimeZone.setDefault(TimeZone.getTimeZone(zoneId));
+        HoodieRecord<HoodieMetadataPayload> written = HoodieMetadataPayload.createRecordIndexUpdate(
+            "rk1", "p1", "49b8b3c8-9e5d-4731-9d51-a2d8e9b5c7f3-0", bootstrapInstant, 0);
+        byte[] bytes = HoodieAvroUtils.avroToBytes(written.getData().getInsertValue(null).get());
+        GenericRecord deserialized = HoodieAvroUtils.bytesToAvro(bytes, HoodieMetadataRecord.getClassSchema());
+        HoodieRecordGlobalLocation location = new HoodieMetadataPayload(Option.of(deserialized)).getRecordGlobalLocation();
+        assertEquals(bootstrapInstant, location.getInstantTime(), "in time zone " + zoneId);
+        assertEquals("p1", location.getPartitionPath());
+        assertEquals("49b8b3c8-9e5d-4731-9d51-a2d8e9b5c7f3-0", location.getFileId());
+      }
+    } finally {
+      TimeZone.setDefault(originalTimeZone);
+    }
+    // a real instant still decodes to its date
+    long instantMillis = HoodieMetadataPayload.parseRecordIndexInstantTime("20260610153045678");
+    assertEquals("20260610153045678", HoodieMetadataPayload.formatRecordIndexInstantTime(instantMillis));
+  }
+
   @Test
   void testColumnStatsValueValidation() {
     assertFalse(HoodieTableMetadataUtil.getColumnStatsValueAsString(null).isPresent());
@@ -570,6 +572,9 @@ class TestHoodieTableMetadataUtil {
         MetadataPartitionType.RECORD_INDEX, () -> 10_000L, 1, 1, 10, 1.0f, 100));
     assertEquals(5, HoodieTableMetadataUtil.estimateFileGroupCount(
         MetadataPartitionType.RECORD_INDEX, () -> 500L, 1, 2, 10, 1.0f, 100));
+    // an entry larger than a whole file group takes a file group per record, up to the maximum
+    assertEquals(10, HoodieTableMetadataUtil.estimateFileGroupCount(
+        MetadataPartitionType.RECORD_INDEX, () -> 500L, 200, 1, 10, 1.0f, 100));
 
     HoodieTableMetaClient metaClient = mock(HoodieTableMetaClient.class);
     HoodieTableConfig tableConfig = mock(HoodieTableConfig.class);
@@ -602,16 +607,27 @@ class TestHoodieTableMetadataUtil {
         org.apache.hudi.common.config.HoodieStorageConfig.WRITE_UTC_TIMEZONE.defaultValue().toString()))
         .thenReturn("UTC");
 
-    HoodieRecord<?> record = mock(HoodieRecord.class);
-    when(record.getRecordType()).thenReturn(HoodieRecordType.FLINK);
-    when(record.getColumnValueAsJava(
-        org.mockito.ArgumentMatchers.eq(recordSchema),
-        org.mockito.ArgumentMatchers.eq("id"),
-        org.mockito.ArgumentMatchers.any()))
-        .thenReturn(7);
+    List<HoodieRecord> records = new ArrayList<>();
+    for (double value : new double[] {2.0, Double.NaN, 1.0}) {
+      HoodieRecord<?> record = mock(HoodieRecord.class);
+      when(record.getRecordType()).thenReturn(HoodieRecordType.FLINK);
+      when(record.getColumnValueAsJava(
+          org.mockito.ArgumentMatchers.eq(recordSchema),
+          org.mockito.ArgumentMatchers.eq("id"),
+          org.mockito.ArgumentMatchers.any()))
+          .thenReturn(7);
+      when(record.getColumnValueAsJava(
+          org.mockito.ArgumentMatchers.eq(recordSchema),
+          org.mockito.ArgumentMatchers.eq("d"),
+          org.mockito.ArgumentMatchers.any()))
+          .thenReturn(value);
+      records.add(record);
+    }
 
     HoodieSchemaField idField = HoodieSchemaField.of(
         "id", HoodieSchema.create(HoodieSchemaType.INT), null, null);
+    HoodieSchemaField doubleField = HoodieSchemaField.of(
+        "d", HoodieSchema.create(HoodieSchemaType.DOUBLE), null, null);
     HoodieSchemaField unsupportedField = HoodieSchemaField.of(
         "attributes",
         HoodieSchema.createMap(HoodieSchema.create(HoodieSchemaType.STRING)),
@@ -619,8 +635,8 @@ class TestHoodieTableMetadataUtil {
         null);
     Map<String, HoodieColumnRangeMetadata<Comparable>> stats =
         HoodieTableMetadataUtil.collectColumnRangeMetadata(
-            Collections.<HoodieRecord>singletonList(record).iterator(),
-            Arrays.asList(Pair.of("id", idField), Pair.of("attributes", unsupportedField)),
+            records.iterator(),
+            Arrays.asList(Pair.of("id", idField), Pair.of("d", doubleField), Pair.of("attributes", unsupportedField)),
             "file.parquet",
             recordSchema,
             storageConfig,
@@ -629,6 +645,11 @@ class TestHoodieTableMetadataUtil {
     assertEquals(7, stats.get("id").getMinValue());
     assertEquals(7, stats.get("id").getMaxValue());
     assertNull(stats.get("attributes").getMinValue());
+    // Spark orders NaN above every double, so `d > 250` matches it: a max below NaN would prune the file
+    assertEquals(1.0, stats.get("d").getMinValue());
+    assertEquals(Double.NaN, stats.get("d").getMaxValue());
+    assertEquals(0L, stats.get("d").getNullCount());
+    assertEquals(3L, stats.get("d").getValueCount());
   }
 
   @Test
@@ -842,6 +863,60 @@ class TestHoodieTableMetadataUtil {
 
     ranges = Arrays.asList(ranges.get(0), HoodieColumnRangeMetadata.stub("new.parquet", "name", HoodieIndexVersion.V1));
     assertTrue(partitionStatsByColumn(ranges, columns).get("name").getIsDeleted());
+
+    // A file without statistics, for ex Parquet writes none for a chunk whose min and max reach 4 KB together:
+    // the bounds of old.parquet alone would prune a partition whose new.parquet matches
+    ranges = Arrays.asList(partitionStatsRange("old.parquet", "name", "bob", 0, columns),
+        HoodieColumnRangeMetadata.createWithoutStats("new.parquet", "name", 2, 1, 1,
+            org.apache.hudi.metadata.stats.ValueMetadata.getValueMetadata(columns.get("name"), HoodieIndexVersion.V1)));
+    assertTrue(partitionStatsByColumn(ranges, columns).get("name").getIsDeleted());
+  }
+
+  /**
+   * A null null count marks a column without statistics. No min / max with a null count below the value count, as
+   * older writers stored for ex for INT96, also leaves the values unknown.
+   */
+  @ParameterizedTest
+  @NullSource
+  @ValueSource(longs = {1L})
+  void testMergeColumnStatsRecordsWithoutStatistics(Long nullCount) {
+    HoodieMetadataColumnStats bounded = boundedNameStats();
+    HoodieMetadataColumnStats withoutStats = HoodieMetadataColumnStats.newBuilder(nameStatsWithoutStats()).setNullCount(nullCount).build();
+    for (HoodieMetadataColumnStats merged : Arrays.asList(
+        HoodieTableMetadataUtil.mergeColumnStatsRecords(bounded, withoutStats),
+        HoodieTableMetadataUtil.mergeColumnStatsRecords(withoutStats, bounded))) {
+      assertNull(merged.getNullCount());
+      assertNull(merged.getMinValue());
+      assertNull(merged.getMaxValue());
+      assertEquals(3L, merged.getValueCount());
+    }
+  }
+
+  @Test
+  void testMergeColumnStatsRecordsWithNullOnlyChunk() {
+    // Every value null: the bounds of the other side hold
+    HoodieMetadataColumnStats bounded = boundedNameStats();
+    HoodieMetadataColumnStats allNull = HoodieMetadataColumnStats.newBuilder(nameStatsWithoutStats()).setNullCount(2L).build();
+    HoodieMetadataColumnStats merged = HoodieTableMetadataUtil.mergeColumnStatsRecords(bounded, allNull);
+    assertEquals(2L, merged.getNullCount());
+    assertEquals(bounded.getMinValue(), merged.getMinValue());
+    assertEquals(bounded.getMaxValue(), merged.getMaxValue());
+  }
+
+  private static HoodieMetadataColumnStats boundedNameStats() {
+    Map<String, HoodieSchema> columns = Collections.singletonMap("name", HoodieSchema.create(HoodieSchemaType.STRING));
+    return partitionStatsRecord(partitionStatsRange("p1", "name", "bob", 0, columns));
+  }
+
+  private static HoodieMetadataColumnStats nameStatsWithoutStats() {
+    return partitionStatsRecord(HoodieColumnRangeMetadata.createWithoutStats("p1", "name", 2, 1, 1,
+        org.apache.hudi.metadata.stats.ValueMetadata.getValueMetadata(HoodieSchema.create(HoodieSchemaType.STRING), HoodieIndexVersion.V1)));
+  }
+
+  // Not a tight bound, so that merging combines it with the previous record
+  private static HoodieMetadataColumnStats partitionStatsRecord(HoodieColumnRangeMetadata<Comparable> range) {
+    return HoodieMetadataPayload.createPartitionStatsRecords("p1", Collections.singletonList(range), false, false, Option.empty())
+        .map(record -> ((HoodieMetadataPayload) record.getData()).getColumnStatMetadata().get()).findFirst().get();
   }
 
   private static Map<String, HoodieMetadataColumnStats> partitionStatsByColumn(List<HoodieColumnRangeMetadata<Comparable>> ranges,

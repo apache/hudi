@@ -18,12 +18,16 @@
 
 package org.apache.hudi.io;
 
+import org.apache.hudi.client.WriteStatus;
 import org.apache.hudi.common.engine.LocalTaskContextSupplier;
+import org.apache.hudi.common.model.HoodieWriteStat;
 import org.apache.hudi.common.testutils.HoodieCommonTestHarness;
+import org.apache.hudi.common.util.Option;
 import org.apache.hudi.config.HoodieClusteringConfig;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.exception.HoodieIOException;
 import org.apache.hudi.parquet.io.HoodieParquetFileBinaryCopier;
+import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.table.HoodieTable;
 import org.apache.hudi.table.TestBaseHoodieTable;
@@ -37,15 +41,51 @@ import java.util.Collections;
 import static org.apache.hudi.common.testutils.HoodieTestDataGenerator.TRIP_EXAMPLE_SCHEMA;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mockConstruction;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 class TestHoodieBinaryCopyHandle extends HoodieCommonTestHarness {
+  @Test
+  void testCloseTakesFileSizeFromCopier() throws Exception {
+    initPath();
+    initMetaClient();
+    HoodieWriteConfig config = HoodieWriteConfig.newBuilder().withPath(basePath)
+        .withSchema(TRIP_EXAMPLE_SCHEMA).build();
+    config.setValue(HoodieClusteringConfig.FILE_STITCHING_BINARY_COPY_SCHEMA_EVOLUTION_ENABLE, "true");
+    HoodieStorage storage = spy(metaClient.getStorage());
+    HoodieTable table = new TestBaseHoodieTable(config, getEngineContext(), metaClient) {
+      @Override
+      public HoodieStorage getStorage() {
+        return storage;
+      }
+    };
+    try (MockedConstruction<HoodieParquetFileBinaryCopier> copiers = mockConstruction(
+        HoodieParquetFileBinaryCopier.class, (copier, context) -> {
+          when(copier.binaryCopy(any(), any(), any(), anyBoolean())).thenReturn(3L);
+          when(copier.getWrittenFileSize()).thenReturn(Option.of(42L));
+        })) {
+      HoodieBinaryCopyHandle handle = new HoodieBinaryCopyHandle(config, "100", "partition", "file-1",
+          table, new LocalTaskContextSupplier(), Collections.singletonList(new StoragePath(basePath, "input.parquet")));
+      handle.write();
+      HoodieWriteStat stat = ((WriteStatus) handle.close().get(0)).getStat();
+
+      verify(storage, never()).getPathInfo(any());
+      assertEquals(42L, stat.getFileSizeInBytes());
+      assertEquals(42L, stat.getTotalWriteBytes());
+    } finally {
+      cleanMetaClient();
+    }
+  }
+
   @Test
   void testWriteFailureClosesCopierAndPreservesOriginalException() throws Exception {
     initPath();

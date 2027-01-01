@@ -33,6 +33,7 @@ import static io.trino.plugin.hudi.HudiSessionProperties.RESOLVE_COLUMN_NAME_CAS
 import static io.trino.plugin.hudi.HudiSessionProperties.SECONDARY_INDEX_ENABLED;
 import static io.trino.plugin.hudi.HudiSessionProperties.SECONDARY_INDEX_WAIT_TIMEOUT;
 import static io.trino.plugin.hudi.HudiSessionProperties.TABLE_STATISTICS_ENABLED;
+import static io.trino.plugin.hudi.HudiSessionProperties.USE_PARQUET_COLUMN_NAMES;
 import static java.util.Objects.requireNonNull;
 
 public class SessionBuilder
@@ -160,5 +161,11 @@ public class SessionBuilder
     public SessionBuilder withResolveColumnNameCasingEnabled(boolean enabled)
     {
         return setCatalogProperty(RESOLVE_COLUMN_NAME_CASING_ENABLED, String.valueOf(enabled));
+    }
+
+    /** Whether parquet columns are resolved by name, the default, or by position. */
+    public SessionBuilder withUseParquetColumnNames(boolean enabled)
+    {
+        return setCatalogProperty(USE_PARQUET_COLUMN_NAMES, String.valueOf(enabled));
     }
 }

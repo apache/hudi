@@ -82,15 +82,20 @@ public abstract class BaseDatasetBulkInsertCommitActionExecutor implements Seria
 
   protected void preExecute() {
     table = writeClient.initTable(getWriteOperationType(), Option.ofNullable(instantTime));
-    table.validateInsertSchema();
+    table.validateInsertSchema(getWriteOperationType());
     writeClient.preWrite(instantTime, getWriteOperationType(), table.getMetaClient());
   }
 
   protected Option<HoodieData<WriteStatus>> doExecute(Dataset<Row> records, boolean arePartitionRecordsSorted) {
     table.getActiveTimeline().transitionRequestedToInflight(table.getMetaClient().createNewInstant(HoodieInstant.State.REQUESTED,
-        getCommitActionType(), instantTime), Option.empty());
+        getCommitActionType(), instantTime), Option.empty(), allowInflightInstant());
     return Option.of(HoodieDatasetBulkInsertHelper
         .bulkInsert(records, instantTime, table, writeConfig, arePartitionRecordsSorted, false));
+  }
+
+  /** Whether the write may take an instant its caller already moved to INFLIGHT; otherwise the write fails on such an instant. */
+  protected boolean allowInflightInstant() {
+    return false;
   }
 
   protected void afterExecute(HoodieWriteMetadata<JavaRDD<WriteStatus>> result) {
