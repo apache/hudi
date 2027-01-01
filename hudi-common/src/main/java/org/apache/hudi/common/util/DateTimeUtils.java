@@ -23,7 +23,6 @@ import lombok.Getter;
 
 import java.time.Duration;
 import java.time.Instant;
-import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
@@ -216,9 +215,7 @@ public class DateTimeUtils {
   public static String formatUnixTimestamp(long unixTimestamp, String timeFormat) {
     ValidationUtils.checkArgument(!StringUtils.isNullOrEmpty(timeFormat));
     DateTimeFormatter dtf = DateTimeFormatter.ofPattern(timeFormat);
-    return LocalDateTime
-        .ofInstant(Instant.ofEpochSecond(unixTimestamp), ZoneId.systemDefault())
-        .format(dtf);
+    return Instant.ofEpochSecond(unixTimestamp).atZone(ZoneId.systemDefault()).format(dtf);
   }
 
   /**

@@ -28,6 +28,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
+import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 import java.time.temporal.ChronoUnit;
@@ -157,6 +158,15 @@ public class TestDateTimeUtils {
     LocalDateTime parsed = LocalDateTime.parse(formatted, DateTimeFormatter.ofPattern(pattern));
     assertEquals(unixTimestamp, parsed.atZone(ZoneId.systemDefault()).toEpochSecond());
     assertDoesNotThrow(() -> DateTimeUtils.formatUnixTimestamp(unixTimestamp, "yyyy"));
+  }
+
+  @ParameterizedTest
+  @ValueSource(longs = {-1L, 1_636_263_000L, 1_636_266_600L})
+  public void testFormatUnixTimestampWithZoneAndOffset(long unixTimestamp) {
+    String pattern = "uuuu-MM-dd HH:mm:ss XXXXX VV";
+    String formatted = DateTimeUtils.formatUnixTimestamp(unixTimestamp, pattern);
+    assertEquals(Instant.ofEpochSecond(unixTimestamp).atZone(ZoneId.systemDefault()),
+        ZonedDateTime.parse(formatted, DateTimeFormatter.ofPattern(pattern)));
   }
 
   @Test
