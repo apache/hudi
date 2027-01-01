@@ -25,7 +25,7 @@ import org.apache.hudi.common.testutils.HoodieTestUtils.INSTANT_FILE_NAME_GENERA
 import org.apache.hudi.common.util.{BinaryUtil, ConfigUtils, Option => HOption, StringUtils}
 import org.apache.hudi.functional.ComplexKeyGenFixtures._
 import org.apache.hudi.keygen.constant.ComplexKeyGenEncoding
-import org.apache.hudi.metadata.MetadataPartitionType
+import org.apache.hudi.metadata.{HoodieIndexVersion, MetadataPartitionType}
 import org.apache.hudi.storage.StoragePath
 import org.apache.hudi.table.upgrade.TestUpgradeDowngrade.getFixtureName
 import org.apache.hudi.testutils.HoodieClientTestUtils.createMetaClient
@@ -245,6 +245,66 @@ class TestUpgradeOrDowngradeProcedure extends HoodieSparkProcedureTestBase {
           // Ensure files and record index partition are available after downgrade
           assertTrue(metaClient.getTableConfig.isMetadataTableAvailable)
           assertTrue(metaClient.getTableConfig.isMetadataPartitionAvailable(MetadataPartitionType.RECORD_INDEX))
+        }
+      }
+    }
+  }
+
+  Seq("EIGHT", "SIX").foreach { toVersion =>
+    test(s"Test downgrade table with column stats and a secondary index to version $toVersion") {
+      withTempDir { tmp =>
+        val tableName = generateTableName
+        val tablePath = s"${tmp.getCanonicalPath}/$tableName"
+        val version = HoodieTableVersion.valueOf(toVersion)
+        withSQLConf(
+          "hoodie.metadata.enable" -> "true",
+          "hoodie.metadata.record.index.enable" -> "true",
+          "hoodie.metadata.index.column.stats.enable" -> "true",
+          // Creating an index requires a lock provider
+          "hoodie.write.lock.provider" -> "org.apache.hudi.core.transaction.lock.InProcessLockProvider"
+        ) {
+          spark.sql(
+            s"""
+               |create table $tableName (
+               |  id int,
+               |  name string,
+               |  price double,
+               |  ts long
+               |) using hudi
+               | location '$tablePath'
+               | options (
+               |  type = 'cow',
+               |  primaryKey = 'id',
+               |  preCombineField = 'ts'
+               | )
+         """.stripMargin)
+          // The NaN file has no statistics for price, so the column stats rebuild after the downgrade stores a
+          // range without statistics at the older version. Readers below version 10 ignore DOUBLE stats, so the
+          // query at the end checks that the rebuild and the read succeed, not pruning.
+          spark.sql(s"insert into $tableName values (1, 'a1', 10, 1000), (2, 'a2', double('NaN'), 1000)")
+          spark.sql(s"create index idx_name on $tableName (name)")
+          val partitions = createMetaClient(spark, tablePath).getTableConfig.getMetadataPartitions
+          assertTrue(partitions.contains("secondary_index_idx_name"))
+          assertTrue(partitions.contains(MetadataPartitionType.COLUMN_STATS.getPartitionPath))
+
+          checkAnswer(s"call downgrade_table(table => '$tableName', to_version => '$toVersion')")(Seq(true))
+          val metaClient = createMetaClient(spark, tablePath)
+          assertResult(version)(metaClient.getTableConfig.getTableVersion)
+          assertResult(false)(metaClient.getTableConfig.getMetadataPartitions.contains("secondary_index_idx_name"))
+          if (version == HoodieTableVersion.EIGHT) {
+            // Column stats are dropped, and not built again before the next write
+            assertResult(false)(metaClient.getTableConfig.getMetadataPartitions.contains(MetadataPartitionType.COLUMN_STATS.getPartitionPath))
+            assertResult(false)(metaClient.getIndexForMetadataPartition(MetadataPartitionType.COLUMN_STATS.getPartitionPath).isPresent)
+          }
+
+          withSQLConf("hoodie.write.table.version" -> version.versionCode.toString) {
+            spark.sql(s"insert into $tableName values (3, 'a3', 30, 1000)")
+            val written = createMetaClient(spark, tablePath)
+            assertResult(version)(written.getTableConfig.getTableVersion)
+            assertTrue(written.getTableConfig.getMetadataPartitions.contains(MetadataPartitionType.COLUMN_STATS.getPartitionPath))
+            assertResult(HoodieIndexVersion.V1)(written.getIndexForMetadataPartition(MetadataPartitionType.COLUMN_STATS.getPartitionPath).get.getVersion)
+            checkAnswer(s"select id, name from $tableName where price > 5 order by id")(Seq(1, "a1"), Seq(2, "a2"), Seq(3, "a3"))
+          }
         }
       }
     }

@@ -45,10 +45,10 @@ import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.storage.StorageLevel;
 
 import java.io.InputStream;
-import java.net.URI;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 
 import static org.apache.hudi.common.table.checkpoint.CheckpointUtils.createCheckpoint;
@@ -66,7 +66,7 @@ import static org.apache.hudi.common.util.ConfigUtils.stripPrefix;
 public class JdbcSource extends RowSource {
 
   private static final List<String> DB_LIMIT_CLAUSE = Arrays.asList("mysql", "postgresql", "h2");
-  private static final String URI_JDBC_PREFIX = "jdbc:";
+  private static final List<String> LITERAL_BACKSLASH_SCHEMES = Arrays.asList("h2", "oracle", "sqlserver", "db2", "derby", "sqlite");
 
   public JdbcSource(TypedProperties props, JavaSparkContext sparkContext, SparkSession sparkSession,
                     SchemaProvider schemaProvider) {
@@ -183,8 +183,9 @@ public class JdbcSource extends RowSource {
    */
   private Pair<Option<Dataset<Row>>, Checkpoint> fetch(Option<Checkpoint> lastCheckpoint, long sourceLimit) {
     Dataset<Row> dataset;
-    if (lastCheckpoint.isPresent() && !StringUtils.isNullOrEmpty(lastCheckpoint.get().getCheckpointKey())) {
-      dataset = incrementalFetch(lastCheckpoint, sourceLimit);
+    String checkpointKey = lastCheckpoint.map(Checkpoint::getCheckpointKey).orElse(StringUtils.EMPTY_STRING);
+    if (!checkpointKey.isEmpty()) {
+      dataset = incrementalFetch(checkpointKey, sourceLimit);
     } else {
       log.info("No checkpoint references found. Doing a full rdbms table fetch");
       dataset = fullFetch(sourceLimit);
@@ -197,30 +198,47 @@ public class JdbcSource extends RowSource {
     return pair;
   }
 
-  /**
-   * Does an incremental scan with PPQ query prepared on the bases of previous checkpoint.
-   *
-   * @param lastCheckpoint Last checkpoint.
-   *                       Note that the records fetched will be exclusive of the last checkpoint (i.e. incremental column value > lastCheckpoint).
-   * @return The {@link Dataset} after incremental fetch from RDBMS.
-   */
-  private Dataset<Row> incrementalFetch(Option<Checkpoint> lastCheckpoint, long sourceLimit) {
+  private String getJdbcScheme() {
+    // Only the subprotocol of jdbc:subprotocol:subname is needed. The subname can contain driver-specific options.
+    return getStringWithAltKeys(props, JdbcSourceConfig.URL).split(":", 3)[1].toLowerCase(Locale.ROOT);
+  }
+
+  // Spark's dbtable option takes a complete query and has no parameter binding API.
+  static String checkpointLiteral(String key, String scheme) {
+    if (key.indexOf('\0') >= 0) {
+      throw new HoodieReadFromSourceException("JDBC checkpoint cannot contain NUL");
+    }
+    if (key.indexOf('\\') < 0 || LITERAL_BACKSLASH_SCHEMES.contains(scheme)) {
+      return "'" + key.replace("'", "''") + "'";
+    }
+
+    // Backslash handling can depend on the session settings, even for the same driver.
+    switch (scheme) {
+      case "mysql":
+      case "mariadb":
+        return "_utf8mb4 X'" + StringUtils.toHexString(StringUtils.getUTF8Bytes(key)) + "'";
+      case "postgresql":
+        return "E'" + key.replace("\\", "\\\\").replace("'", "''") + "'";
+      default:
+        throw new HoodieReadFromSourceException("Backslashes in JDBC checkpoints are not supported for this dialect");
+    }
+  }
+
+  private Dataset<Row> incrementalFetch(String lastCheckpoint, long sourceLimit) {
+    String scheme = getJdbcScheme();
+    // An invalid checkpoint must not cause a full scan.
+    String literal = checkpointLiteral(lastCheckpoint, scheme);
     try {
       final String ppdQuery = "(%s) rdbms_table";
+      String incrementalColumn = getStringWithAltKeys(props, JdbcSourceConfig.INCREMENTAL_COLUMN);
       final SqlQueryBuilder queryBuilder = SqlQueryBuilder.select("*")
           .from(getStringWithAltKeys(props, JdbcSourceConfig.RDBMS_TABLE_NAME))
-          .where(String.format(" %s > '%s'", getStringWithAltKeys(props, JdbcSourceConfig.INCREMENTAL_COLUMN),
-              lastCheckpoint.get().getCheckpointKey()));
+          .where(incrementalColumn + " > " + literal);
 
-      if (sourceLimit > 0) {
-        URI jdbcURI = URI.create(getStringWithAltKeys(props, JdbcSourceConfig.URL).substring(URI_JDBC_PREFIX.length()));
-        if (DB_LIMIT_CLAUSE.contains(jdbcURI.getScheme())) {
-          queryBuilder.orderBy(getStringWithAltKeys(props, JdbcSourceConfig.INCREMENTAL_COLUMN)).limit(sourceLimit);
-        }
+      if (sourceLimit > 0 && DB_LIMIT_CLAUSE.contains(scheme)) {
+        queryBuilder.orderBy(incrementalColumn).limit(sourceLimit);
       }
       String query = String.format(ppdQuery, queryBuilder.toString());
-      log.info("PPD QUERY: {}", query);
-      log.info("Referenced last checkpoint and prepared new predicate pushdown query for jdbc pull {}", query);
       return validatePropsAndGetDataFrameReader(sparkSession, props).option(Config.RDBMS_TABLE_PROP, query).load();
     } catch (Exception e) {
       log.error("Error while performing an incremental fetch. Not all database support the PPD query we generate to do an incremental scan", e);
@@ -242,15 +260,11 @@ public class JdbcSource extends RowSource {
     final String ppdQuery = "(%s) rdbms_table";
     final SqlQueryBuilder queryBuilder = SqlQueryBuilder.select("*")
         .from(getStringWithAltKeys(props, JdbcSourceConfig.RDBMS_TABLE_NAME));
-    if (sourceLimit > 0) {
-      URI jdbcURI = URI.create(getStringWithAltKeys(props, JdbcSourceConfig.URL).substring(URI_JDBC_PREFIX.length()));
-      if (DB_LIMIT_CLAUSE.contains(jdbcURI.getScheme())) {
-        if (containsConfigProperty(props, JdbcSourceConfig.INCREMENTAL_COLUMN)) {
-          queryBuilder.orderBy(getStringWithAltKeys(props, JdbcSourceConfig.INCREMENTAL_COLUMN)).limit(sourceLimit);
-        } else {
-          queryBuilder.limit(sourceLimit);
-        }
+    if (sourceLimit > 0 && DB_LIMIT_CLAUSE.contains(getJdbcScheme())) {
+      if (containsConfigProperty(props, JdbcSourceConfig.INCREMENTAL_COLUMN)) {
+        queryBuilder.orderBy(getStringWithAltKeys(props, JdbcSourceConfig.INCREMENTAL_COLUMN));
       }
+      queryBuilder.limit(sourceLimit);
     }
     String query = String.format(ppdQuery, queryBuilder.toString());
     return validatePropsAndGetDataFrameReader(sparkSession, props).option(Config.RDBMS_TABLE_PROP, query).load();

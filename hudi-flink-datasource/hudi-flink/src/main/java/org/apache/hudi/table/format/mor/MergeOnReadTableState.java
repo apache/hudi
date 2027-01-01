@@ -19,15 +19,18 @@
 package org.apache.hudi.table.format.mor;
 
 import org.apache.hudi.common.model.HoodieRecord;
+import org.apache.hudi.common.table.read.TableState;
 
 import lombok.Getter;
 import org.apache.flink.table.types.logical.RowType;
+
+import javax.annotation.Nullable;
 
 import java.io.Serializable;
 import java.util.List;
 
 /**
- * Statistics for merge on read table source.
+ * Schemas and input splits for a merge-on-read scan.
  */
 @Getter
 public class MergeOnReadTableState<T> implements Serializable {
@@ -39,6 +42,9 @@ public class MergeOnReadTableState<T> implements Serializable {
   private final String tableSchema;
   private final String requiredSchema;
   private final List<T> inputSplits;
+  // Bounded scans ship their planning snapshot with the splits. Streaming batches supply their own.
+  @Nullable
+  private final TableState planningSnapshot;
   private final int operationPos;
 
   public MergeOnReadTableState(
@@ -47,11 +53,22 @@ public class MergeOnReadTableState<T> implements Serializable {
       String tableSchema,
       String requiredSchema,
       List<T> inputSplits) {
+    this(rowType, requiredRowType, tableSchema, requiredSchema, inputSplits, null);
+  }
+
+  public MergeOnReadTableState(
+      RowType rowType,
+      RowType requiredRowType,
+      String tableSchema,
+      String requiredSchema,
+      List<T> inputSplits,
+      @Nullable TableState planningSnapshot) {
     this.rowType = rowType;
     this.requiredRowType = requiredRowType;
     this.tableSchema = tableSchema;
     this.requiredSchema = requiredSchema;
     this.inputSplits = inputSplits;
+    this.planningSnapshot = planningSnapshot;
     this.operationPos = rowType.getFieldIndex(HoodieRecord.OPERATION_METADATA_FIELD);
   }
 

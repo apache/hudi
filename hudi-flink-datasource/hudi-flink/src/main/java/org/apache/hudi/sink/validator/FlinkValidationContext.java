@@ -31,9 +31,8 @@ import java.util.List;
 /**
  * Flink implementation of {@link ValidationContext}.
  *
- * <p>Constructed from data available in {@code StreamWriteOperatorCoordinator.doCommit()}
- * before the commit is finalized. Provides validators with access to commit metadata,
- * write statistics, and previous commit information.</p>
+ * <p>Before finalizing a commit, the coordinator provides validators with the
+ * commit metadata, write statistics, and previous commit information.</p>
  *
  * <p>Unlike Spark's ValidationContext (Phase 3), Flink's context does not have access to
  * the active timeline at validation time because the commit has not yet been written.

@@ -21,8 +21,6 @@ package org.apache.hudi.source.split;
 import org.apache.hudi.common.util.StringUtils;
 import org.apache.hudi.common.util.ValidationUtils;
 
-import static org.apache.hudi.common.fs.FSUtils.getCommitTime;
-
 /**
  * Commit time based Hoodie source split comparator.
  * <p>
@@ -44,13 +42,7 @@ public class HoodieSourceSplitComparator implements SerializableComparator<Hoodi
 
     int commitComparison = CharSequence.compare(o1.getLatestCommit(), o2.getLatestCommit());
     if (commitComparison == 0) {
-      String commitTime1 = o1.getBasePath()
-          .map(path -> getCommitTime(path))
-          .orElse("");
-      String commitTime2 = o2.getBasePath()
-          .map(path -> getCommitTime(path))
-          .orElse("");
-      return CharSequence.compare(commitTime1, commitTime2);
+      return CharSequence.compare(o1.baseFileInstant(), o2.baseFileInstant());
     }
     return commitComparison;
   }

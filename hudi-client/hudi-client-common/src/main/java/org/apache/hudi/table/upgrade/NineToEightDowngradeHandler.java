@@ -80,7 +80,7 @@ public class NineToEightDowngradeHandler implements DowngradeHandler {
     HoodieTableMetaClient metaClient = table.getMetaClient();
     // Handle index Changes
     UpgradeDowngradeUtils.dropNonV1IndexPartitions(
-        config, context, table, upgradeDowngradeHelper, "downgrading from table version nine to eight");
+        context, metaClient, "downgrading from table version nine to eight");
     // Update table properties.
     Set<ConfigProperty> propertiesToRemove = new HashSet<>();
     Map<ConfigProperty, String> propertiesToAdd = new HashMap<>();

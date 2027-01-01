@@ -431,6 +431,20 @@ public final class HoodieMetadataConfig extends HoodieConfig {
       .withDocumentation("The current number of records are multiplied by this number when estimating the number of "
           + "file groups to create automatically. This helps account for growth in the number of records in the dataset.");
 
+  public static final ConfigProperty<String> INDEX_ENTRY_SIZE_BYTES = ConfigProperty
+      .key(METADATA_PREFIX + ".index.entry.size.bytes")
+      .noDefaultValue()
+      .markAdvanced()
+      .sinceVersion("1.3.0")
+      .withDocumentation("Size in bytes of an entry of the record index (global or partitioned) or of a secondary index, "
+          + "used with " + RECORD_INDEX_MAX_FILE_GROUP_SIZE_BYTES_PROP.key() + " to work out the number of file groups when "
+          + "the index is initialized with a file group count that is not fixed. It does not apply to the other metadata "
+          + "table indexes. When not set, the global record index estimates it from the record keys in the footers of its "
+          + "Parquet base files compressed with ZSTD, GZIP, Snappy or LZ4, and the secondary index from a sample of its keys. "
+          + "The partitioned record index, tables without meta fields or with file ids stored as strings, other base files, "
+          + "and estimates that fail use 48 bytes. Keys whose neighbours differ in a few characters can be estimated short; "
+          + "setting this covers them.");
+
   public static final ConfigProperty<Boolean> DEFER_RLI_INIT_FOR_FRESH_TABLE = ConfigProperty
       .key(METADATA_PREFIX + ".record.level.index.defer.init")
       .defaultValue(false)
@@ -676,7 +690,7 @@ public final class HoodieMetadataConfig extends HoodieConfig {
           + "metadata table. This is used to calculate how many bits should be assigned for the bloom filter "
           + "and the number of hash functions. This is usually set very low (default: 0.000000001), "
           + "we like to tradeoff disk space for lower false positives. If the number of entries "
-          + "added to bloom filter exceeds the configured value (hoodie.metadata.bloom.num_entries), "
+          + "added to bloom filter exceeds the configured value (" + BLOOM_FILTER_NUM_ENTRIES.key() + "), "
           + "then this fpp may not be honored.");
 
   public static final ConfigProperty<String> BLOOM_FILTER_DYNAMIC_MAX_ENTRIES = ConfigProperty
@@ -869,6 +883,27 @@ public final class HoodieMetadataConfig extends HoodieConfig {
 
   public float getRecordIndexGrowthFactor() {
     return getFloat(RECORD_INDEX_GROWTH_FACTOR_PROP);
+  }
+
+  /**
+   * Returns the entry size set for the record index and secondary indexes, or empty when the entry size is estimated.
+   *
+   * @throws IllegalArgumentException when the size is not a positive number of bytes
+   */
+  public Option<Integer> getIndexEntrySizeBytes() {
+    String value = getString(INDEX_ENTRY_SIZE_BYTES);
+    if (value == null) {
+      return Option.empty();
+    }
+    String invalidValueMessage = INDEX_ENTRY_SIZE_BYTES.key() + " must be a positive number of bytes, but is " + value;
+    int entrySize;
+    try {
+      entrySize = Integer.parseInt(value.trim());
+    } catch (NumberFormatException e) {
+      throw new IllegalArgumentException(invalidValueMessage, e);
+    }
+    checkArgument(entrySize > 0, invalidValueMessage);
+    return Option.of(entrySize);
   }
 
   public long getRecordIndexMaxFileGroupSizeBytes() {
@@ -1280,6 +1315,11 @@ public final class HoodieMetadataConfig extends HoodieConfig {
     public Builder withPartitionedRecordIndexFileGroupCount(int minCount, int maxCount) {
       metadataConfig.setValue(RECORD_LEVEL_INDEX_MIN_FILE_GROUP_COUNT_PROP, String.valueOf(minCount));
       metadataConfig.setValue(RECORD_LEVEL_INDEX_MAX_FILE_GROUP_COUNT_PROP, String.valueOf(maxCount));
+      return this;
+    }
+
+    public Builder withIndexEntrySizeBytes(int sizeInBytes) {
+      metadataConfig.setValue(INDEX_ENTRY_SIZE_BYTES, String.valueOf(sizeInBytes));
       return this;
     }
 

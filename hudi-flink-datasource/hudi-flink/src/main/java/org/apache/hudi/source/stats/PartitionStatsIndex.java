@@ -37,6 +37,7 @@ import java.util.Set;
  */
 public class PartitionStatsIndex extends FileStatsIndex {
   private static final long serialVersionUID = 1L;
+  private static final int MAX_PARTITIONS_FOR_PREFIX_LOOKUP = 10;
 
   public PartitionStatsIndex(
       String basePath,
@@ -64,7 +65,7 @@ public class PartitionStatsIndex extends FileStatsIndex {
 
   /**
    * NOTE: The stats payload stored in Metadata table for Partition Stats Index
-   * is {@link HoodieMetadataColumnStats}}, with schema:
+   * is {@link HoodieMetadataColumnStats}, with schema:
    *
    * <pre>
    *   |- partition_name: string
@@ -77,12 +78,18 @@ public class PartitionStatsIndex extends FileStatsIndex {
    * Thus, the loading/transposing and candidates computing logic can be reused.
    *
    * @param probe         Column stats probe constructed from pushed down column filters.
-   * @param allPartitions All partitions to be pruned by partition stats.
+   * @param partitions    Partitions remaining after partition filtering.
    *
    * @return the candidate partitions pruned by partition stats.
    */
   @Override
-  public Set<String> computeCandidatePartitions(ColumnStatsProbe probe, List<String> allPartitions) {
-    return super.computeCandidateFiles(probe, allPartitions, Collections.emptyList());
+  public Set<String> computeCandidatePartitions(ColumnStatsProbe probe, List<String> partitions) {
+    if (partitions.isEmpty()) {
+      return Collections.emptySet();
+    }
+    // Bound the number of prefixes per column; an empty scope uses a single column-only prefix.
+    List<String> lookupPartitions = partitions.size() <= MAX_PARTITIONS_FOR_PREFIX_LOOKUP
+        ? partitions : Collections.emptyList();
+    return super.computeCandidateFiles(probe, partitions, lookupPartitions);
   }
 }

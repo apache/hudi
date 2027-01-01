@@ -277,34 +277,63 @@ public final class VectorConversionUtils {
 
   /**
    * Encodes Flink array data into the canonical Hudi VECTOR fixed-bytes representation.
+   *
+   * <p>Returns a new array. To avoid allocating per value, reuse a buffer from {@link #allocateVectorBuffer}.
    */
   public static byte[] encodeVectorArrayData(ArrayData arrayData, HoodieSchema.Vector vectorSchema) {
+    validateVectorDimension(arrayData.size(), vectorSchema.getDimension());
+    ByteBuffer buffer = allocateVectorBuffer(vectorSchema);
+    writeVectorElements(arrayData, vectorSchema, buffer);
+    return buffer.array();
+  }
+
+  /**
+   * Allocates a heap buffer that holds one canonical VECTOR value of the given schema.
+   */
+  public static ByteBuffer allocateVectorBuffer(HoodieSchema.Vector vectorSchema) {
+    int size = Math.multiplyExact(vectorSchema.getDimension(), vectorSchema.getVectorElementType().getElementSize());
+    return ByteBuffer.allocate(size).order(HoodieSchema.VectorLogicalType.VECTOR_BYTE_ORDER);
+  }
+
+  /**
+   * Encodes Flink array data into {@code buffer}, overwriting the previous value.
+   *
+   * @param buffer a buffer from {@link #allocateVectorBuffer} for the same {@code vectorSchema}
+   */
+  public static void encodeVectorArrayData(ArrayData arrayData, HoodieSchema.Vector vectorSchema, ByteBuffer buffer) {
+    validateVectorDimension(arrayData.size(), vectorSchema.getDimension());
+    writeVectorElements(arrayData, vectorSchema, buffer);
+  }
+
+  private static void validateVectorDimension(int actual, int expected) {
+    ValidationUtils.checkArgument(actual == expected,
+        () -> "Vector dimension mismatch: schema expects " + expected + " elements but got " + actual);
+  }
+
+  private static void writeVectorElements(ArrayData arrayData, HoodieSchema.Vector vectorSchema, ByteBuffer buffer) {
     int dimension = vectorSchema.getDimension();
     HoodieSchema.Vector.VectorElementType elementType = vectorSchema.getVectorElementType();
-    ValidationUtils.checkArgument(arrayData.size() == dimension,
-        () -> "Vector dimension mismatch: schema expects " + dimension + " elements but got " + arrayData.size());
-    int bufferSize = Math.multiplyExact(dimension, elementType.getElementSize());
-    ByteBuffer buffer = ByteBuffer.allocate(bufferSize).order(HoodieSchema.VectorLogicalType.VECTOR_BYTE_ORDER);
     switch (elementType) {
       case FLOAT:
         for (int i = 0; i < dimension; i++) {
-          buffer.putFloat(arrayData.getFloat(i));
+          buffer.putFloat(i * Float.BYTES, arrayData.getFloat(i));
         }
         break;
       case DOUBLE:
         for (int i = 0; i < dimension; i++) {
-          buffer.putDouble(arrayData.getDouble(i));
+          buffer.putDouble(i * Double.BYTES, arrayData.getDouble(i));
         }
         break;
       case INT8:
+        // Plain array stores let the JIT vectorize this copy, which ByteBuffer#put(int, byte) prevents.
+        byte[] bytes = buffer.array();
         for (int i = 0; i < dimension; i++) {
-          buffer.put(arrayData.getByte(i));
+          bytes[i] = arrayData.getByte(i);
         }
         break;
       default:
         throw new UnsupportedOperationException("Unsupported VECTOR element type: " + elementType);
     }
-    return buffer.array();
   }
 
   /**

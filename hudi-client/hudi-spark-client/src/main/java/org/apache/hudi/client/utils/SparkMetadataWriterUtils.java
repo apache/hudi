@@ -330,7 +330,8 @@ public class SparkMetadataWriterUtils {
     Stream<HoodieLogFile> logFileStream;
     Option<HoodieBaseFile> baseFileOption;
     if (isBaseFile) {
-      baseFileOption = Option.of(new HoodieBaseFile(filePath));
+      // A skeleton base file of a METADATA_ONLY bootstrap only holds the meta columns, so it is read with its bootstrap source file
+      baseFileOption = Option.of(new HoodieBaseFile(filePath, entry.bootstrapBaseFile().orElse(null)));
       logFileStream = Stream.empty();
     } else {
       baseFileOption = Option.empty();

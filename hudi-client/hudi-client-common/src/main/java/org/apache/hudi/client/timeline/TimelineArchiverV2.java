@@ -116,7 +116,9 @@ public class TimelineArchiverV2<T extends HoodieAvroPayload, I, K, O> implements
             throw new HoodieException(e);
           }
         };
-        this.timelineWriter.write(instantsToArchive, Option.of(action -> deleteAnyLeftOverMarkers(context, action)), Option.of(exceptionHandler));
+        Option<Set<String>> instantTimesWithMarkerDir = ArchivalUtils.getInstantTimesWithMarkerDir(metaClient);
+        this.timelineWriter.write(instantsToArchive,
+            Option.of(action -> deleteAnyLeftOverMarkers(context, action, instantTimesWithMarkerDir)), Option.of(exceptionHandler));
         log.debug("Deleting archived instants");
         success = deleteArchivedActions(instantsToArchive, context);
         // triggers compaction and cleaning only after archiving action
@@ -390,7 +392,11 @@ public class TimelineArchiverV2<T extends HoodieAvroPayload, I, K, O> implements
     return true;
   }
 
-  private void deleteAnyLeftOverMarkers(HoodieEngineContext context, ActiveAction activeAction) {
+  private void deleteAnyLeftOverMarkers(HoodieEngineContext context, ActiveAction activeAction,
+                                        Option<Set<String>> instantTimesWithMarkerDir) {
+    if (instantTimesWithMarkerDir.isPresent() && !instantTimesWithMarkerDir.get().contains(activeAction.getInstantTime())) {
+      return;
+    }
     WriteMarkers writeMarkers = WriteMarkersFactory.get(config.getMarkersType(), table, activeAction.getInstantTime());
     if (writeMarkers.deleteMarkerDir(context, config.getMarkersDeleteParallelism())) {
       log.info("Cleaned up left over marker directory for instant: {}", activeAction);

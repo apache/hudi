@@ -23,8 +23,10 @@ import org.apache.hudi.common.config.HoodieStorageConfig;
 import org.apache.hudi.common.model.HoodieCommitMetadata;
 import org.apache.hudi.common.model.HoodieRecordLocation;
 import org.apache.hudi.common.model.HoodieTableType;
+import org.apache.hudi.common.model.HoodieWriteStat;
 import org.apache.hudi.common.table.HoodieTableVersion;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
+import org.apache.hudi.common.util.Option;
 import org.apache.hudi.config.HoodieCompactionConfig;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.configuration.FlinkOptions;
@@ -32,6 +34,7 @@ import org.apache.hudi.configuration.HadoopConfigurations;
 import org.apache.hudi.hadoop.fs.HadoopFSUtils;
 import org.apache.hudi.sink.partitioner.profile.DeltaWriteProfile;
 import org.apache.hudi.sink.partitioner.profile.WriteProfile;
+import org.apache.hudi.sink.partitioner.profile.WriteProfiles;
 import org.apache.hudi.table.action.commit.BucketInfo;
 import org.apache.hudi.table.action.commit.BucketType;
 import org.apache.hudi.table.action.commit.SmallFile;
@@ -45,6 +48,7 @@ import org.apache.flink.configuration.Configuration;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.mockito.MockedStatic;
 
 import java.io.File;
 import java.io.IOException;
@@ -63,6 +67,11 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 
 /**
  * Test cases for {@link BucketAssigner}.
@@ -394,22 +403,31 @@ public class TestBucketAssigner {
   }
 
   @Test
-  public void testWriteProfileMetadataCache() throws Exception {
+  public void testWriteProfileCommitSizeCache() throws Exception {
     WriteProfile writeProfile = new WriteProfile(writeConfig, context);
-    assertTrue(writeProfile.getMetadataCache().isEmpty(), "Empty table should no have any instant metadata");
+    assertTrue(writeProfile.getCachedCommitInstants().isEmpty(), "An empty table should have no cached instants");
 
     // write 3 instants of data
     for (int i = 0; i < 3; i++) {
       TestData.writeData(TestData.DATA_SET_INSERT, conf);
     }
-    // the record profile triggers the metadata loading
-    writeProfile.reload(1);
-    assertThat("Metadata cache should have same number entries as timeline instants",
-        writeProfile.getMetadataCache().size(), is(3));
+    // Count accesses to a zero-valued stat alongside each small commit's actual write stats.
+    HoodieWriteStat countingStat = mock(HoodieWriteStat.class);
+    try (MockedStatic<WriteProfiles> profiles = mockStatic(WriteProfiles.class)) {
+      profiles.when(() -> WriteProfiles.getCommitMetadataSafely(any(), any(), any(), any())).thenAnswer(call -> {
+        HoodieTimeline timeline = call.getArgument(3);
+        HoodieCommitMetadata metadata = timeline.readCommitMetadata(call.getArgument(2));
+        metadata.addWriteStat("par1", countingStat);
+        return Option.of(metadata);
+      });
 
-    writeProfile.getSmallFiles("par1");
-    assertThat("The metadata should be reused",
-        writeProfile.getMetadataCache().size(), is(3));
+      // The first reload loads each commit's metadata to profile record size. The second reuses the cached totals.
+      writeProfile.reload(1);
+      assertEquals(3, writeProfile.getCachedCommitInstants().size());
+      writeProfile.reload(2);
+      verify(countingStat, times(3)).getTotalWriteBytes();
+      verify(countingStat, times(3)).getNumWrites();
+    }
   }
 
   @Test
@@ -436,9 +454,7 @@ public class TestBucketAssigner {
 
     writeConfig = FlinkWriteClients.getHoodieClientConfig(conf);
     WriteProfile writeProfile = new WriteProfile(writeConfig, context);
-    String latestInstant = getLastCompleteInstant(writeProfile);
-    HoodieCommitMetadata commitMetadata = writeProfile.getMetadataCache().get(latestInstant);
-    assertNotNull(commitMetadata);
+    HoodieCommitMetadata commitMetadata = readLatestCommitMetadata(writeProfile);
     long expectedAvgSize = (long) Math.ceil(
         1.0 * commitMetadata.fetchTotalBytesWritten() / commitMetadata.fetchTotalRecordsWritten());
 
@@ -487,9 +503,7 @@ public class TestBucketAssigner {
         new FlinkTaskContextSupplier(null));
 
     DeltaWriteProfile writeProfile = new DeltaWriteProfile(morWriteConfig, morContext);
-    String latestInstant = getLastCompleteInstant(writeProfile);
-    HoodieCommitMetadata commitMetadata = writeProfile.getMetadataCache().get(latestInstant);
-    assertNotNull(commitMetadata);
+    HoodieCommitMetadata commitMetadata = readLatestCommitMetadata(writeProfile);
     long expectedAvgSize = (long) Math.ceil(
         0.5 * commitMetadata.fetchTotalBytesWritten() / commitMetadata.fetchTotalRecordsWritten());
 
@@ -519,9 +533,7 @@ public class TestBucketAssigner {
         new FlinkTaskContextSupplier(null));
 
     DeltaWriteProfile writeProfile = new DeltaWriteProfile(morWriteConfig, morContext);
-    String latestInstant = getLastCompleteInstant(writeProfile);
-    HoodieCommitMetadata commitMetadata = writeProfile.getMetadataCache().get(latestInstant);
-    assertNotNull(commitMetadata);
+    HoodieCommitMetadata commitMetadata = readLatestCommitMetadata(writeProfile);
     long expectedAvgSize = (long) Math.ceil(
         1.0 * commitMetadata.fetchTotalBytesWritten() / commitMetadata.fetchTotalRecordsWritten());
 
@@ -550,9 +562,7 @@ public class TestBucketAssigner {
         new FlinkTaskContextSupplier(null));
 
     DeltaWriteProfile writeProfile = new DeltaWriteProfile(morWriteConfig, morContext);
-    String latestInstant = getLastCompleteInstant(writeProfile);
-    HoodieCommitMetadata commitMetadata = writeProfile.getMetadataCache().get(latestInstant);
-    assertNotNull(commitMetadata);
+    HoodieCommitMetadata commitMetadata = readLatestCommitMetadata(writeProfile);
     long expectedAvgSize = (long) Math.ceil(
         1.0 * commitMetadata.fetchTotalBytesWritten() / commitMetadata.fetchTotalRecordsWritten());
 
@@ -588,6 +598,11 @@ public class TestBucketAssigner {
         writeProfile.getAvgSize(), is(256L));
     assertThat("Records per bucket should continue to use the previous estimate",
         writeProfile.getRecordsPerBucket(), is(morWriteConfig.getParquetMaxFileSize() / 256L));
+  }
+
+  private static HoodieCommitMetadata readLatestCommitMetadata(WriteProfile profile) throws IOException {
+    HoodieTimeline timeline = profile.getMetaClient().getCommitsTimeline().filterCompletedInstants();
+    return timeline.readCommitMetadata(timeline.lastInstant().get());
   }
 
   private static String getLastCompleteInstant(WriteProfile profile) {

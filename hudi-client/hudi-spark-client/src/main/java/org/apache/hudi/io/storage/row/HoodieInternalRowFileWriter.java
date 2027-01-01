@@ -18,6 +18,8 @@
 
 package org.apache.hudi.io.storage.row;
 
+import org.apache.hudi.common.util.Option;
+
 import org.apache.spark.sql.catalyst.InternalRow;
 import org.apache.spark.unsafe.types.UTF8String;
 
@@ -51,4 +53,12 @@ public interface HoodieInternalRowFileWriter {
    * Closes the {@link HoodieInternalRowFileWriter} and may not take in any more writes.
    */
   void close() throws IOException;
+
+  /**
+   * Returns the length in bytes of the file this writer produced, once {@link #close()} has returned.
+   * Empty when the writer does not track it; callers then read the length from storage.
+   */
+  default Option<Long> getWrittenFileSize() {
+    return Option.empty();
+  }
 }

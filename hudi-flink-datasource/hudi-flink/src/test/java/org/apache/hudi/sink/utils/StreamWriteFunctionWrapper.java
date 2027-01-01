@@ -255,16 +255,7 @@ public class StreamWriteFunctionWrapper<I> implements TestFunctionWrapper<I> {
 
   @Override
   public WriteMetadataEvent[] getIndexEventBuffer() {
-    return Option.ofNullable(this.coordinator.getEventBuffer()).map(EventBuffers.EventBuffer::getIndexWriteEventBuffer).orElse(null);
-  }
-
-  public WriteMetadataEvent[] getEventBuffer() {
-    return Option.ofNullable(this.coordinator.getEventBuffer()).map(EventBuffers.EventBuffer::getDataWriteEventBuffer).orElse(null);
-  }
-
-  @Override
-  public WriteMetadataEvent[] getEventBuffer(long checkpointId) {
-    return Option.ofNullable(this.coordinator.getEventBuffer(checkpointId)).map(EventBuffers.EventBuffer::getDataWriteEventBuffer).orElse(null);
+    return Option.ofNullable(this.coordinator.getPendingTransaction()).map(TestFunctionWrapper::indexEvents).orElse(null);
   }
 
   public OperatorEvent getNextEvent() {

@@ -31,6 +31,7 @@ import java.math.BigDecimal;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -90,6 +91,75 @@ public class TestParquetDecimalVector {
     DecimalData decoded = wrapped.getDecimal(0, 5, 2);
 
     assertEquals(original, decoded.toBigDecimal());
+  }
+
+  @Test
+  void testCompactDecimalReadsSliceDirectly() {
+    BytesColumnVector.Bytes slice = new BytesColumnVector.Bytes(new byte[] {42, -1, 1, 42}, 1, 2) {
+      @Override
+      public byte[] getBytes() {
+        throw new AssertionError("Compact decimals should not materialize the slice");
+      }
+    };
+    HeapBytesVector bytes = new HeapBytesVector(1) {
+      @Override
+      public BytesColumnVector.Bytes getBytes(int i) {
+        return slice;
+      }
+    };
+
+    assertEquals(-255L, new ParquetDecimalVector(bytes).getDecimal(0, 18, 2).toUnscaledLong());
+  }
+
+  @Test
+  void testSignedDecimalSlices() {
+    HeapBytesVector bytes = new HeapBytesVector(4);
+    bytes.appendBytes(0, new byte[] {-1}, 0, 1);
+    bytes.appendBytes(1, new byte[] {0, 0, -1}, 0, 3);
+    bytes.appendBytes(2, new byte[] {-1, -1, 1}, 0, 3);
+    bytes.setNullAt(3);
+    ParquetDecimalVector vector = new ParquetDecimalVector(bytes);
+
+    assertEquals(new BigDecimal("-0.01"), vector.getDecimal(0, 9, 2).toBigDecimal());
+    assertEquals(new BigDecimal("2.55"), vector.getDecimal(1, 9, 2).toBigDecimal());
+    assertEquals(new BigDecimal("-2.55"), vector.getDecimal(2, 9, 2).toBigDecimal());
+    assertTrue(vector.isNullAt(3));
+  }
+
+  @Test
+  void testDecimalPrecisionLimits() {
+    for (int precision = 1; precision <= 18; precision++) {
+      long limit = BigDecimal.TEN.pow(precision).longValueExact();
+      for (long value : new long[] {limit - 1, -limit + 1, limit, -limit, Long.MIN_VALUE, Long.MAX_VALUE}) {
+        BigDecimal decimal = BigDecimal.valueOf(value, 1);
+        byte[] encoded = decimal.unscaledValue().toByteArray();
+        HeapBytesVector bytes = new HeapBytesVector(1);
+        bytes.appendBytes(0, encoded, 0, encoded.length);
+        ParquetDecimalVector vector = new ParquetDecimalVector(bytes);
+        if (decimal.precision() > precision) {
+          assertNull(vector.getDecimal(0, precision, 1));
+        } else {
+          assertEquals(decimal, vector.getDecimal(0, precision, 1).toBigDecimal());
+        }
+        assertEquals(decimal, vector.getDecimal(0, 19, 1).toBigDecimal());
+      }
+    }
+  }
+
+  @Test
+  void testWideAndEmptyDecimalSlices() {
+    HeapBytesVector bytes = new HeapBytesVector(4);
+    bytes.appendBytes(0, new byte[] {1, 0, 0, 0, 0, 0, 0, 0, 1}, 0, 9);
+    // Nine-byte sign extensions of 255 and -255 still fit DECIMAL(18, 2).
+    bytes.appendBytes(1, new byte[] {0, 0, 0, 0, 0, 0, 0, 0, -1}, 0, 9);
+    bytes.appendBytes(2, new byte[] {-1, -1, -1, -1, -1, -1, -1, -1, 1}, 0, 9);
+    bytes.appendBytes(3, new byte[0], 0, 0);
+    ParquetDecimalVector vector = new ParquetDecimalVector(bytes);
+
+    assertNull(vector.getDecimal(0, 18, 2));
+    assertEquals(new BigDecimal("2.55"), vector.getDecimal(1, 18, 2).toBigDecimal());
+    assertEquals(new BigDecimal("-2.55"), vector.getDecimal(2, 18, 2).toBigDecimal());
+    assertThrows(NumberFormatException.class, () -> vector.getDecimal(3, 18, 2));
   }
 
   @Test
