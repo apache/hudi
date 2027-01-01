@@ -39,6 +39,7 @@ import org.apache.flink.table.types.logical.RowType;
 import org.apache.flink.util.Collector;
 
 import java.io.IOException;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -70,11 +71,10 @@ public class BucketStreamWriteFunction extends StreamWriteFunction {
   private Map<String, Map<Integer, String>> bucketIndex;
 
   /**
-   * Incremental bucket index of the current checkpoint interval,
-   * it is needed because the bucket type('I' or 'U') should be decided based on the committed files view,
-   * all the records in one bucket should have the same bucket type.
+   * Bucket numbers created in this checkpoint interval, grouped by partition.
+   * Every row for a new bucket stays an insert until the next snapshot.
    */
-  private Set<String> incBucketIndex;
+  private Map<String, Set<Integer>> incBucketIndex;
 
   /**
    * Functions for calculating the task partition to dispatch.
@@ -110,7 +110,7 @@ public class BucketStreamWriteFunction extends StreamWriteFunction {
     this.taskID = RuntimeContextUtils.getIndexOfThisSubtask(getRuntimeContext());
     this.parallelism = RuntimeContextUtils.getNumberOfParallelSubtasks(getRuntimeContext());
     this.bucketIndex = new HashMap<>();
-    this.incBucketIndex = new HashSet<>();
+    this.incBucketIndex = new HashMap<>();
     this.partitionIndexFunc = BucketIndexUtil.getPartitionIndexFunc(parallelism);
     this.isInsertOverwrite = OptionsResolver.isInsertOverwrite(config);
     this.numBucketsFunction = new NumBucketsFunction(config.get(FlinkOptions.BUCKET_INDEX_PARTITION_EXPRESSIONS),
@@ -129,7 +129,8 @@ public class BucketStreamWriteFunction extends StreamWriteFunction {
   @Override
   public void snapshotState() {
     super.snapshotState();
-    this.incBucketIndex.clear();
+    // Drop the interval index without scanning or retaining its largest backing table.
+    this.incBucketIndex = new HashMap<>();
   }
 
   @Override
@@ -147,22 +148,28 @@ public class BucketStreamWriteFunction extends StreamWriteFunction {
       bootstrapIndexIfNeed(partition);
     }
     Map<Integer, String> bucketToFileId = bucketIndex.computeIfAbsent(partition, p -> new HashMap<>());
-    final int bucketNum = BucketIdentifier.getBucketId(record.getRecordKey(), indexKeyFieldList, numBucketsFunction.getNumBuckets(record.getPartitionPath()));
-    final String bucketId = partition + "/" + bucketNum;
-
-    if (incBucketIndex.contains(bucketId)) {
-      record.setInstantTime("I");
-      record.setFileId(bucketToFileId.get(bucketNum));
-    } else if (bucketToFileId.containsKey(bucketNum)) {
-      record.setInstantTime("U");
-      record.setFileId(bucketToFileId.get(bucketNum));
+    final Integer bucketNum = BucketIdentifier.getBucketId(
+        record.getRecordKey(), indexKeyFieldList, numBucketsFunction.getNumBuckets(partition));
+    String fileId = bucketToFileId.get(bucketNum);
+    if (fileId != null) {
+      Set<Integer> newBuckets = incBucketIndex.get(partition);
+      record.setInstantTime(newBuckets != null && newBuckets.contains(bucketNum) ? "I" : "U");
     } else {
-      String newFileId = isNonBlockingConcurrencyControl ? BucketIdentifier.newBucketFileIdForNBCC(bucketNum) : BucketIdentifier.newBucketFileIdPrefix(bucketNum);
+      fileId = isNonBlockingConcurrencyControl
+          ? BucketIdentifier.newBucketFileIdForNBCC(bucketNum) : BucketIdentifier.newBucketFileIdPrefix(bucketNum);
+      bucketToFileId.put(bucketNum, fileId);
+      // Avoid a hash table for partitions with just one new bucket in this interval.
+      incBucketIndex.compute(partition, (key, buckets) -> {
+        if (buckets == null) {
+          return Collections.singleton(bucketNum);
+        }
+        Set<Integer> updated = buckets.size() == 1 ? new HashSet<>(buckets) : buckets;
+        updated.add(bucketNum);
+        return updated;
+      });
       record.setInstantTime("I");
-      record.setFileId(newFileId);
-      bucketToFileId.put(bucketNum, newFileId);
-      incBucketIndex.add(bucketId);
     }
+    record.setFileId(fileId);
   }
 
   /**
