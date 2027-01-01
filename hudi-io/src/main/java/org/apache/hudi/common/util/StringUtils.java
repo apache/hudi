@@ -518,6 +518,11 @@ public class StringUtils {
         high = mid - 1;
       }
     }
+    // Encoding a prefix ending in half a surrogate pair counts a replacement byte.
+    if (bestLength > 0 && bestLength < a.length()
+        && Character.isSurrogatePair(a.charAt(bestLength - 1), a.charAt(bestLength))) {
+      return bestLength - 1;
+    }
     return bestLength;
   }
 }
