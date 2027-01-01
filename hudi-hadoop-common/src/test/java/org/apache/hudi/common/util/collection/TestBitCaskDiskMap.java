@@ -34,6 +34,7 @@ import org.apache.hudi.common.testutils.SchemaTestUtil;
 import org.apache.hudi.common.testutils.SpillableMapTestUtils;
 import org.apache.hudi.common.util.HoodieRecordSizeEstimator;
 import org.apache.hudi.common.util.Option;
+import org.apache.hudi.common.util.ReusableByteArrayOutputStream;
 import org.apache.hudi.common.util.SpillableMapUtils;
 
 import org.apache.avro.generic.GenericRecord;
@@ -55,11 +56,13 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Random;
 import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
 
 import static org.apache.hudi.common.testutils.SchemaTestUtil.getSimpleSchema;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -71,6 +74,19 @@ public class TestBitCaskDiskMap extends HoodieCommonTestHarness {
   @BeforeEach
   public void setup() {
     initPath();
+  }
+
+  @Test
+  void testLargeCompressedValueDoesNotStayCachedOnThread() throws IOException {
+    // Random bytes do not compress, so both the compress and decompress buffers outgrow the limit.
+    byte[] large = new byte[2 * ReusableByteArrayOutputStream.MAX_RETAINED_CAPACITY];
+    new Random(0).nextBytes(large);
+    try (BitCaskDiskMap<String, byte[]> records = new BitCaskDiskMap<>(basePath, new DefaultSerializer<>(), true)) {
+      records.put("large", large);
+      assertTrue(BitCaskDiskMap.cachedBufferCapacity() <= ReusableByteArrayOutputStream.MAX_RETAINED_CAPACITY);
+      assertArrayEquals(large, records.get("large"));
+      assertTrue(BitCaskDiskMap.cachedBufferCapacity() <= ReusableByteArrayOutputStream.MAX_RETAINED_CAPACITY);
+    }
   }
 
   @ParameterizedTest

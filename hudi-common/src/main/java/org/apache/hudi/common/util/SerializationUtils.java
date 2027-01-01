@@ -28,12 +28,12 @@ import com.esotericsoftware.kryo.Kryo;
 import com.esotericsoftware.kryo.Serializer;
 import com.esotericsoftware.kryo.io.Input;
 import com.esotericsoftware.kryo.io.Output;
+import com.esotericsoftware.kryo.util.MapReferenceResolver;
 import org.apache.avro.generic.GenericData;
 import org.apache.avro.generic.IndexedRecord;
 import org.apache.avro.util.Utf8;
 import org.objenesis.strategy.StdInstantiatorStrategy;
 
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.Serializable;
 import java.util.TreeSet;
@@ -83,30 +83,63 @@ public class SerializationUtils {
     return (T) SERIALIZER_REF.get().deserialize(objectData);
   }
 
-  private static class KryoSerializerInstance implements Serializable {
-    public static final int KRYO_SERIALIZER_INITIAL_BUFFER_SIZE = 1048576;
+  @VisibleForTesting
+  static int cachedBufferCapacity() {
+    return SERIALIZER_REF.get().baos.capacity();
+  }
+
+  @VisibleForTesting
+  static Object cachedReadObjects() {
+    return ((BoundedReferenceResolver) SERIALIZER_REF.get().kryo.getReferenceResolver()).getReadObjects();
+  }
+
+  private static class KryoSerializerInstance {
     private final Kryo kryo;
     // Caching ByteArrayOutputStream to avoid recreating it for every operation
-    private final ByteArrayOutputStream baos;
+    private final ReusableByteArrayOutputStream baos;
 
     KryoSerializerInstance() {
       KryoInstantiator kryoInstantiator = new KryoInstantiator();
       kryo = kryoInstantiator.newKryo();
-      baos = new ByteArrayOutputStream(KRYO_SERIALIZER_INITIAL_BUFFER_SIZE);
+      kryo.setReferenceResolver(new BoundedReferenceResolver());
+      baos = new ReusableByteArrayOutputStream();
       kryo.setRegistrationRequired(false);
     }
 
     byte[] serialize(Object obj) {
       kryo.reset();
-      baos.reset();
       try (Output output = new Output(baos)) {
         this.kryo.writeClassAndObject(output, obj);
+        output.flush();
+        return baos.toByteArray();
+      } finally {
+        baos.reset();
       }
-      return baos.toByteArray();
     }
 
     Object deserialize(byte[] objectData) {
       return this.kryo.readClassAndObject(new Input(objectData));
+    }
+  }
+
+  /**
+   * Kryo clears {@code readObjects} after each read but never shrinks it, so one huge value would pin a
+   * multi-megabyte array on the thread. The written-object map is already bounded by Kryo.
+   */
+  private static class BoundedReferenceResolver extends MapReferenceResolver {
+    private static final int MAX_RETAINED_READ_OBJECTS = 128 * 1024;
+
+    @Override
+    public void reset() {
+      boolean oversized = readObjects.size() > MAX_RETAINED_READ_OBJECTS;
+      super.reset();
+      if (oversized) {
+        readObjects.trimToSize();
+      }
+    }
+
+    private Object getReadObjects() {
+      return readObjects;
     }
   }
 

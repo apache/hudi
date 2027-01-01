@@ -23,6 +23,10 @@ import org.apache.hudi.common.model.HoodieKey;
 import org.apache.hudi.common.table.log.block.HoodieDeleteBlock;
 import org.apache.hudi.common.util.collection.Pair;
 
+import com.esotericsoftware.kryo.Kryo;
+import com.esotericsoftware.kryo.KryoSerializable;
+import com.esotericsoftware.kryo.io.Input;
+import com.esotericsoftware.kryo.io.Output;
 import org.apache.avro.util.Utf8;
 import org.junit.jupiter.api.Test;
 
@@ -34,11 +38,15 @@ import java.util.Collections;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Objects;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -85,6 +93,26 @@ public class TestSerializationUtils {
     assertEquals(ByteBuffer.wrap(firstBytes), ByteBuffer.wrap(secondBytes));
   }
 
+  @Test
+  void testLargeValueDoesNotStayCachedOnThread() throws IOException {
+    byte[] large = new byte[2 * ReusableByteArrayOutputStream.MAX_RETAINED_CAPACITY];
+    assertArrayEquals(large, SerializationUtils.deserialize(SerializationUtils.serialize(large)));
+    assertTrue(SerializationUtils.cachedBufferCapacity() <= ReusableByteArrayOutputStream.MAX_RETAINED_CAPACITY);
+
+    // 400K distinct objects grow Kryo's read-object list to several MB.
+    List<Utf8> manyObjects = IntStream.range(0, 400_000).mapToObj(i -> new Utf8("k" + i)).collect(Collectors.toList());
+    assertEquals(manyObjects, SerializationUtils.deserialize(SerializationUtils.serialize(manyObjects)));
+    assertTrue(ObjectSizeCalculator.getObjectSize(SerializationUtils.cachedReadObjects()) < 1024);
+  }
+
+  @Test
+  void testBufferIsReleasedWhenSerializationFails() {
+    Object failsAfterLargeWrite = new Object[] {
+        new byte[2 * ReusableByteArrayOutputStream.MAX_RETAINED_CAPACITY], new FailingValue()};
+    assertThrows(RuntimeException.class, () -> SerializationUtils.serialize(failsAfterLargeWrite));
+    assertTrue(SerializationUtils.cachedBufferCapacity() <= ReusableByteArrayOutputStream.MAX_RETAINED_CAPACITY);
+  }
+
   private <T> void verifyObject(T expectedValue) throws IOException {
     byte[] serializedObject = SerializationUtils.serialize(expectedValue);
     assertNotNull(serializedObject);
@@ -95,6 +123,18 @@ public class TestSerializationUtils {
       assertNull(deserializedValue);
     } else {
       assertEquals(expectedValue, deserializedValue);
+    }
+  }
+
+  private static class FailingValue implements KryoSerializable {
+    @Override
+    public void write(Kryo kryo, Output output) {
+      throw new IllegalStateException("expected");
+    }
+
+    @Override
+    public void read(Kryo kryo, Input input) {
+      throw new IllegalStateException("unused");
     }
   }
 
