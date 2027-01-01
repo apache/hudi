@@ -61,8 +61,10 @@ import org.apache.hudi.sink.utils.CoordinationResponseSerDe;
 import org.apache.hudi.sink.utils.EventBuffers;
 import org.apache.hudi.sink.utils.MockCoordinatorExecutor;
 import org.apache.hudi.sink.utils.MockCorrespondent;
+import org.apache.hudi.sink.utils.MockOperatorStateStore;
 import org.apache.hudi.sink.utils.NonThrownExecutor;
 import org.apache.hudi.sink.utils.PendingTransaction;
+import org.apache.hudi.sink.utils.WriterMetadataState;
 import org.apache.hudi.storage.HoodieStorage;
 import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.storage.StoragePathInfo;
@@ -91,7 +93,6 @@ import org.apache.hadoop.fs.FileSystem;
 import org.apache.hadoop.fs.Path;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
-import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -587,6 +588,11 @@ public class TestStreamWriteOperatorCoordinator {
   void testDeferredRecommitAfterScaleUp() throws Exception {
     Configuration conf = TestConfigurations.getDefaultConf(tempFile.getAbsolutePath());
     String restoredInstant = restoreFirstCheckpointAfterScaleUp(conf);
+    coordinator.handleEventFromOperator(0, createBootstrapEvent(0, -1, restoredInstant, "par1"));
+    coordinator.handleEventFromOperator(1, createBootstrapEvent(1, -1, restoredInstant, "par2"));
+    assertFalse(coordinator.getPendingTransaction(-1).hasAllBootstrapEvents());
+    assertEquals("", coordinator.getInstant());
+    assertFalse(StreamerUtil.createMetaClient(conf).reloadActiveTimeline().filterCompletedInstants().containsInstant(restoredInstant));
     String nextInstant = requestInstantTime(1);
     assertNotEquals(restoredInstant, nextInstant);
     assertEquals(nextInstant, coordinator.getInstant());
@@ -610,31 +616,86 @@ public class TestStreamWriteOperatorCoordinator {
     assertNull(((MockOperatorCoordinatorContext) coordinator.getContext()).getJobFailureReason());
   }
 
-  @Disabled("https://github.com/apache/hudi/issues/19922: deferred bootstrap metadata is omitted from the next checkpoint")
-  @Test
-  void testDeferredRecommitSurvivesAnotherRestart() throws Exception {
+  @ParameterizedTest
+  @ValueSource(ints = {0, 1, 2})
+  void testDeferredRecommitSurvivesAnotherRestart(int reportsBeforeSnapshot) throws Exception {
     Configuration conf = TestConfigurations.getDefaultConf(tempFile.getAbsolutePath());
     String restoredInstant = restoreFirstCheckpointAfterScaleUp(conf);
+    HoodieTableMetaClient metaClient = StreamerUtil.createMetaClient(conf);
+    HoodieTimeline pending = metaClient.reloadActiveTimeline().filterPendingExcludingCompaction();
+    MockOperatorStateStore[] stores = new MockOperatorStateStore[4];
+    List<WriterMetadataState> writers = new ArrayList<>();
+    List<WriteMetadataEvent> delayed = new ArrayList<>();
+    for (int task = 0; task < stores.length; task++) {
+      stores[task] = new MockOperatorStateStore();
+      // The two additional subtasks receive no state when restoring checkpoint 1.
+      if (task < 2) {
+        new WriterMetadataState(stores[task]).snapshot(
+            createBootstrapEvent(task, -1, restoredInstant, "par" + (task + 1)), metaClient);
+      }
+      WriterMetadataState writer = new WriterMetadataState(stores[task]);
+      writers.add(writer);
+      for (WriteMetadataEvent event : writer.restore(pending)) {
+        if (task < reportsBeforeSnapshot) {
+          coordinator.handleEventFromOperator(task, event);
+        } else {
+          delayed.add(event);
+        }
+      }
+    }
     String nextInstant = requestInstantTime(1);
     CompletableFuture<byte[]> secondCheckpoint = new CompletableFuture<>();
     coordinator.checkpointCoordinator(2, secondCheckpoint);
+    for (WriteMetadataEvent event : delayed) {
+      coordinator.handleEventFromOperator(event.getTaskID(), event);
+    }
     sendCheckpointEvents(1, nextInstant, 4);
+    for (int task = 0; task < stores.length; task++) {
+      writers.get(task).snapshot(createBootstrapEvent(task, 1, nextInstant, "new" + task), metaClient);
+      stores[task].checkpointBegin(2);
+      stores[task].checkpointSuccess(2);
+    }
     coordinator.close();
 
     // Checkpoint 2 succeeded, but the job stopped before notifyCheckpointComplete could commit it.
-    // The writers now restore only checkpoint 2's batch; the coordinator must preserve the older batch.
-    coordinator = createCoordinator(conf, 4);
-    coordinator.resetToCheckpoint(2, secondCheckpoint.get());
-    coordinator.start();
-    setSynchronousExecutors(coordinator);
-    for (int task = 0; task < 4; task++) {
-      coordinator.handleEventFromOperator(task, createBootstrapEvent(task, 1, nextInstant, "new" + task));
+    for (int attempt = 0; attempt < 2; attempt++) {
+      coordinator = createCoordinator(conf, 4);
+      coordinator.resetToCheckpoint(2, secondCheckpoint.get());
+      coordinator.start();
+      setSynchronousExecutors(coordinator);
+      // Even a snapshot taken after one report must not publish half the original transaction.
+      if (attempt == 0) {
+        assertFalse(metaClient.reloadActiveTimeline().filterCompletedInstants().containsInstant(restoredInstant));
+      }
+      pending = metaClient.reloadActiveTimeline().filterPendingExcludingCompaction();
+      for (int task = 0; task < stores.length; task++) {
+        stores[task].rollBackToLastSuccessCheckpoint();
+        for (WriteMetadataEvent event : new WriterMetadataState(stores[task]).restore(pending)) {
+          coordinator.handleEventFromOperator(task, event);
+        }
+      }
+      coordinator.notifyCheckpointComplete(3);
+      HoodieTimeline completed = metaClient.reloadActiveTimeline().filterCompletedInstants();
+      assertTrue(completed.containsInstant(nextInstant));
+      assertTrue(completed.containsInstant(restoredInstant), "The first batch must survive a second restart before its deferred commit");
+      assertEquals(2, completed.countInstants());
+      assertBatch(completed, restoredInstant, Set.of("par1", "par2"));
+      assertBatch(completed, nextInstant, Set.of("new0", "new1", "new2", "new3"));
+      assertNull(((MockOperatorCoordinatorContext) coordinator.getContext()).getJobFailureReason());
+      if (attempt == 0) {
+        coordinator.close();
+      }
     }
-    coordinator.notifyCheckpointComplete(3);
+  }
 
-    HoodieTimeline completed = StreamerUtil.createMetaClient(conf).reloadActiveTimeline().filterCompletedInstants();
-    assertTrue(completed.containsInstant(nextInstant));
-    assertTrue(completed.containsInstant(restoredInstant), "The first batch must survive a second restart before its deferred commit");
+  private void assertBatch(HoodieTimeline timeline, String instant, Set<String> partitions) throws IOException {
+    HoodieCommitMetadata metadata = timeline.readCommitMetadata(INSTANT_GENERATOR.createNewInstant(
+        HoodieInstant.State.COMPLETED, HoodieTimeline.DELTA_COMMIT_ACTION, instant));
+    assertEquals(partitions, metadata.getPartitionToWriteStats().keySet());
+    for (String partition : partitions) {
+      assertEquals(1, metadata.getWriteStats(partition).size());
+      assertEquals(1, metadata.getWriteStats(partition).get(0).getNumWrites());
+    }
   }
 
   private String restoreFirstCheckpointAfterScaleUp(Configuration conf) throws Exception {
@@ -649,12 +710,6 @@ public class TestStreamWriteOperatorCoordinator {
     coordinator.resetToCheckpoint(1, firstCheckpoint.get());
     coordinator.start();
     setSynchronousExecutors(coordinator);
-    coordinator.handleEventFromOperator(0, createBootstrapEvent(0, -1, restoredInstant, "par1"));
-    coordinator.handleEventFromOperator(1, createBootstrapEvent(1, -1, restoredInstant, "par2"));
-    PendingTransaction transaction = coordinator.getPendingTransaction(-1);
-    assertFalse(transaction.hasAllBootstrapEvents());
-    assertEquals("", coordinator.getInstant());
-    assertFalse(StreamerUtil.createMetaClient(conf).reloadActiveTimeline().filterCompletedInstants().containsInstant(restoredInstant));
     return restoredInstant;
   }
 

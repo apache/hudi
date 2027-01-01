@@ -29,6 +29,7 @@ import org.apache.hudi.sink.buffer.MemorySegmentPoolFactory;
 import org.apache.hudi.sink.event.CommitAckEvent;
 import org.apache.hudi.sink.event.Correspondent;
 import org.apache.hudi.sink.event.WriteMetadataEvent;
+import org.apache.hudi.sink.utils.WriterMetadataState;
 import org.apache.hudi.util.FlinkWriteClients;
 import org.apache.hudi.util.StreamerUtil;
 import org.apache.hudi.utils.RuntimeContextUtils;
@@ -36,9 +37,6 @@ import org.apache.hudi.utils.RuntimeContextUtils;
 import lombok.Getter;
 import lombok.Setter;
 import lombok.extern.slf4j.Slf4j;
-import org.apache.flink.api.common.state.ListState;
-import org.apache.flink.api.common.state.ListStateDescriptor;
-import org.apache.flink.api.common.typeinfo.TypeInformation;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.runtime.operators.coordination.OperatorEvent;
 import org.apache.flink.runtime.operators.coordination.OperatorEventGateway;
@@ -49,7 +47,6 @@ import org.apache.flink.util.Preconditions;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.stream.StreamSupport;
 
 /**
  * Base infrastructures for streaming writer function.
@@ -112,7 +109,7 @@ public abstract class AbstractStreamWriteFunction<I>
   /**
    * List state of the write metadata events.
    */
-  private transient ListState<WriteMetadataEvent> writeMetadataState;
+  private transient WriterMetadataState writeMetadataState;
 
   /**
    * Write status list for the current checkpoint.
@@ -156,11 +153,7 @@ public abstract class AbstractStreamWriteFunction<I>
     this.metaClient = StreamerUtil.createMetaClient(this.config);
     this.writeClient = FlinkWriteClients.createWriteClient(this.config, getRuntimeContext());
     this.writeStatuses = new ArrayList<>();
-    this.writeMetadataState = context.getOperatorStateStore().getListState(
-        new ListStateDescriptor<>(
-            "write-metadata-state",
-            TypeInformation.of(WriteMetadataEvent.class)
-        ));
+    this.writeMetadataState = new WriterMetadataState(context.getOperatorStateStore());
 
     int attemptId = RuntimeContextUtils.getAttemptNumber(getRuntimeContext());
     if (context.isRestored()) {
@@ -207,15 +200,11 @@ public abstract class AbstractStreamWriteFunction<I>
     if (isRestored) {
       HoodieTimeline pendingTimeline = this.metaClient.getActiveTimeline().filterPendingExcludingCompaction();
       // Resend pending metadata on every attempt in case an earlier delivery failed.
-      StreamSupport.stream(this.writeMetadataState.get().spliterator(), false)
-          .reduce(WriteMetadataEvent::mergeWithRescale)
-          // A partial failover may restore metadata for an already completed instant.
-          .filter(metadataEvent -> pendingTimeline.containsInstant(metadataEvent.getInstantTime()))
-          .ifPresent(metadataEvent -> {
-            metadataEvent.setTaskID(taskID);
-            sendWriteMetadataEvent(metadataEvent);
-            log.info("Send uncommitted write metadata event to coordinator, task[{}].", taskID);
-          });
+      for (WriteMetadataEvent event : writeMetadataState.restore(pendingTimeline)) {
+        event.setTaskID(taskID);
+        sendWriteMetadataEvent(event);
+        log.info("Send uncommitted write metadata event to coordinator, task[{}].", taskID);
+      }
     }
     if (attemptId > 0) {
       // Clear events from the failed attempt at or after the restored checkpoint.
@@ -235,7 +224,6 @@ public abstract class AbstractStreamWriteFunction<I>
    * Reload the write metadata state as the current checkpoint.
    */
   private void reloadWriteMetaState() throws Exception {
-    this.writeMetadataState.clear();
     WriteMetadataEvent event = WriteMetadataEvent.builder()
         .taskID(taskID)
         .checkpointId(checkpointId)
@@ -245,7 +233,7 @@ public abstract class AbstractStreamWriteFunction<I>
         .bootstrap(true)
         .metadataTable(isMetadataTable)
         .build();
-    this.writeMetadataState.add(event);
+    this.writeMetadataState.snapshot(event, metaClient);
     writeStatuses.clear();
   }
 
