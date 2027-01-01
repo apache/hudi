@@ -99,6 +99,7 @@ public class TestKafkaOffsetParseUtils {
   public void testParseKafkaOffsetsEmptyString() {
     Map<Integer, Long> result = KafkaOffsetParseUtils.parseKafkaOffsets("");
     assertTrue(result.isEmpty());
+    assertTrue(KafkaOffsetParseUtils.parseKafkaOffsets("  ").isEmpty());
   }
 
   @Test
@@ -112,6 +113,19 @@ public class TestKafkaOffsetParseUtils {
     String kafkaOffsetString = "kafka_metadata%3Atopic%3A0:100;kafka_cluster%3Atopicname%3Aclustername;kafka_metadata%3Atopic%3A1:200";
 
     Map<Integer, Long> result = KafkaOffsetParseUtils.parseKafkaOffsets(kafkaOffsetString);
+
+    assertEquals(2, result.size());
+    assertEquals(100L, result.get(0));
+    assertEquals(200L, result.get(1));
+  }
+
+  @Test
+  public void testParseKafkaOffsetsWithClusterMarkerInTopic() {
+    String checkpoint = "kafka_metadata%3Aorders_kafka_cluster_eu%3A0:100;"
+        + "kafka_metadata%3Aorders_kafka_cluster_eu%3A1:200;"
+        + "kafka_metadata%3Akafka_cluster%3Aorders_kafka_cluster_eu%3A:cluster-1";
+
+    Map<Integer, Long> result = KafkaOffsetParseUtils.parseKafkaOffsets(checkpoint);
 
     assertEquals(2, result.size());
     assertEquals(100L, result.get(0));

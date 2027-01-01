@@ -22,6 +22,7 @@ import org.apache.hudi.common.model.HoodieCommitMetadata;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
 import org.apache.hudi.common.table.timeline.TimelineUtils;
+import org.apache.hudi.common.util.KafkaCheckpointUtils;
 import org.apache.hudi.exception.HoodieException;
 
 import lombok.extern.slf4j.Slf4j;
@@ -37,8 +38,6 @@ import java.util.Map;
 public class KafkaOffsetParseUtils {
 
   public static final String HOODIE_METADATA_KEY = "HoodieMetadataKey";
-  private static final String URL_ENCODED_COLON = "%3A";
-  private static final String PARTITION_SEPARATOR = ";";
 
   /**
    * Extracts Kafka offset metadata from a Hudi commit.
@@ -63,55 +62,15 @@ public class KafkaOffsetParseUtils {
    * @throws HoodieException if parsing fails unexpectedly
    */
   public static Map<Integer, Long> parseKafkaOffsets(final String kafkaOffsetString) {
-    Map<Integer, Long> partitionOffsets = new HashMap<>();
-
-    if (kafkaOffsetString == null || kafkaOffsetString.isEmpty()) {
-      return partitionOffsets;
+    if (kafkaOffsetString == null || kafkaOffsetString.trim().isEmpty()) {
+      return new HashMap<>();
     }
 
     try {
-      // Split by semicolon to get individual partition entries
-      String[] partitionEntries = kafkaOffsetString.split(PARTITION_SEPARATOR);
-
-      for (String entry : partitionEntries) {
-        entry = entry.trim();
-
-        // Skip cluster metadata entries (they don't contain partition:offset format)
-        if (!entry.contains(":") || entry.contains("kafka_cluster")) {
-          continue;
-        }
-
-        // Entry format: kafka_metadata%3Atopic%3Apartition:offset
-        // Find the last colon which separates partition and offset
-        int lastColonIndex = entry.lastIndexOf(':');
-        if (lastColonIndex == -1) {
-          continue;
-        }
-
-        String offsetStr = entry.substring(lastColonIndex + 1);
-        String beforeOffset = entry.substring(0, lastColonIndex);
-
-        // Find the partition number (everything after the last %3A before the colon)
-        int lastEncodedColonIndex = beforeOffset.lastIndexOf(URL_ENCODED_COLON);
-        if (lastEncodedColonIndex == -1) {
-          continue;
-        }
-
-        String partitionStr = beforeOffset.substring(lastEncodedColonIndex + URL_ENCODED_COLON.length());
-
-        try {
-          int partitionId = Integer.parseInt(partitionStr);
-          long offset = Long.parseLong(offsetStr);
-          partitionOffsets.put(partitionId, offset);
-        } catch (NumberFormatException e) {
-          log.warn("Failed to parse partition ID or offset from entry: {}", entry, e);
-        }
-      }
+      return KafkaCheckpointUtils.parseCheckpoint(KafkaCheckpointUtils.CheckpointFormat.FLINK_KAFKA, kafkaOffsetString);
     } catch (Exception e) {
       throw new HoodieException("Failed to parse Kafka offset string: " + kafkaOffsetString, e);
     }
-
-    return partitionOffsets;
   }
 
   /**
