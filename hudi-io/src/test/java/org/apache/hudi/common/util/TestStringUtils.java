@@ -235,6 +235,20 @@ public class TestStringUtils {
   }
 
   @Test
+  void testConcatenateKeepsWholeSupplementaryCharacters() {
+    String prefix = "a😀b";
+    String suffix = "é";
+    assertEquals(suffix, concatenateWithThreshold(prefix, suffix, 2));
+    for (int limit = 3; limit < 7; limit++) {
+      assertEquals("aé", concatenateWithThreshold(prefix, suffix, limit), "byte limit " + limit);
+    }
+    assertEquals("a😀é", concatenateWithThreshold(prefix, suffix, 7));
+    assertEquals(prefix + suffix, concatenateWithThreshold(prefix, suffix, 8));
+    assertEquals("", concatenateWithThreshold("😀", "", 3));
+    assertEquals("😀é", concatenateWithThreshold("😀😀", suffix, 7));
+  }
+
+  @Test
   void testGenerateInvalidRandomString() {
     assertThrows(
         IllegalArgumentException.class,

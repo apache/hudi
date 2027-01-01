@@ -518,6 +518,10 @@ public class StringUtils {
         high = mid - 1;
       }
     }
+    // If a supplementary code point starts at the last retained unit, its low surrogate was cut off.
+    if (bestLength > 0 && Character.isSupplementaryCodePoint(a.codePointAt(bestLength - 1))) {
+      return bestLength - 1;
+    }
     return bestLength;
   }
 }
