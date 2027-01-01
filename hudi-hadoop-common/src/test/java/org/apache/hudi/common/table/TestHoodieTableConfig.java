@@ -43,6 +43,7 @@ import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.collection.Triple;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieIOException;
+import org.apache.hudi.exception.HoodiePropertiesNotFoundException;
 import org.apache.hudi.exception.TableNotFoundException;
 import org.apache.hudi.keygen.BaseKeyGenerator;
 import org.apache.hudi.keygen.constant.ComplexKeyGenEncoding;
@@ -60,6 +61,7 @@ import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.NullSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -98,12 +100,15 @@ import static org.apache.hudi.common.util.ConfigUtils.recoverIfNeeded;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.params.provider.Arguments.arguments;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -248,9 +253,25 @@ class TestHoodieTableConfig extends HoodieCommonTestHarness {
   @Test
   void testReadsWhenPropsFileDoesNotExist() throws IOException {
     storage.deleteFile(cfgPath);
-    assertThrows(HoodieIOException.class, () -> {
+    HoodiePropertiesNotFoundException e = assertThrows(HoodiePropertiesNotFoundException.class, () -> {
       new HoodieTableConfig(storage, metaPath);
     });
+    assertEquals(cfgPath, e.getPropertiesPath());
+    assertEquals("Could not load Hoodie properties from " + cfgPath, e.getMessage());
+    assertInstanceOf(FileNotFoundException.class, e.getIOException(), "the failed read is kept as the cause");
+  }
+
+  @Test
+  void testReadsOfUnreadablePropsFileAreNotReportedAsMissing() throws IOException {
+    HoodieStorage spiedStorage = spy(storage);
+    IOException transientFailure = new IOException("transient failure");
+    doThrow(transientFailure).when(spiedStorage).open(any());
+    HoodieIOException e = assertThrows(HoodieIOException.class, () -> ConfigUtils.fetchConfigs(spiedStorage, metaPath,
+        HoodieTableConfig.HOODIE_PROPERTIES_FILE, HoodieTableConfig.HOODIE_PROPERTIES_FILE_BACKUP, 3, 1));
+    assertFalse(e instanceof HoodiePropertiesNotFoundException, "the properties file is present, so it is not missing");
+    assertSame(transientFailure, e.getIOException());
+    // three attempts of the properties file and its backup
+    verify(spiedStorage, times(6)).open(any());
   }
 
   @Test
@@ -268,7 +289,7 @@ class TestHoodieTableConfig extends HoodieCommonTestHarness {
     HoodieStorage spiedStorage = spy(storage);
     StoragePath emptyMetaPath = new StoragePath(basePath, "empty/" + HoodieTableMetaClient.METAFOLDER_NAME);
     storage.createDirectory(emptyMetaPath);
-    assertThrows(HoodieIOException.class, () -> ConfigUtils.fetchConfigs(spiedStorage, emptyMetaPath,
+    assertThrows(HoodiePropertiesNotFoundException.class, () -> ConfigUtils.fetchConfigs(spiedStorage, emptyMetaPath,
         HoodieTableConfig.HOODIE_PROPERTIES_FILE, HoodieTableConfig.HOODIE_PROPERTIES_FILE_BACKUP, 3, 1));
     // three attempts, as a concurrent update of the properties may still complete
     verify(spiedStorage, times(6)).open(any());
@@ -341,7 +362,7 @@ class TestHoodieTableConfig extends HoodieCommonTestHarness {
   void testReadRetry() throws IOException {
     // When both the hoodie.properties and hoodie.properties.backup do not exist then the read fails
     storage.rename(cfgPath, new StoragePath(cfgPath.toString() + ".bak"));
-    assertThrows(HoodieIOException.class, () -> new HoodieTableConfig(storage, metaPath));
+    assertThrows(HoodiePropertiesNotFoundException.class, () -> new HoodieTableConfig(storage, metaPath));
 
     // Should return the backup config if hoodie.properties is not present
     storage.rename(new StoragePath(cfgPath.toString() + ".bak"), backupCfgPath);
