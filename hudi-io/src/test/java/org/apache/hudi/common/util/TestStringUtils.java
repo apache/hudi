@@ -245,6 +245,7 @@ public class TestStringUtils {
     assertEquals("a😀é", concatenateWithThreshold(prefix, suffix, 7));
     assertEquals(prefix + suffix, concatenateWithThreshold(prefix, suffix, 8));
     assertEquals("", concatenateWithThreshold("😀", "", 3));
+    assertEquals("😀é", concatenateWithThreshold("😀😀", suffix, 7));
   }
 
   @Test
