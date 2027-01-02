@@ -61,6 +61,7 @@ import org.apache.hudi.common.util.ValidationUtils;
 import org.apache.hudi.common.util.collection.Triple;
 import org.apache.hudi.exception.HoodieException;
 import org.apache.hudi.exception.HoodieIOException;
+import org.apache.hudi.exception.HoodieNotSupportedException;
 import org.apache.hudi.keygen.BaseKeyGenerator;
 import org.apache.hudi.keygen.constant.ComplexKeyGenEncoding;
 import org.apache.hudi.keygen.constant.KeyGeneratorOptions;
@@ -447,6 +448,7 @@ public class HoodieTableConfig extends HoodieConfig {
   private static final Set<String> CONFIGS_REQUIRED_FOR_OLDER_VERSIONED_TABLES = new HashSet<>(Arrays.asList(
       KEY_GENERATOR_CLASS_NAME.key(),
       KEY_GENERATOR_TYPE.key(),
+      PRECOMBINE_FIELD.key(),
       // records what the data of a table at any version carries, so it must survive on older versions too
       COMPLEX_KEYGEN_ENCODING.key(),
       TIMESTAMP_PARTITION_FRACTIONAL_SECONDS.key()
@@ -664,6 +666,7 @@ public class HoodieTableConfig extends HoodieConfig {
 
   /**
    * Initialize the hoodie meta directory and any necessary files inside the meta (including the hoodie.properties).
+   * Writes the properties of an existing table again too, so it does not run {@link #validateOrderingFieldsOfNewTable}.
    *
    * TODO: this directory creation etc should happen in the HoodieTableMetaClient.
    */
@@ -706,12 +709,8 @@ public class HoodieTableConfig extends HoodieConfig {
       }
       getMissingKeyGeneratorClass(hoodieConfig).ifPresent(
           keyGeneratorClass -> hoodieConfig.setValue(KEY_GENERATOR_CLASS_NAME, keyGeneratorClass));
-      List<String> orderingFields = StringUtils.split(hoodieConfig.getProps().getProperty(ORDERING_FIELDS.key()), ",");
-      if (orderingFields.size() == 1 && tableVersion.lesserThan(HoodieTableVersion.NINE)) {
-        // readers of tables below version 9 only know the deprecated precombine key, which the 9 to 8 downgrade writes too,
-        // and take its value as one field name
-        hoodieConfig.setValue(PRECOMBINE_FIELD, orderingFields.get(0));
-      }
+      getMissingPrecombineField(hoodieConfig).ifPresent(
+          precombineField -> hoodieConfig.setValue(PRECOMBINE_FIELD, precombineField));
 
       dropInvalidConfigs(hoodieConfig);
       storeProperties(hoodieConfig.getProps(), outputStream, propertyPath);
@@ -732,6 +731,38 @@ public class HoodieTableConfig extends HoodieConfig {
         .filter(type -> type != KeyGeneratorType.USER_PROVIDED && type.name().equals(keyGeneratorType))
         .map(KeyGeneratorType::getClassName)
         .findFirst());
+  }
+
+  /**
+   * Returns the ordering field that a table below version 9 records only under {@code hoodie.table.ordering.fields}.
+   * Readers of such a table, 0.x for version 6 and 1.0.x for version 8, know only the deprecated precombine key, which
+   * the 9 to 8 downgrade writes too, and take its value as one field name, so a table ordered on several fields gets none.
+   */
+  public static Option<String> getMissingPrecombineField(HoodieConfig config) {
+    if (!getTableVersion(config).lesserThan(HoodieTableVersion.NINE) || config.contains(PRECOMBINE_FIELD)) {
+      return Option.empty();
+    }
+    // the raw key: reading ORDERING_FIELDS through its alternatives would resolve to the precombine key itself
+    List<String> orderingFields = StringUtils.split(config.getProps().getProperty(ORDERING_FIELDS.key()), ",");
+    return orderingFields.size() == 1 ? Option.of(orderingFields.get(0)) : Option.empty();
+  }
+
+  /**
+   * Checks that a new table of the version can have the ordering fields. Readers of a table below version 9 take the
+   * deprecated precombine key as one field name, so they cannot order on several fields. A caller that deletes an
+   * existing table to create the new one runs this check before the delete.
+   *
+   * @param tableVersion   version of the table to create
+   * @param orderingFields comma separated ordering fields, null or empty for none
+   * @throws HoodieNotSupportedException for several ordering fields below version 9
+   */
+  public static void validateOrderingFieldsOfNewTable(HoodieTableVersion tableVersion, String orderingFields) {
+    List<String> fields = StringUtils.split(orderingFields, ",");
+    if (fields.size() > 1 && tableVersion.lesserThan(HoodieTableVersion.NINE)) {
+      throw new HoodieNotSupportedException(String.format("Table version %d does not support several ordering fields %s; "
+          + "use a single ordering field or table version %d and above", tableVersion.versionCode(), fields,
+          HoodieTableVersion.NINE.versionCode()));
+    }
   }
 
   public static long generateChecksum(Properties props) {

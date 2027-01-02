@@ -18,6 +18,7 @@
 
 package org.apache.hudi.common.table;
 
+import org.apache.hudi.common.config.HoodieConfig;
 import org.apache.hudi.common.model.HoodieCommitMetadata;
 import org.apache.hudi.common.model.HoodieIndexDefinition;
 import org.apache.hudi.common.model.HoodieIndexMetadata;
@@ -32,6 +33,7 @@ import org.apache.hudi.common.testutils.HoodieCommonTestHarness;
 import org.apache.hudi.common.testutils.HoodieTestUtils;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.exception.HoodieIOException;
+import org.apache.hudi.exception.HoodieNotSupportedException;
 import org.apache.hudi.hadoop.fs.RecordingLocalFileSystem;
 import org.apache.hudi.hadoop.fs.RecordingLocalFileSystem.Call;
 import org.apache.hudi.io.util.FileIOUtils;
@@ -629,18 +631,49 @@ class TestHoodieTableMetaClient extends HoodieCommonTestHarness {
   }
 
   /**
-   * Readers of a table below version 9 take the deprecated precombine key as one field name, so a table ordered on
-   * several fields records them only under {@code hoodie.table.ordering.fields}.
+   * Readers of a table below version 9 take the deprecated precombine key as one field name and cannot order on several
+   * fields, so such a table is refused on creation, while a table at version 9 keeps them.
    */
   @ParameterizedTest
-  @EnumSource(value = HoodieTableVersion.class, names = {"SIX", "EIGHT"})
-  void testMultipleOrderingFieldsStayOffLegacyKey(HoodieTableVersion version) throws IOException {
-    Properties props = orderingFieldsTableBuilder(version)
-        .setOrderingFields("ts,seq")
-        .initTable(this.metaClient.getStorageConf(), tempDir.toAbsolutePath() + Path.SEPARATOR + "multi-ordering-v" + version.versionCode())
-        .getTableConfig().getProps();
-    assertEquals("ts,seq", props.getProperty(HoodieTableConfig.ORDERING_FIELDS.key()));
-    assertFalse(props.containsKey(HoodieTableConfig.PRECOMBINE_FIELD.key()), "precombine key at version " + version.versionCode());
+  @EnumSource(value = HoodieTableVersion.class, names = {"SIX", "SEVEN", "EIGHT", "NINE"})
+  void testSeveralOrderingFieldsRefusedBelowVersionNine(HoodieTableVersion version) throws IOException {
+    String path = tempDir.toAbsolutePath() + Path.SEPARATOR + "multi-ordering-v" + version.versionCode();
+    HoodieTableMetaClient.TableBuilder builder = orderingFieldsTableBuilder(version).setOrderingFields("ts,seq");
+    if (version.greaterThanOrEquals(HoodieTableVersion.NINE)) {
+      Properties props = builder.initTable(this.metaClient.getStorageConf(), path).getTableConfig().getProps();
+      assertEquals("ts,seq", props.getProperty(HoodieTableConfig.ORDERING_FIELDS.key()));
+      assertFalse(props.containsKey(HoodieTableConfig.PRECOMBINE_FIELD.key()));
+      return;
+    }
+    assertThrows(HoodieNotSupportedException.class, () -> builder.initTable(this.metaClient.getStorageConf(), path));
+    // a retry with a fixed config must not find a table with an empty hoodie.properties
+    assertFalse(this.metaClient.getStorage().exists(
+        new StoragePath(path + Path.SEPARATOR + HoodieTableMetaClient.METAFOLDER_NAME, HoodieTableConfig.HOODIE_PROPERTIES_FILE)));
+  }
+
+  /**
+   * A table below version 9 that records several ordering fields already can be initialized again from its own config,
+   * as a rename and a truncate do.
+   */
+  @ParameterizedTest
+  @EnumSource(value = HoodieTableVersion.class, names = {"SIX", "SEVEN", "EIGHT"})
+  void testReInitKeepsSeveralOrderingFieldsOfExistingTable(HoodieTableVersion version) throws IOException {
+    String path = tempDir.toAbsolutePath() + Path.SEPARATOR + "multi-ordering-reinit-v" + version.versionCode();
+    HoodieTableMetaClient created = orderingFieldsTableBuilder(version).setOrderingFields("ts")
+        .initTable(this.metaClient.getStorageConf(), path);
+    Properties several = new Properties();
+    several.setProperty(HoodieTableConfig.ORDERING_FIELDS.key(), "ts,seq");
+    HoodieTableConfig.updateAndDeleteProps(created.getStorage(), created.getMetaPath(), several,
+        Collections.singleton(HoodieTableConfig.PRECOMBINE_FIELD.key()));
+
+    HoodieTableConfig reInitialised = HoodieTableMetaClient.newTableBuilder()
+        .fromTableConfig(HoodieTableMetaClient.reload(created).getTableConfig())
+        .setTableName("renamed")
+        .initTable(this.metaClient.getStorageConf(), path).getTableConfig();
+    assertEquals("renamed", reInitialised.getTableName());
+    assertEquals(version, reInitialised.getTableVersion());
+    assertEquals("ts,seq", reInitialised.getProps().getProperty(HoodieTableConfig.ORDERING_FIELDS.key()));
+    assertFalse(reInitialised.getProps().containsKey(HoodieTableConfig.PRECOMBINE_FIELD.key()));
   }
 
   /**
@@ -649,8 +682,7 @@ class TestHoodieTableMetaClient extends HoodieCommonTestHarness {
    */
   @ParameterizedTest
   @CsvSource(delimiter = '|', nullValues = "null", value = {
-      "SIX|_event_seq|_event_seq", "EIGHT|_event_seq|_event_seq", "SIX|ts|ts", "EIGHT|ts|ts",
-      "SIX|_event_bin_file,_event_pos|null", "EIGHT|_event_bin_file,_event_pos|null", "SIX|null|null", "EIGHT|null|null"})
+      "SIX|_event_seq|_event_seq", "EIGHT|_event_seq|_event_seq", "SIX|ts|ts", "EIGHT|ts|ts", "SIX|null|null", "EIGHT|null|null"})
   void testMySqlDebeziumPayloadLegacyKeyFollowsDeclaredOrderingField(HoodieTableVersion version, String orderingFields, String legacyOrderingField) throws IOException {
     Properties props = orderingFieldsTableBuilder(version)
         .setPayloadClass(MySqlDebeziumAvroPayload.class)
@@ -681,6 +713,27 @@ class TestHoodieTableMetaClient extends HoodieCommonTestHarness {
         .fromProperties(created.getTableConfig().getProps())
         .initTable(this.metaClient.getStorageConf(), path);
     assertOrderingFieldsKeys(version, reInitialised.getTableConfig());
+  }
+
+  /**
+   * A writer backfills the precombine key of a table below version 9 that records a single ordering field only under
+   * {@code hoodie.table.ordering.fields}, and leaves a precombine key the table already carries as it is.
+   */
+  @ParameterizedTest
+  @CsvSource(delimiter = '|', nullValues = "null", value = {
+      "SIX|ts|null|ts", "EIGHT|ts|null|ts", "EIGHT|_event_seq|null|_event_seq", "NINE|ts|null|null",
+      "SIX|ts,seq|null|null", "EIGHT|ts,seq|null|null", "SIX|null|null|null", "SIX|ts|seq|null", "EIGHT|ts|ts|null"})
+  void testGetMissingPrecombineField(HoodieTableVersion version, String orderingFields, String precombineField,
+                                     String expectedMissingPrecombineField) {
+    HoodieConfig config = new HoodieConfig();
+    config.setValue(HoodieTableConfig.VERSION, String.valueOf(version.versionCode()));
+    if (orderingFields != null) {
+      config.setValue(HoodieTableConfig.ORDERING_FIELDS, orderingFields);
+    }
+    if (precombineField != null) {
+      config.setValue(HoodieTableConfig.PRECOMBINE_FIELD, precombineField);
+    }
+    assertEquals(Option.ofNullable(expectedMissingPrecombineField), HoodieTableConfig.getMissingPrecombineField(config));
   }
 
   private static HoodieTableMetaClient.TableBuilder orderingFieldsTableBuilder(HoodieTableVersion version) {

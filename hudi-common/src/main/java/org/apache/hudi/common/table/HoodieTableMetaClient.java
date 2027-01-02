@@ -1006,6 +1006,8 @@ public class HoodieTableMetaClient implements Serializable {
     private String databaseName;
     private String tableName;
     private String tableCreateSchema;
+    /** Whether the properties of an existing table are written again, which keeps what a new table is refused for. */
+    private boolean fromExistingTable;
     private HoodieTableVersion tableVersion;
     private String recordKeyFields;
     private String secondaryKeyFields;
@@ -1371,6 +1373,7 @@ public class HoodieTableMetaClient implements Serializable {
      * which the table was created with through {@link #setAdditionalProperties(Properties)}.
      */
     public TableBuilder fromTableConfig(HoodieTableConfig tableConfig) {
+      fromExistingTable = true;
       Properties tableProperties = tableConfig.getProps();
       fromProperties(tableProperties);
       Set<String> definedKeys = definedTableConfigKeys();
@@ -1768,6 +1771,9 @@ public class HoodieTableMetaClient implements Serializable {
 
     public HoodieTableMetaClient initTable(StorageConfiguration<?> storageConf, StoragePath basePath) throws IOException {
       Properties props = build();
+      if (!fromExistingTable) {
+        HoodieTableConfig.validateOrderingFieldsOfNewTable(tableVersion, props.getProperty(HoodieTableConfig.ORDERING_FIELDS.key()));
+      }
       String fractionalSecondsKey = HoodieTableConfig.TIMESTAMP_PARTITION_FRACTIONAL_SECONDS.key();
       if (null == timestampPartitionFractionalSeconds && props.containsKey(fractionalSecondsKey)
           && HoodieStorageUtils.getStorage(basePath, storageConf).exists(

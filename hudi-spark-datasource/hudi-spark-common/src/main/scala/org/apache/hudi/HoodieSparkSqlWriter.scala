@@ -336,7 +336,8 @@ class HoodieSparkSqlWriterInternal {
       (false, common.util.Option.empty(), common.util.Option.empty(), common.util.Option.empty(), hoodieWriteClient.orNull, tableConfig)
     } else {
       // Handle various save modes
-      handleSaveModes(sparkSession, mode, basePath, tableConfig, tblName, operation, fs)
+      handleSaveModes(sparkSession, mode, basePath, tableConfig, tblName, operation, fs,
+        HoodieTableVersion.fromVersionCode(tableVersion), ConfigUtils.getOrderingFieldsStrDuringWrite(optParams.asJava))
       val partitionColumns = SparkKeyGenUtils.getPartitionColumns(keyGenerator, toProperties(parameters), false)
       val partitionColumnsForKeyGenerator = SparkKeyGenUtils.getPartitionColumnsForKeyGenerator(toProperties(parameters), HoodieTableVersion.fromVersionCode(tableVersion))
       val timelineTimeZone = HoodieTimelineTimeZone.valueOf(hoodieConfig.getStringOrDefault(HoodieTableConfig.TIMELINE_TIMEZONE))
@@ -899,11 +900,12 @@ class HoodieSparkSqlWriterInternal {
       false
     } else {
       // Handle various save modes
-      handleSaveModes(sparkSession, mode, basePath, tableConfig, tableName, WriteOperationType.BOOTSTRAP, fs)
+      val tableVersion = Integer.valueOf(getStringWithAltKeys(parameters, HoodieWriteConfig.WRITE_TABLE_VERSION))
+      handleSaveModes(sparkSession, mode, basePath, tableConfig, tableName, WriteOperationType.BOOTSTRAP, fs,
+        HoodieTableVersion.fromVersionCode(tableVersion), ConfigUtils.getOrderingFieldsStrDuringWrite(hoodieConfig.getProps))
 
       if (!tableExists) {
         val archiveLogFolder = hoodieConfig.getStringOrDefault(HoodieTableConfig.TIMELINE_HISTORY_PATH)
-        val tableVersion = Integer.valueOf(getStringWithAltKeys(parameters, HoodieWriteConfig.WRITE_TABLE_VERSION))
         val partitionColumnsWithType = SparkKeyGenUtils.getPartitionColumnsForKeyGenerator(toProperties(parameters), HoodieTableVersion.fromVersionCode(tableVersion))
         val recordKeyFields = hoodieConfig.getString(DataSourceWriteOptions.RECORDKEY_FIELD)
         val payloadClass = hoodieConfig.getString(DataSourceWriteOptions.PAYLOAD_CLASS_NAME)
@@ -1040,7 +1042,8 @@ class HoodieSparkSqlWriterInternal {
   }
 
   private def handleSaveModes(spark: SparkSession, mode: SaveMode, tablePath: Path, tableConfig: HoodieTableConfig, tableName: String,
-                              operation: WriteOperationType, fs: FileSystem): Unit = {
+                              operation: WriteOperationType, fs: FileSystem, writeVersion: HoodieTableVersion,
+                              orderingFields: String): Unit = {
     if (mode == SaveMode.Append && tableExists) {
       val existingTableName = tableConfig.getTableName
       val resolver = spark.sessionState.conf.resolver
@@ -1057,6 +1060,7 @@ class HoodieSparkSqlWriterInternal {
         // When user set operation as INSERT_OVERWRITE_TABLE,
         // overwrite will use INSERT_OVERWRITE_TABLE operator in doWriteOperation
         // TODO HUDI-6286 should not delete old data if using `Overwrite` mode
+        HoodieTableConfig.validateOrderingFieldsOfNewTable(writeVersion, orderingFields)
         log.warn(s"hoodie table at $tablePath already exists. Deleting existing data & overwriting with new data.")
         fs.delete(tablePath, true)
         tableExists = false
