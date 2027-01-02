@@ -48,15 +48,18 @@ public class DayBasedCompactionStrategy extends BoundedIOCompactionStrategy {
 
   protected static Comparator<String> comparator = (String leftPartition, String rightPartition) -> {
     try {
-      leftPartition = getPartitionPathWithoutPartitionKeys(leftPartition);
-      rightPartition = getPartitionPathWithoutPartitionKeys(rightPartition);
-      Date left = DATE_FORMAT.get().parse(leftPartition);
-      Date right = DATE_FORMAT.get().parse(rightPartition);
+      Date left = parsePartitionDate(leftPartition);
+      Date right = parsePartitionDate(rightPartition);
       return left.after(right) ? -1 : right.after(left) ? 1 : 0;
     } catch (ParseException e) {
       throw new HoodieException("Invalid Partition Date Format", e);
     }
   };
+
+  private static Date parsePartitionDate(String partitionPath) throws ParseException {
+    // Normalize only the date used for comparison. The original path identifies the partition on disk.
+    return DATE_FORMAT.get().parse(getPartitionPathWithoutPartitionKeys(partitionPath).replace('-', '/'));
+  }
 
   public Comparator<String> getComparator() {
     return comparator;

@@ -25,9 +25,7 @@ import org.apache.hudi.config.HoodieWriteConfig;
 
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.Comparator;
 import java.util.List;
-import java.util.stream.Collectors;
 
 /**
  * UnBoundedPartitionAwareCompactionStrategy is a custom UnBounded Strategy. This will filter all the partitions that
@@ -54,14 +52,13 @@ public class UnBoundedPartitionAwareCompactionStrategy extends CompactionStrateg
 
   @Override
   public Pair<List<String>, List<String>> filterPartitionPaths(HoodieWriteConfig writeConfig, List<String> partitionPaths) {
-    List<String> allPartitionPaths =
-        partitionPaths.stream().map(partition -> partition.replace("/", "-")).sorted(Comparator.reverseOrder())
-            .map(partitionPath -> partitionPath.replace("-", "/")).collect(Collectors.toList());
+    List<String> allPartitionPaths = new ArrayList<>(partitionPaths);
     BoundedPartitionAwareCompactionStrategy boundedPartitionAwareCompactionStrategy =
         new BoundedPartitionAwareCompactionStrategy();
     List<String> partitionsToExclude =
         boundedPartitionAwareCompactionStrategy.filterPartitionPaths(writeConfig, partitionPaths).getLeft();
     allPartitionPaths.removeAll(partitionsToExclude);
+    allPartitionPaths.sort(DayBasedCompactionStrategy.comparator);
     return Pair.of(allPartitionPaths, Collections.emptyList());
   }
 }
