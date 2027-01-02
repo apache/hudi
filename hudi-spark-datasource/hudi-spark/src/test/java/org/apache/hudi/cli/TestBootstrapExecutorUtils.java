@@ -18,24 +18,34 @@
 package org.apache.hudi.cli;
 
 import org.apache.hudi.common.config.TypedProperties;
+import org.apache.hudi.common.model.HoodieFileFormat;
+import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.model.OverwriteWithLatestAvroPayload;
 import org.apache.hudi.common.schema.HoodieSchema;
 import org.apache.hudi.common.table.HoodieTableConfig;
 import org.apache.hudi.config.HoodieWriteConfig;
+import org.apache.hudi.exception.HoodieNotSupportedException;
 import org.apache.hudi.keygen.NonpartitionedKeyGenerator;
 import org.apache.hudi.keygen.constant.KeyGeneratorOptions;
 
 import org.apache.avro.Schema;
 import org.apache.hadoop.conf.Configuration;
+import org.apache.hadoop.fs.FileSystem;
 import org.apache.spark.api.java.JavaSparkContext;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 /**
  * Tests how {@link BootstrapExecutorUtils} applies the configured CLI {@link SchemaProvider} to the bootstrap
@@ -86,6 +96,33 @@ public class TestBootstrapExecutorUtils {
     BootstrapExecutorUtils executor = createExecutor(providerClass);
 
     assertEquals(PROPS_SCHEMA, executor.getBootstrapConfig().getSchema());
+  }
+
+  @Test
+  void testOverwriteRefusesSeveralOrderingFieldsBeforeDelete(@TempDir Path tempDir) throws IOException {
+    Path oldFile = Files.createFile(Files.createDirectory(tempDir.resolve("table")).resolve("old"));
+    BootstrapExecutorUtils.Config cfg = new BootstrapExecutorUtils.Config();
+    cfg.setBasePath(oldFile.getParent().toString());
+    cfg.setTableName("bootstrap_overwrite_test");
+    cfg.setPayloadClass(OverwriteWithLatestAvroPayload.class.getName());
+    cfg.setTableType(HoodieTableType.COPY_ON_WRITE.name());
+    cfg.setBaseFileFormat(HoodieFileFormat.PARQUET.name());
+    cfg.setBootstrapOverwrite(true);
+
+    TypedProperties props = new TypedProperties();
+    props.setProperty(HoodieTableConfig.BOOTSTRAP_BASE_PATH.key(), tempDir.resolve("source").toString());
+    props.setProperty(KeyGeneratorOptions.RECORDKEY_FIELD_NAME.key(), "id");
+    props.setProperty(HoodieWriteConfig.KEYGENERATOR_CLASS_NAME.key(), NonpartitionedKeyGenerator.class.getName());
+    props.setProperty(HoodieTableConfig.ORDERING_FIELDS.key(), "ts,seq");
+    props.setProperty(HoodieWriteConfig.WRITE_TABLE_VERSION.key(), "8");
+    Configuration conf = new Configuration();
+    JavaSparkContext jssc = mock(JavaSparkContext.class);
+    when(jssc.hadoopConfiguration()).thenReturn(conf);
+    BootstrapExecutorUtils executor =
+        new BootstrapExecutorUtils(cfg, jssc, FileSystem.getLocal(conf), conf, props);
+
+    assertThrows(HoodieNotSupportedException.class, executor::execute);
+    assertTrue(Files.exists(oldFile), "the existing files are deleted");
   }
 
   private BootstrapExecutorUtils createExecutor(Class<? extends SchemaProvider> schemaProviderClass) throws IOException {

@@ -189,6 +189,9 @@ public class BootstrapExecutor implements Serializable {
     Path basePath = new Path(cfg.targetBasePath);
     if (fs.exists(basePath)) {
       if (cfg.bootstrapOverwrite) {
+        HoodieTableConfig.validateOrderingFieldsOfNewTable(
+            HoodieTableVersion.fromVersionCode(ConfigUtils.getIntWithAltKeys(props, WRITE_TABLE_VERSION)),
+            ConfigUtils.getOrderingFieldsStrDuringWrite(props));
         log.info("Target base path already exists, overwrite it");
         fs.delete(basePath, true);
       } else {

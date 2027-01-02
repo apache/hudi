@@ -666,6 +666,7 @@ public class HoodieTableConfig extends HoodieConfig {
 
   /**
    * Initialize the hoodie meta directory and any necessary files inside the meta (including the hoodie.properties).
+   * Writes the properties of an existing table again too, so it does not run {@link #validateOrderingFieldsOfNewTable}.
    *
    * TODO: this directory creation etc should happen in the HoodieTableMetaClient.
    */
@@ -677,14 +678,6 @@ public class HoodieTableConfig extends HoodieConfig {
     HoodieConfig hoodieConfig = HoodieConfig.copy(properties);
     StoragePath propertyPath = new StoragePath(metadataFolder, HOODIE_PROPERTIES_FILE);
     HoodieTableVersion tableVersion = getTableVersion(hoodieConfig);
-    List<String> orderingFields = StringUtils.split(hoodieConfig.getProps().getProperty(ORDERING_FIELDS.key()), ",");
-    // readers of tables below version 9 take the deprecated precombine key as one field name, so such a table is refused
-    // before hoodie.properties is created or overwritten
-    if (orderingFields.size() > 1 && tableVersion.lesserThan(HoodieTableVersion.NINE)) {
-      throw new HoodieNotSupportedException(String.format("Table version %d does not support several ordering fields %s; "
-          + "use a single ordering field or table version %d and above", tableVersion.versionCode(), orderingFields,
-          HoodieTableVersion.NINE.versionCode()));
-    }
     try (OutputStream outputStream = storage.create(propertyPath)) {
       if (!hoodieConfig.contains(NAME)) {
         throw new IllegalArgumentException(NAME.key() + " property needs to be specified");
@@ -752,6 +745,24 @@ public class HoodieTableConfig extends HoodieConfig {
     // the raw key: reading ORDERING_FIELDS through its alternatives would resolve to the precombine key itself
     List<String> orderingFields = StringUtils.split(config.getProps().getProperty(ORDERING_FIELDS.key()), ",");
     return orderingFields.size() == 1 ? Option.of(orderingFields.get(0)) : Option.empty();
+  }
+
+  /**
+   * Checks that a new table of the version can have the ordering fields. Readers of a table below version 9 take the
+   * deprecated precombine key as one field name, so they cannot order on several fields. A caller that deletes an
+   * existing table to create the new one runs this check before the delete.
+   *
+   * @param tableVersion   version of the table to create
+   * @param orderingFields comma separated ordering fields, null or empty for none
+   * @throws HoodieNotSupportedException for several ordering fields below version 9
+   */
+  public static void validateOrderingFieldsOfNewTable(HoodieTableVersion tableVersion, String orderingFields) {
+    List<String> fields = StringUtils.split(orderingFields, ",");
+    if (fields.size() > 1 && tableVersion.lesserThan(HoodieTableVersion.NINE)) {
+      throw new HoodieNotSupportedException(String.format("Table version %d does not support several ordering fields %s; "
+          + "use a single ordering field or table version %d and above", tableVersion.versionCode(), fields,
+          HoodieTableVersion.NINE.versionCode()));
+    }
   }
 
   public static long generateChecksum(Properties props) {

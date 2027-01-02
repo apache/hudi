@@ -652,6 +652,31 @@ class TestHoodieTableMetaClient extends HoodieCommonTestHarness {
   }
 
   /**
+   * A table below version 9 that records several ordering fields already can be initialized again from its own config,
+   * as a rename and a truncate do.
+   */
+  @ParameterizedTest
+  @EnumSource(value = HoodieTableVersion.class, names = {"SIX", "SEVEN", "EIGHT"})
+  void testReInitKeepsSeveralOrderingFieldsOfExistingTable(HoodieTableVersion version) throws IOException {
+    String path = tempDir.toAbsolutePath() + Path.SEPARATOR + "multi-ordering-reinit-v" + version.versionCode();
+    HoodieTableMetaClient created = orderingFieldsTableBuilder(version).setOrderingFields("ts")
+        .initTable(this.metaClient.getStorageConf(), path);
+    Properties several = new Properties();
+    several.setProperty(HoodieTableConfig.ORDERING_FIELDS.key(), "ts,seq");
+    HoodieTableConfig.updateAndDeleteProps(created.getStorage(), created.getMetaPath(), several,
+        Collections.singleton(HoodieTableConfig.PRECOMBINE_FIELD.key()));
+
+    HoodieTableConfig reInitialised = HoodieTableMetaClient.newTableBuilder()
+        .fromTableConfig(HoodieTableMetaClient.reload(created).getTableConfig())
+        .setTableName("renamed")
+        .initTable(this.metaClient.getStorageConf(), path).getTableConfig();
+    assertEquals("renamed", reInitialised.getTableName());
+    assertEquals(version, reInitialised.getTableVersion());
+    assertEquals("ts,seq", reInitialised.getProps().getProperty(HoodieTableConfig.ORDERING_FIELDS.key()));
+    assertFalse(reInitialised.getProps().containsKey(HoodieTableConfig.PRECOMBINE_FIELD.key()));
+  }
+
+  /**
    * The deprecated precombine key repeats a single declared ordering field whatever the payload: 0.x and 1.0.x Spark
    * writers dedup a {@link MySqlDebeziumAvroPayload} batch on the field it names, the same field 1.x uses.
    */
