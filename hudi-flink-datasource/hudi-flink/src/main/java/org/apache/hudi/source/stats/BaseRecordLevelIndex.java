@@ -255,7 +255,7 @@ public abstract class BaseRecordLevelIndex implements FlinkMetadataIndex {
       if (valueLiterals.length < 1 || Arrays.stream(valueLiterals).anyMatch(Objects::isNull)) {
         return Collections.emptyList();
       }
-      return Arrays.stream(valueLiterals).collect(Collectors.toList());
+      return Arrays.asList(valueLiterals);
     } else if (evaluator instanceof ExpressionEvaluators.Or) {
       List<List<Object>> literalsList = Arrays.stream(((ExpressionEvaluators.Or) evaluator).getEvaluators())
           .map(eval -> collectLiterals(eval, refName)).collect(Collectors.toList());

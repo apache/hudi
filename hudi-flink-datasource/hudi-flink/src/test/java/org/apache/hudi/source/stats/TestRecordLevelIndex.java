@@ -552,7 +552,7 @@ public class TestRecordLevelIndex {
     when(tableConfig.getPartitionFields()).thenReturn(Option.of(new String[]{"partition"}));
 
     // Test with multiple values for each record key field to test combinations
-    // key1 in ['val1', 'val2'] AND key2 in ['val3', 'val4'] would produce 4 combinations,
+    // key1 in ['val1', 'val2'] AND key2 in ['val3', ''] would produce 4 combinations,
     // which exceeds the limit of 3, so the result should be empty
     List<ResolvedExpression> expressions = Arrays.asList(
         CallExpression.permanent(
@@ -565,7 +565,9 @@ public class TestRecordLevelIndex {
             BuiltInFunctionDefinitions.IN,
             Arrays.asList(new FieldReferenceExpression("key2", DataTypes.STRING(), 0, 0),
                 new ValueLiteralExpression("val3", DataTypes.STRING().notNull()),
-                new ValueLiteralExpression("val4", DataTypes.STRING().notNull())),
+                // Building a key from an empty string throws an exception, so this test fails
+                // if the limit is checked after the keys are built
+                new ValueLiteralExpression("", DataTypes.STRING().notNull())),
             DataTypes.BOOLEAN())
     );
     String[] recordKeyFields = {"key1", "key2"};
