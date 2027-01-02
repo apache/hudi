@@ -26,7 +26,6 @@ import org.apache.hudi.config.HoodieWriteConfig;
 import java.text.SimpleDateFormat;
 import java.util.Calendar;
 import java.util.Collections;
-import java.util.Comparator;
 import java.util.Date;
 import java.util.List;
 import java.util.Map;
@@ -69,10 +68,10 @@ public class BoundedPartitionAwareCompactionStrategy extends DayBasedCompactionS
     // The earliest partition to compact - current day minus the target partitions limit
     String earliestPartitionPathToCompact =
         dateFormat.get().format(getDateAtOffsetFromToday(-1 * writeConfig.getTargetPartitionsPerDayBasedCompaction()));
-    // Get all partitions and sort them
-    List<String> res = partitionPaths.stream().map(partition -> partition.replace("/", "-"))
-        .sorted(Comparator.reverseOrder()).map(partitionPath -> partitionPath.replace("-", "/"))
-        .filter(e -> DayBasedCompactionStrategy.comparator.compare(earliestPartitionPathToCompact, e) >= 0).collect(Collectors.toList());
+    List<String> res = partitionPaths.stream()
+        .filter(e -> DayBasedCompactionStrategy.comparator.compare(earliestPartitionPathToCompact, e) >= 0)
+        .sorted(DayBasedCompactionStrategy.comparator)
+        .collect(Collectors.toList());
     return Pair.of(res, Collections.emptyList());
   }
 

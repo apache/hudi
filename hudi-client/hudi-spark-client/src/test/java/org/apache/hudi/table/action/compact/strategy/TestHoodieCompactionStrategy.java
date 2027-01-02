@@ -245,6 +245,40 @@ public class TestHoodieCompactionStrategy {
         "Should chose the first and the third compactions which should result in a total IO of 591 MB");
   }
 
+  @Test
+  public void testDayBasedCompactionSortsOriginalPartitionPaths() {
+    HoodieWriteConfig config = HoodieWriteConfig.newBuilder().withPath("/tmp")
+        .withCompactionConfig(HoodieCompactionConfig.newBuilder()
+            .withTargetPartitionsPerDayBasedCompaction(2).build()).build();
+    List<String> partitions = Arrays.asList("year=2022/month=12/day=31", "dllr_date=2023-10-10", "2023/10/11");
+
+    assertEquals(Arrays.asList("2023/10/11", "dllr_date=2023-10-10"),
+        new DayBasedCompactionStrategy().filterPartitionPaths(config, partitions).getLeft());
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  public void testPartitionAwareCompactionPreservesHyphens(boolean bounded) {
+    HoodieWriteConfig config = HoodieWriteConfig.newBuilder().withPath("/tmp")
+        .withCompactionConfig(HoodieCompactionConfig.newBuilder()
+            .withTargetPartitionsPerDayBasedCompaction(2).build()).build();
+    SimpleDateFormat format = new SimpleDateFormat("yyyy-MM-dd");
+    String recent = "event-date=" + format.format(BoundedPartitionAwareCompactionStrategy.getDateAtOffsetFromToday(0));
+    String old = "event-date=" + format.format(BoundedPartitionAwareCompactionStrategy.getDateAtOffsetFromToday(-5));
+    List<String> partitions = Arrays.asList(old, recent);
+    CompactionStrategy strategy = bounded
+        ? new BoundedPartitionAwareCompactionStrategy() : new UnBoundedPartitionAwareCompactionStrategy();
+    List<String> expected = Collections.singletonList(bounded ? recent : old);
+
+    assertEquals(expected, strategy.filterPartitionPaths(config, partitions).getLeft());
+    List<HoodieCompactionOperation> operations = partitions.stream()
+        .map(partition -> HoodieCompactionOperation.newBuilder().setFileId("file1").setBaseInstantTime("001")
+            .setPartitionPath(partition).build())
+        .collect(Collectors.toList());
+    assertEquals(expected, strategy.orderAndFilter(config, operations, Collections.emptyList()).getLeft().stream()
+        .map(HoodieCompactionOperation::getPartitionPath).collect(Collectors.toList()));
+  }
+
   @ParameterizedTest
   @ValueSource(booleans = {true, false})
   public void testBoundedPartitionAwareCompactionSimple(boolean enableIncrTableService) {
