@@ -159,16 +159,10 @@ public abstract class BaseRecordLevelIndex implements FlinkMetadataIndex {
       return Option.empty();
     }
     boolean consistentLogicalTimestampEnabled = OptionsResolver.isConsistentLogicalTimestampEnabled(conf);
-    List<String> hoodieKeysFromFilter = computeHoodieKeyFromFilters(evaluators, recordKeyFields, rowType,
-        consistentLogicalTimestampEnabled, encodingOpt.map(ComplexKeyGenEncoding::encodesFieldName).orElse(false));
-    if (hoodieKeysFromFilter.isEmpty()) {
-      log.warn("The number of keys from query predicate is empty, skipping the rli pruning.");
-      return Option.empty();
-    }
     int maxKeyNum = conf.get(FlinkOptions.READ_DATA_SKIPPING_RLI_KEYS_MAX_NUM);
-    if (hoodieKeysFromFilter.size() > maxKeyNum) {
-      log.warn("The number of keys from query predicate: {} exceeds the upper threshold: {}, skipping the rli pruning, the keys: {}",
-          hoodieKeysFromFilter.size(), maxKeyNum, hoodieKeysFromFilter);
+    List<String> hoodieKeysFromFilter = computeHoodieKeyFromFilters(evaluators, recordKeyFields, rowType,
+        consistentLogicalTimestampEnabled, encodingOpt.map(ComplexKeyGenEncoding::encodesFieldName).orElse(false), maxKeyNum);
+    if (hoodieKeysFromFilter.isEmpty()) {
       return Option.empty();
     }
     HoodieIndexDefinition indexDefinition = metaClient.getIndexForMetadataPartition(HoodieTableMetadataUtil.PARTITION_NAME_RECORD_INDEX).orElse(null);
@@ -188,6 +182,9 @@ public abstract class BaseRecordLevelIndex implements FlinkMetadataIndex {
    * filter2: `key1` in ('val1', 'val2', 'val3'), returns {"val1", "vale", "val3"}
    * filter3: `key1` = 'val1' OR `key1` = 'val2' or `key1` = 'val3', returns {"val1", "vale", "val3"}
    * filter4: `key1` = 'val1' AND `key2` in ('val2', 'val3'), returns {"key1:val1,key2:val2", "key1:val1,key2:val3"}
+   * <p>
+   * Returns an empty list if a record key has no literals, or if the number of keys exceeds {@code maxKeyNum}.
+   * The keys are counted before they are combined, so a query that exceeds the limit does not build all the combinations first.
    */
   @VisibleForTesting
   public static List<String> computeHoodieKeyFromFilters(
@@ -195,25 +192,37 @@ public abstract class BaseRecordLevelIndex implements FlinkMetadataIndex {
       String[] keyFields,
       RowType rowType,
       boolean consistentLogicalTimestampEnabled,
-      boolean prefixedSingleFieldKey) {
+      boolean prefixedSingleFieldKey,
+      int maxKeyNum) {
     // align with RowDataKeyGen: a single record key carries the `<field>:` prefix iff the table's encoding says so
     boolean isComplexRecordKey = keyFields.length > 1 || prefixedSingleFieldKey;
     List<String> hoodieKeys = new ArrayList<>();
     List<String> fieldNames = rowType.getFieldNames();
+    long numberOfCombinations = 1;
     for (String keyField: keyFields) {
       List<String> recordKeys = new ArrayList<>();
       LogicalType fieldType = rowType.getTypeAt(fieldNames.indexOf(keyField));
+      List<Object> objectLiterals = new ArrayList<>();
       for (ExpressionEvaluators.Evaluator evaluator: evaluators) {
         // if there exists multiple ref fields in an evaluator, ignore this evaluator, e.g., key = 'key1' or age = 20
         List<Object> literals = collectLiterals(evaluator, keyField);
-        literals.forEach(val -> recordKeys.add(isComplexRecordKey
-            ? keyField + KeyGenerator.DEFAULT_COLUMN_VALUE_SEPARATOR + normalizeLiteral(val, keyField, fieldType, consistentLogicalTimestampEnabled)
-            : normalizeLiteral(val, keyField, fieldType, consistentLogicalTimestampEnabled)));
+        objectLiterals.addAll(literals);
       }
-      if (recordKeys.isEmpty()) {
-        log.info("No literals found for the record key: {}, therefore filtering can not be performed", keyField);
+      if (objectLiterals.isEmpty()) {
+        log.warn("No literals found for the record key: {}, skipping the rli pruning.", keyField);
         return Collections.emptyList();
-      } else if (!isComplexRecordKey || hoodieKeys.isEmpty()) {
+      }
+      numberOfCombinations = numberOfCombinations * objectLiterals.size();
+      if (numberOfCombinations > maxKeyNum) {
+        log.warn("The number of keys from query predicate is at least {}, which exceeds the upper threshold: {}, skipping the rli pruning.",
+            numberOfCombinations, maxKeyNum);
+        return Collections.emptyList();
+      }
+      objectLiterals.forEach(val -> recordKeys.add(isComplexRecordKey
+          ? keyField + KeyGenerator.DEFAULT_COLUMN_VALUE_SEPARATOR + normalizeLiteral(val, keyField, fieldType, consistentLogicalTimestampEnabled)
+          : normalizeLiteral(val, keyField, fieldType, consistentLogicalTimestampEnabled)));
+
+      if (!isComplexRecordKey || hoodieKeys.isEmpty()) {
         hoodieKeys = recordKeys;
       } else {
         // Combine literals for this configured record key with literals for the other configured record keys
@@ -246,7 +255,7 @@ public abstract class BaseRecordLevelIndex implements FlinkMetadataIndex {
       if (valueLiterals.length < 1 || Arrays.stream(valueLiterals).anyMatch(Objects::isNull)) {
         return Collections.emptyList();
       }
-      return Arrays.stream(valueLiterals).collect(Collectors.toList());
+      return Arrays.asList(valueLiterals);
     } else if (evaluator instanceof ExpressionEvaluators.Or) {
       List<List<Object>> literalsList = Arrays.stream(((ExpressionEvaluators.Or) evaluator).getEvaluators())
           .map(eval -> collectLiterals(eval, refName)).collect(Collectors.toList());
