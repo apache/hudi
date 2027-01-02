@@ -26,6 +26,8 @@ import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Row;
 import org.apache.spark.sql.SaveMode;
+import org.apache.spark.sql.execution.FilterExec;
+import org.apache.spark.sql.execution.SparkPlan;
 import org.apache.spark.sql.internal.SQLConf;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -33,6 +35,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.Map;
 
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * Ensure that parquet filters are not being pushed down when they shouldn't be
@@ -77,10 +80,29 @@ class TestFiltersInFileGroupReader extends TestBootstrapReadBase {
   }
 
   protected void runComparison(boolean mergeUseRecordPositions) {
-    compareDf(createDf(hudiBasePath, mergeUseRecordPositions), createDf(hudiBasePath, false));
-    compareDf(createDf(bootstrapTargetPath, mergeUseRecordPositions), createDf(bootstrapTargetPath, false));
-    compareDf(createDf2(hudiBasePath, mergeUseRecordPositions), createDf2(hudiBasePath, false));
-    compareDf(createDf2(bootstrapTargetPath, mergeUseRecordPositions), createDf2(bootstrapTargetPath, false));
+    compareFilteredDataFrames(createDf(hudiBasePath, mergeUseRecordPositions), createDf(hudiBasePath, false));
+    compareFilteredDataFrames(createDf(bootstrapTargetPath, mergeUseRecordPositions), createDf(bootstrapTargetPath, false));
+    compareFilteredDataFrames(createDf2(hudiBasePath, mergeUseRecordPositions), createDf2(hudiBasePath, false));
+    compareFilteredDataFrames(createDf2(bootstrapTargetPath, mergeUseRecordPositions), createDf2(bootstrapTargetPath, false));
+  }
+
+  private void compareFilteredDataFrames(Dataset<Row> actual, Dataset<Row> expected) {
+    assertFilters(actual);
+    assertFilters(expected);
+    compareDf(actual, expected);
+  }
+
+  private static void assertFilters(Dataset<Row> df) {
+    SparkPlan plan = df.queryExecution().sparkPlan();
+    // The bootstrap data and skeleton columns may be filtered by separate operators.
+    assertFilterOnColumn(plan, "begin_lat");
+    assertFilterOnColumn(plan, "_hoodie_record_key");
+  }
+
+  private static void assertFilterOnColumn(SparkPlan plan, String column) {
+    assertTrue(plan.find(node -> node instanceof FilterExec
+        && ((FilterExec) node).condition().references().exists(attr -> column.equals(attr.name()))).isDefined(),
+        () -> "Expected a filter on " + column + " in plan:\n" + plan);
   }
 
   protected Dataset<Row> createDf(String tableBasePath, boolean mergeUseRecordPositions) {
