@@ -20,6 +20,8 @@ package org.apache.hudi.sink.bucket;
 
 import org.apache.hudi.client.model.HoodieFlinkInternalRow;
 import org.apache.hudi.common.model.HoodieTableType;
+import org.apache.hudi.common.model.WriteConcurrencyMode;
+import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.configuration.FlinkOptions;
 import org.apache.hudi.sink.utils.BucketStreamWriteFunctionWrapper;
 import org.apache.hudi.utils.TestConfigurations;
@@ -31,6 +33,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.File;
+import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
@@ -77,6 +80,38 @@ class TestBucketStreamWriteFunction {
       assertEquals(secondFileId, restarted.write(TestData.DATA_SET_INSERT.get(2), "U"));
     } finally {
       restarted.close();
+    }
+  }
+
+  @Test
+  void testExistingAndNewBucketsInSamePartition(@TempDir File tableDir) throws Exception {
+    String path = tableDir.getAbsolutePath();
+    Configuration conf = TestConfigurations.getDefaultConf(path);
+    conf.set(FlinkOptions.TABLE_TYPE, HoodieTableType.MERGE_ON_READ.name());
+    conf.set(FlinkOptions.OPERATION, "upsert");
+    conf.set(FlinkOptions.INDEX_TYPE, "BUCKET");
+    conf.set(FlinkOptions.BUCKET_INDEX_NUM_BUCKETS, 4);
+    conf.setString(HoodieWriteConfig.WRITE_CONCURRENCY_MODE.key(), WriteConcurrencyMode.NON_BLOCKING_CONCURRENCY_CONTROL.name());
+    conf.set(FlinkOptions.COMPACTION_SCHEDULE_ENABLED, false);
+    conf.set(FlinkOptions.COMPACTION_ASYNC_ENABLED, false);
+    conf.set(FlinkOptions.PRE_COMBINE, true);
+
+    // Four consecutive keys map to different buckets in par1.
+    List<RowData> rows = TestData.dataSetInsert(1, 2, 3, 4);
+    TestWriter writer = new TestWriter(path, conf);
+    writer.openFunction();
+    try {
+      String existing = writer.write(rows.get(0), "I");
+      writer.checkpoint(1);
+      String firstNew = writer.write(rows.get(1), "I");
+      writer.write(rows.get(2), "I");
+      writer.write(rows.get(3), "I");
+      assertEquals(existing, writer.write(rows.get(0), "U"));
+      assertEquals(firstNew, writer.write(rows.get(1), "I"));
+      writer.checkpoint(2);
+      assertEquals(firstNew, writer.write(rows.get(1), "U"));
+    } finally {
+      writer.close();
     }
   }
 
