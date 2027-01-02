@@ -56,6 +56,7 @@ import org.springframework.shell.standard.ShellOption;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.ObjectInputStream;
+import java.net.URI;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -433,8 +434,8 @@ public class CompactionCommand {
     return HoodiePrintHelper.print(header, fieldNameToConverterMap, sortByField, descending, limit, headerOnly, rows);
   }
 
-  private static String getTmpSerializerFile() {
-    return TMP_DIR + UUID.randomUUID() + ".ser";
+  static StoragePath getTmpSerializerFile(URI storageUri) {
+    return new StoragePath(TMP_DIR + UUID.randomUUID() + ".ser").makeQualified(storageUri);
   }
 
   private <T> T deSerializeOperationResult(StoragePath inputPath,
@@ -466,8 +467,7 @@ public class CompactionCommand {
     boolean initialized = HoodieCLI.initConf();
     HoodieCLI.initFS(initialized);
 
-    String outputPathStr = getTmpSerializerFile();
-    StoragePath outputPath = new StoragePath(outputPathStr);
+    StoragePath outputPath = getTmpSerializerFile(HoodieCLI.storage.getUri());
     String output;
     try {
       String sparkPropertiesPath = Utils
@@ -476,7 +476,7 @@ public class CompactionCommand {
       SparkMain.addNamedAppArgs(sparkLauncher, SparkCommand.COMPACT_VALIDATE, master, sparkMemory,
           "basePath", HoodieCLI.basePath,
           "compactionInstant", compactionInstant,
-          "outputPath", outputPathStr,
+          "outputPath", outputPath.toString(),
           "parallelism", parallelism);
       Process process = sparkLauncher.launch();
       InputStreamConsumer.captureOutput(process);
@@ -533,8 +533,7 @@ public class CompactionCommand {
     boolean initialized = HoodieCLI.initConf();
     HoodieCLI.initFS(initialized);
 
-    String outputPathStr = getTmpSerializerFile();
-    StoragePath outputPath = new StoragePath(outputPathStr);
+    StoragePath outputPath = getTmpSerializerFile(HoodieCLI.storage.getUri());
     String output;
     try {
       String sparkPropertiesPath = Utils
@@ -543,7 +542,7 @@ public class CompactionCommand {
       SparkMain.addNamedAppArgs(sparkLauncher, SparkCommand.COMPACT_UNSCHEDULE_PLAN, master, sparkMemory,
           "basePath", HoodieCLI.basePath,
           "compactionInstant", compactionInstant,
-          "outputPath", outputPathStr,
+          "outputPath", outputPath.toString(),
           "parallelism", parallelism,
           "skipValidation", Boolean.valueOf(skipV).toString(),
           "dryRun", Boolean.valueOf(dryRun).toString());
@@ -581,8 +580,7 @@ public class CompactionCommand {
     boolean initialized = HoodieCLI.initConf();
     HoodieCLI.initFS(initialized);
 
-    String outputPathStr = getTmpSerializerFile();
-    StoragePath outputPath = new StoragePath(outputPathStr);
+    StoragePath outputPath = getTmpSerializerFile(HoodieCLI.storage.getUri());
     String output;
     try {
       String sparkPropertiesPath = Utils
@@ -592,7 +590,7 @@ public class CompactionCommand {
           "basePath", HoodieCLI.basePath,
           "fileId", fileId,
           "partitionPath", partitionPath,
-          "outputPath", outputPathStr,
+          "outputPath", outputPath.toString(),
           "parallelism", "1",
           "skipValidation", Boolean.valueOf(skipV).toString(),
           "dryRun", Boolean.valueOf(dryRun).toString());
@@ -631,8 +629,7 @@ public class CompactionCommand {
     boolean initialized = HoodieCLI.initConf();
     HoodieCLI.initFS(initialized);
 
-    String outputPathStr = getTmpSerializerFile();
-    StoragePath outputPath = new StoragePath(outputPathStr);
+    StoragePath outputPath = getTmpSerializerFile(HoodieCLI.storage.getUri());
     String output;
     try {
       String sparkPropertiesPath = Utils
@@ -641,7 +638,7 @@ public class CompactionCommand {
       SparkMain.addNamedAppArgs(sparkLauncher, SparkCommand.COMPACT_REPAIR, master, sparkMemory,
           "basePath", HoodieCLI.basePath,
           "compactionInstant", compactionInstant,
-          "outputPath", outputPathStr,
+          "outputPath", outputPath.toString(),
           "parallelism", parallelism,
           "dryRun", Boolean.valueOf(dryRun).toString());
       Process process = sparkLauncher.launch();

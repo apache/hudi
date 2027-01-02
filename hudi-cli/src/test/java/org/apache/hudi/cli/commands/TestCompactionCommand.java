@@ -49,6 +49,7 @@ import org.apache.hudi.config.HoodieArchivalConfig;
 import org.apache.hudi.config.HoodieCleanConfig;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.exception.HoodieException;
+import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.table.HoodieSparkTable;
 import org.apache.hudi.testutils.Assertions;
 import org.apache.hudi.utilities.UtilHelpers;
@@ -65,6 +66,7 @@ import org.springframework.shell.Shell;
 
 import java.io.IOException;
 import java.io.ObjectInputStream;
+import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.util.ArrayList;
@@ -108,6 +110,18 @@ public class TestCompactionCommand extends CLIFunctionalTestHarness {
   public void init() {
     tableName = tableName();
     tablePath = tablePath(tableName);
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"s3://test-bucket", "hdfs://namenode:8020", "file:///"})
+  public void testCompactionResultUsesTableFileSystem(String uri) {
+    URI storageUri = URI.create(uri);
+    StoragePath output = CompactionCommand.getTmpSerializerFile(storageUri);
+
+    assertEquals(storageUri.getScheme(), output.toUri().getScheme());
+    assertEquals(storageUri.getAuthority(), output.toUri().getAuthority());
+    assertEquals("/tmp", output.getParent().toUri().getPath());
+    assertTrue(output.getName().endsWith(".ser"));
   }
 
   @Test
